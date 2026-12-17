@@ -173,9 +173,10 @@ export default function App() {
   const fallbackParsed = parseDocument([], defaultDocType);
   const activeDocType = activePageCache?.docType ?? defaultDocType;
   const activeFields = activePageCache?.fields ?? fallbackParsed.fields;
-  const activeLines = activeDoc?.scanningPage === activeDoc?.currentPage
-    ? activeDoc.liveLines
-    : activePageCache?.lines ?? [];
+  const activeLines =
+    activeDoc !== null && activeDoc.scanningPage === activeDoc.currentPage
+      ? activeDoc.liveLines
+      : activePageCache?.lines ?? [];
   const activeImageUrl = activePageCache?.imageUrl ?? activeDoc?.liveImageUrl ?? null;
   const activeImageSize = activePageCache?.imageSize ?? activeDoc?.liveImageSize ?? null;
   const isScanning = activeDoc !== null && activeDoc.scanningPage !== null;
