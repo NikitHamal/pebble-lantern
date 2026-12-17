@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Camera,
+  ChevronLeft,
+  ChevronRight,
   Eye,
   EyeOff,
   RotateCw,
@@ -11,16 +13,22 @@ import {
   ZoomOut,
 } from "lucide-react";
 import type { LineResult } from "../lib/ocrClient";
+import type { ExtractedField } from "../lib/docParsers";
 
 interface ScanCanvasProps {
   imageUrl: string | null;
   imageSize: { w: number; h: number } | null;
   lines: LineResult[];
+  fields: ExtractedField[];
+  pageCount: number;
+  currentPage: number;
   isRunning: boolean;
   statusText: string;
   blurBoost: boolean;
   onToggleBlurBoost: () => void;
   onFileSelected: (file: File) => void;
+  onPageChange: (page: number) => void;
+  onAssignLineToField: (fieldKey: string, text: string) => void;
   onRescan: () => void;
 }
 
@@ -28,11 +36,16 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
   imageUrl,
   imageSize,
   lines,
+  fields,
+  pageCount,
+  currentPage,
   isRunning,
   statusText,
   blurBoost,
   onToggleBlurBoost,
   onFileSelected,
+  onPageChange,
+  onAssignLineToField,
   onRescan,
 }) => {
   const fileRef = useRef<HTMLInputElement>(null);
@@ -73,6 +86,30 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5">
+          {pageCount > 1 && (
+            <div className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-white border border-[#E2DACD] text-[11px] font-semibold text-[#1D3557]">
+              <button
+                type="button"
+                disabled={currentPage <= 1 || isRunning}
+                onClick={() => onPageChange(currentPage - 1)}
+                className="p-0.5 rounded-full hover:bg-[#EAE5DD] disabled:opacity-30 cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <span>
+                {currentPage}/{pageCount}
+              </span>
+              <button
+                type="button"
+                disabled={currentPage >= pageCount || isRunning}
+                onClick={() => onPageChange(currentPage + 1)}
+                className="p-0.5 rounded-full hover:bg-[#EAE5DD] disabled:opacity-30 cursor-pointer"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           <button
             type="button"
             onClick={onToggleBlurBoost}
@@ -169,7 +206,7 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
             </div>
             <h3 className="text-base font-semibold text-[#1D3557]">Drop a Nepali document or photo</h3>
             <p className="mt-1.5 text-xs text-[#616670] leading-relaxed">
-              Citizenship, Lalpurja, Tax Receipt, or Tax Clearance — JPG, PNG, or PDF. Runs 100% locally in your browser.
+              Citizenship, Lalpurja, Tax Receipt, or Tax Clearance — JPG, PNG, or multi-page PDF. Runs 100% locally in your browser.
             </p>
             <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
               <button
@@ -198,12 +235,11 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
             <img
               src={imageUrl}
               alt="Uploaded document"
-              className={`max-h-[480px] w-auto rounded-2xl shadow-md block select-none ${
+              className={`max-h-[460px] w-auto rounded-2xl shadow-md block select-none ${
                 blurBoost ? "contrast-115 saturate-90" : ""
               }`}
             />
 
-            {/* Animated scanning beam */}
             {isRunning && (
               <div className="absolute inset-0 rounded-2xl overflow-hidden pointer-events-none">
                 <div className="scan-beam w-full h-1.5 bg-gradient-to-r from-transparent via-[#C84B31] to-transparent shadow-[0_0_20px_#C84B31]" />
@@ -213,7 +249,6 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
               </div>
             )}
 
-            {/* Interactive Bounding Boxes */}
             {showBoxes && imageSize && lines.length > 0 && (
               <svg
                 viewBox={`0 0 ${imageSize.w} ${imageSize.h}`}
@@ -244,36 +279,59 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
         )}
       </div>
 
-      {/* Bottom Action & Line Inspector Bar */}
+      {/* Bottom Action & Click-to-Assign Line Inspector */}
       {imageUrl && (
-        <div className="px-4 py-2.5 bg-[#F4F0E8]/70 border-t border-[#EAE3D7] flex flex-wrap items-center justify-between gap-2">
-          <div className="text-xs text-[#494E57] truncate max-w-[62%]">
-            {selectedIdx !== null && lines[selectedIdx] ? (
-              <span className="font-ne font-medium text-[#1D3557]">
-                Line {selectedIdx + 1} ({Math.round(lines[selectedIdx].confidence * 100)}%):{" "}
+        <div className="px-4 py-2.5 bg-[#F4F0E8]/70 border-t border-[#EAE3D7] space-y-2">
+          {selectedIdx !== null && lines[selectedIdx] ? (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-ne text-xs font-semibold text-[#1D3557] truncate max-w-[58%]">
+                #{selectedIdx + 1} ({Math.round(lines[selectedIdx].confidence * 100)}%):{" "}
                 {lines[selectedIdx].text}
+              </div>
+              <select
+                defaultValue=""
+                onChange={(e) => {
+                  if (e.target.value) {
+                    onAssignLineToField(e.target.value, lines[selectedIdx].text);
+                    e.target.value = "";
+                  }
+                }}
+                className="px-2.5 py-1 rounded-full bg-white border border-[#D3CBBF] text-[11px] font-semibold text-[#1D3557] cursor-pointer"
+              >
+                <option value="" disabled>
+                  Assign line to field…
+                </option>
+                {fields.map((f) => (
+                  <option key={f.key} value={f.key}>
+                    → {f.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-[#5B606A]">
+                Tap any OCR box to inspect or 1-click assign to a field
               </span>
-            ) : (
-              <span>Tap any highlighted box to inspect raw OCR line</span>
-            )}
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={onRescan}
-              disabled={isRunning}
-              className="m3-spring px-3.5 py-1.5 rounded-full bg-[#D8E4F8] text-[#0D213F] text-xs font-semibold hover:bg-[#C6D8F5] disabled:opacity-50 cursor-pointer"
-            >
-              Re-scan
-            </button>
-            <button
-              type="button"
-              onClick={() => fileRef.current?.click()}
-              className="m3-spring px-3.5 py-1.5 rounded-full bg-[#1D3557] text-white text-xs font-semibold hover:bg-[#152843] cursor-pointer"
-            >
-              New Scan
-            </button>
-          </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onRescan}
+                  disabled={isRunning}
+                  className="m3-spring px-3.5 py-1.5 rounded-full bg-[#D8E4F8] text-[#0D213F] text-xs font-semibold hover:bg-[#C6D8F5] disabled:opacity-50 cursor-pointer"
+                >
+                  Re-scan
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fileRef.current?.click()}
+                  className="m3-spring px-3.5 py-1.5 rounded-full bg-[#1D3557] text-white text-xs font-semibold hover:bg-[#152843] cursor-pointer"
+                >
+                  New Scan
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

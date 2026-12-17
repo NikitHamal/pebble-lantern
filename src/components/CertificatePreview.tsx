@@ -11,17 +11,29 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
   const [copied, setCopied] = useState(false);
   const meta = DOC_META[docType];
 
-  const getVal = (key: string) => fields.find((f) => f.key === key)?.english || "—";
+  const getVal = (key: string, fallback = "—") => {
+    const v = fields.find((f) => f.key === key)?.english?.trim();
+    return v || fallback;
+  };
+  const hasVal = (key: string) => !!fields.find((f) => f.key === key)?.english?.trim();
 
   const buildPlainText = () => {
     const lines = [
       meta.headerTop,
       meta.headerSub,
       meta.certTitle,
-      "(Translated from Original Nepali Document)",
+      "(English Translation from Original Nepali Document)",
       "",
       ...fields.filter((f) => f.english.trim()).map((f) => `${f.label}: ${f.english}`),
       "",
+      ...(docType === "citizenship"
+        ? [
+            `This certificate of citizenship has been issued pursuant to Nepali Citizenship Act, 2006. Type of citizenship: ${getVal("citizenshipType", "Descent")}.`,
+            `Certificate Issuing Officer: ${getVal("issuingOfficer")} (${getVal("issuingDesignation")}), Issued Date: ${getVal("issueDate")}`,
+            "If found in lost condition, please handover this certificate to the District Administration Office or Police Office nearby you.",
+            "",
+          ]
+        : []),
       "CERTIFICATION OF TRANSLATION",
       "Certified to be a true and faithful English translation of the original Nepali document presented.",
     ];
@@ -55,21 +67,55 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
       .filter((f) => f.english.trim())
       .map(
         (f) =>
-          `<tr><td style="padding:8px 12px;border:1px solid #333;font-weight:bold;width:38%;background:#f7f7f7;">${f.label}</td><td style="padding:8px 12px;border:1px solid #333;">${f.english}</td></tr>`
+          `<tr><td style="padding:7px 10px;border:1px solid #333;font-weight:bold;width:40%;background:#f7f7f7;">${f.label}</td><td style="padding:7px 10px;border:1px solid #333;">${f.english}</td></tr>`
       )
       .join("");
+
+    const extraBlock =
+      docType === "citizenship"
+        ? `<div style="margin-top:18px;border:1.5px solid #222;padding:12px 14px;font-size:10.5pt;">
+             <div style="font-weight:bold;text-align:center;margin-bottom:8px;">Government of Nepal has issued this Citizenship Certificate with following details.</div>
+             <table style="width:100%;border-collapse:collapse;font-size:10.5pt;">
+               <tr><td style="padding:4px 6px;"><strong>Citizenship Certificate No.:</strong> ${getVal("citizenshipNo")}</td><td style="padding:4px 6px;"><strong>Sex:</strong> ${getVal("sex")}</td></tr>
+               <tr><td colspan="2" style="padding:4px 6px;"><strong>Full Name:</strong> ${getVal("fullName").toUpperCase()}</td></tr>
+               <tr><td colspan="2" style="padding:4px 6px;"><strong>Date of Birth:</strong> ${getVal("dateOfBirth")}</td></tr>
+               <tr><td colspan="2" style="padding:4px 6px;"><strong>Birth Place:</strong> District: ${getVal("birthDistrict")}, ${getVal("birthMunicipality")}, Ward No.: ${getVal("birthWardNo")}</td></tr>
+               <tr><td colspan="2" style="padding:4px 6px;"><strong>Permanent Address:</strong> District: ${getVal("district")}, ${getVal("municipality")}, Ward No.: ${getVal("wardNo")}</td></tr>
+             </table>
+           </div>
+           <p style="margin-top:14px;font-size:10pt;">This certificate of citizenship has been issued pursuant to Nepali Citizenship Act, 2006. Type of citizenship: <strong>${getVal("citizenshipType", "Descent")}</strong>.</p>
+           <table style="width:100%;margin-top:14px;font-size:10pt;">
+             <tr>
+               <td style="width:50%;vertical-align:top;">Signature of certificate holder: Sd.<br/>Thumb Impression: Right [Sd.] &nbsp; Left [Sd.]</td>
+               <td style="width:50%;vertical-align:top;"><strong>Certificate Issuing Officer&apos;s</strong><br/>Signature: Sd.<br/>Name, Surname: ${getVal("issuingOfficer")}<br/>Designation: ${getVal("issuingDesignation")}<br/>Issued Date: ${getVal("issueDate")}<br/><em>(Seal of certificate issuing officer)</em></td>
+             </tr>
+           </table>
+           <p style="margin-top:12px;font-size:9pt;font-style:italic;text-align:center;">If found in lost condition, please handover this certificate to the District Administration Office or Police Office nearby you.</p>`
+        : docType === "tax_clearance"
+        ? `<p style="margin-top:14px;font-size:9.5pt;"><strong>P.S.:</strong> This certificate has been issued on the basis of the income return and details submitted by the taxpayer. Electronic verification is subject to official records of the issuing office.</p>`
+        : "";
+
+    const subHeader =
+      docType === "citizenship" && hasVal("issuingOffice")
+        ? `Ministry of Home Affairs<br/>${getVal("issuingOffice")}`
+        : docType === "tax_clearance"
+        ? `Ministry of Finance · Inland Revenue Department<br/><em>(Related to Rule 26 of the Income Tax Rules, 2002)</em>`
+        : meta.headerSub;
+
     const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${meta.certTitle}</title></head>
-      <body style="font-family:'Times New Roman',Georgia,serif;max-width:720px;margin:32px auto;color:#111;line-height:1.5;">
-        <div style="text-align:center;border-bottom:2px solid #111;padding-bottom:12px;margin-bottom:20px;">
-          <div style="font-size:12pt;letter-spacing:1.5px;font-weight:bold;">${meta.headerTop}</div>
-          <div style="font-size:10pt;margin-top:2px;">${meta.headerSub}</div>
-          <div style="font-size:15pt;font-weight:bold;margin-top:10px;text-decoration:underline;">${meta.certTitle}</div>
-          <div style="font-size:9.5pt;font-style:italic;margin-top:4px;">(English Translation from Original Nepali Document)</div>
+      <body style="font-family:'Times New Roman',Georgia,serif;max-width:720px;margin:28px auto;color:#111;line-height:1.45;">
+        <div style="text-align:center;border-bottom:2px solid #111;padding-bottom:10px;margin-bottom:16px;">
+          <div style="font-size:9.5pt;font-style:italic;margin-bottom:4px;">(Coat of Arms of Nepal)</div>
+          <div style="font-size:12pt;letter-spacing:1.2px;font-weight:bold;">${meta.headerTop}</div>
+          <div style="font-size:10.5pt;margin-top:2px;">${subHeader}</div>
+          <div style="font-size:9.5pt;font-style:italic;margin-top:2px;">(Office Seal)</div>
+          <div style="font-size:14.5pt;font-weight:bold;margin-top:8px;text-decoration:underline;">${meta.certTitle}</div>
         </div>
-        <table style="width:100%;border-collapse:collapse;font-size:11pt;">${rowsHtml}</table>
-        <div style="margin-top:32px;padding-top:14px;border-top:1px dashed #666;font-size:10pt;">
-          <strong>Translator's Certification:</strong> I hereby certify that the above is a true, accurate, and complete English translation of the original Nepali document presented to me.
-          <div style="margin-top:36px;display:flex;justify-content:space-between;">
+        <table style="width:100%;border-collapse:collapse;font-size:10.5pt;">${rowsHtml}</table>
+        ${extraBlock}
+        <div style="margin-top:24px;padding-top:12px;border-top:1px dashed #666;font-size:9.5pt;">
+          <strong>Translator&apos;s Certification:</strong> I hereby certify that the above is a true, accurate, and complete English translation of the original Nepali document presented to me.
+          <div style="margin-top:28px;display:flex;justify-content:space-between;">
             <span>Signature &amp; Seal of Authorized Translator</span>
             <span>Date: ${new Date().toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" })}</span>
           </div>
@@ -92,7 +138,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
           </span>
           <div>
             <h2 className="text-sm font-semibold text-[#1D3557] leading-tight">Official Translation</h2>
-            <p className="text-[11px] text-[#666A73] leading-tight">A4 Notarization-Ready Format</p>
+            <p className="text-[11px] text-[#666A73] leading-tight">Notarization-Ready Standard Format</p>
           </div>
         </div>
 
@@ -137,26 +183,37 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
         <div className="print-only-sheet font-cert mx-auto max-w-[640px] bg-white border border-[#D8D1C4] rounded-2xl shadow-sm p-6 sm:p-8 text-[#111]">
           {/* Official Header */}
           <div className="text-center border-b-2 border-[#1D3557] pb-4 mb-5">
+            <div className="text-[10px] italic text-[#666] mb-1">(Coat of Arms of Nepal)</div>
             <div className="text-[11px] font-sans font-bold tracking-[0.2em] uppercase text-[#C84B31]">
               {meta.headerTop}
             </div>
             <div className="text-[11px] font-sans font-semibold tracking-wide uppercase text-[#1D3557] mt-0.5">
-              {meta.headerSub}
+              {docType === "citizenship" && hasVal("issuingOffice")
+                ? `MINISTRY OF HOME AFFAIRS · ${getVal("issuingOffice").toUpperCase()}`
+                : meta.headerSub}
             </div>
-            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-[#111] mt-3 underline underline-offset-4 decoration-[#1D3557]/40">
+            {docType === "tax_clearance" && (
+              <div className="text-[11px] italic text-[#555] mt-0.5">
+                (Related to Rule 26 of the Income Tax Rules, 2002)
+              </div>
+            )}
+            <div className="text-[10px] italic text-[#666] mt-0.5">(Office Seal)</div>
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-[#111] mt-2.5 underline underline-offset-4 decoration-[#1D3557]/40">
               {meta.certTitle}
             </h1>
-            <p className="text-xs italic text-[#555] mt-1">
-              (English Translation of Original Nepali Document)
-            </p>
           </div>
 
           {/* Context Intro Paragraph for Tax Clearance */}
           {docType === "tax_clearance" && (
             <p className="text-sm leading-relaxed mb-4 text-justify">
-              This is to certify that <strong>{getVal("applicantName")}</strong>, residing in{" "}
-              <strong>{getVal("municipality")}</strong>, District <strong>{getVal("district")}</strong>, has
-              duly settled all applicable municipal / revenue taxes for the cleared fiscal year(s){" "}
+              Whereas you, <strong>{getVal("applicantName")}</strong>, residing in{" "}
+              <strong>{getVal("municipality")}</strong>, District <strong>{getVal("district")}</strong>
+              {hasVal("panNo") ? (
+                <>
+                  , holding Permanent Account No. <strong>{getVal("panNo")}</strong>
+                </>
+              ) : null}
+              , have duly settled all applicable taxes for the fiscal year(s){" "}
               <strong>{getVal("fiscalYear")}</strong> with no outstanding tax liabilities as of the date of
               issuance.
             </p>
@@ -164,7 +221,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
 
           {/* Structured Official Table */}
           <div className="overflow-hidden rounded-lg border border-[#2C3E50]/30">
-            <table className="w-full border-collapse text-[13.5px]">
+            <table className="w-full border-collapse text-[13px]">
               <tbody>
                 {fields
                   .filter((f) => f.english.trim() || f.nepali.trim())
@@ -187,6 +244,60 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
               </tbody>
             </table>
           </div>
+
+          {/* Citizenship Back-Side Summary Box & Statutory Footer */}
+          {docType === "citizenship" && (
+            <div className="mt-5 space-y-3 text-xs text-[#222]">
+              <div className="rounded-lg border border-[#1D3557]/40 bg-[#FAF9F6] p-3.5">
+                <div className="font-semibold text-center text-[#1D3557] mb-2">
+                  Government of Nepal has issued this Citizenship Certificate with following details.
+                </div>
+                <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-[12px]">
+                  <div><strong>C.C. No.:</strong> {getVal("citizenshipNo")}</div>
+                  <div><strong>Sex:</strong> {getVal("sex")}</div>
+                  <div className="col-span-2"><strong>Full Name:</strong> {getVal("fullName").toUpperCase()}</div>
+                  <div className="col-span-2"><strong>Date of Birth:</strong> {getVal("dateOfBirth")}</div>
+                  <div className="col-span-2">
+                    <strong>Birth Place:</strong> District: {getVal("birthDistrict")}, {getVal("birthMunicipality")}, Ward No.: {getVal("birthWardNo")}
+                  </div>
+                  <div className="col-span-2">
+                    <strong>Permanent Address:</strong> District: {getVal("district")}, {getVal("municipality")}, Ward No.: {getVal("wardNo")}
+                  </div>
+                </div>
+              </div>
+
+              <p className="leading-relaxed">
+                This certificate of citizenship has been issued pursuant to <strong>Nepali Citizenship Act, 2006</strong>.
+                Type of citizenship: <strong>{getVal("citizenshipType", "Descent")}</strong>.
+              </p>
+
+              <div className="grid grid-cols-2 gap-4 pt-1 border-t border-[#E6DFD3]">
+                <div className="space-y-1">
+                  <div><strong>Signature of certificate holder:</strong> Sd.</div>
+                  <div><strong>Thumb Impression:</strong> Right [Sd.] · Left [Sd.]</div>
+                </div>
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-[#1D3557]">Certificate Issuing Officer&apos;s</div>
+                  <div>Signature: Sd. · Name: {getVal("issuingOfficer")}</div>
+                  <div>Designation: {getVal("issuingDesignation")}</div>
+                  <div>Issued Date: {getVal("issueDate")}</div>
+                  <div className="italic text-[11px] text-[#666]">(Seal of certificate issuing officer)</div>
+                </div>
+              </div>
+
+              <p className="text-[11px] italic text-[#555] text-center pt-1">
+                If found in lost condition, please handover this certificate to the District Administration Office or Police Office nearby you.
+              </p>
+            </div>
+          )}
+
+          {/* Tax Clearance P.S. */}
+          {docType === "tax_clearance" && (
+            <p className="mt-4 text-[11px] text-[#444] leading-relaxed">
+              <strong>P.S.:</strong> This certificate has been issued on the basis of the income return and details
+              submitted by the taxpayer and is subject to verification against official revenue records.
+            </p>
+          )}
 
           {/* Official Footer & Translator Certification */}
           <div className="mt-6 pt-4 border-t border-dashed border-[#B9B2A6] text-xs text-[#333] space-y-4">

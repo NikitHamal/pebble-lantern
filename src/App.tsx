@@ -17,6 +17,16 @@ import {
   type ExtractedField,
   type ParsedDocument,
 } from "./lib/docParsers";
+import {
+  bsToAd,
+  convertNepalArea,
+  neDigitsToAscii,
+  nprToWords,
+  snapDistrict,
+  snapMunicipality,
+  snapPersonName,
+  transliterateDeva,
+} from "./lib/nepaliGazetteer";
 import { ocrClient, type LineResult } from "./lib/ocrClient";
 import { ScanCanvas } from "./components/ScanCanvas";
 import { FieldEditor } from "./components/FieldEditor";
@@ -29,7 +39,6 @@ const DOC_ICONS: Record<DocType, React.ReactNode> = {
   tax_clearance: <FileCheck2 className="w-4 h-4" />,
 };
 
-/** Canvas pre-enhancer for blurry phone photos: contrast stretch + 3x3 unsharp mask sharpening. */
 function enhanceBlurryCanvas(srcCanvas: HTMLCanvasElement): HTMLCanvasElement {
   const w = srcCanvas.width;
   const h = srcCanvas.height;
@@ -86,40 +95,18 @@ function enhanceBlurryCanvas(srcCanvas: HTMLCanvasElement): HTMLCanvasElement {
   return outCanvas;
 }
 
-async function decodeFileToCanvas(file: File): Promise<{ url: string; canvas: HTMLCanvasElement }> {
-  if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
-    const pdfjs = await import("pdfjs-dist");
-    pdfjs.GlobalWorkerOptions.workerSrc = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.mjs`;
-    const buf = await file.arrayBuffer();
-    const pdf = await pdfjs.getDocument({ data: buf }).promise;
-    const page = await pdf.getPage(1);
-    const vp = page.getViewport({ scale: 2.0 });
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.round(vp.width);
-    canvas.height = Math.round(vp.height);
-    const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
-    await page.render({ canvasContext: ctx, viewport: vp }).promise;
-    return { url: canvas.toDataURL("image/png"), canvas };
-  }
-
-  const blobUrl = URL.createObjectURL(file);
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = reject;
-    el.src = blobUrl;
-  });
-
-  const maxSide = 2000;
-  const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
-  const w = Math.max(32, Math.round(img.naturalWidth * scale));
-  const h = Math.max(32, Math.round(img.naturalHeight * scale));
+async function renderPdfPage(buf: ArrayBuffer, pageNum: number): Promise<{ url: string; canvas: HTMLCanvasElement; pageCount: number }> {
+  const pdfjs = await import("pdfjs-dist");
+  pdfjs.GlobalWorkerOptions.workerSrc = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.mjs`;
+  const pdf = await pdfjs.getDocument({ data: buf.slice(0) }).promise;
+  const page = await pdf.getPage(Math.max(1, Math.min(pageNum, pdf.numPages)));
+  const vp = page.getViewport({ scale: 2.0 });
   const canvas = document.createElement("canvas");
-  canvas.width = w;
-  canvas.height = h;
+  canvas.width = Math.round(vp.width);
+  canvas.height = Math.round(vp.height);
   const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
-  ctx.drawImage(img, 0, 0, w, h);
-  return { url: blobUrl, canvas };
+  await page.render({ canvasContext: ctx, viewport: vp }).promise;
+  return { url: canvas.toDataURL("image/png"), canvas, pageCount: pdf.numPages };
 }
 
 export default function App() {
@@ -128,10 +115,13 @@ export default function App() {
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [imageSize, setImageSize] = useState<{ w: number; h: number } | null>(null);
   const rawCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pdfBufRef = useRef<ArrayBuffer | null>(null);
+  const [pageCount, setPageCount] = useState(1);
+  const [currentPage, setCurrentPage] = useState(1);
 
   const [blurBoost, setBlurBoost] = useState(true);
   const [isRunning, setIsRunning] = useState(false);
-  const [statusText, setStatusText] = useState("Ready · On-device Glyph Core 6M");
+  const [statusText, setStatusText] = useState("Ready · Glyph Core 6M v3");
   const [cachedReady, setCachedReady] = useState(false);
   const [lines, setLines] = useState<LineResult[]>([]);
   const [parsed, setParsed] = useState<ParsedDocument>(() => getDemoSample("citizenship"));
@@ -143,7 +133,7 @@ export default function App() {
   const runOcr = (canvas: HTMLCanvasElement, useBoost: boolean) => {
     setIsRunning(true);
     setLines([]);
-    setStatusText("Initializing on-device Glyph Core 6M…");
+    setStatusText("Running on-device Glyph Core 6M v3…");
     const targetCanvas = useBoost ? enhanceBlurryCanvas(canvas) : canvas;
 
     ocrClient.run(targetCanvas, "auto", {
@@ -170,14 +160,54 @@ export default function App() {
   const handleFileSelected = async (file: File) => {
     try {
       setStatusText("Preparing document…");
-      const decoded = await decodeFileToCanvas(file);
-      setImageUrl(decoded.url);
-      setImageSize({ w: decoded.canvas.width, h: decoded.canvas.height });
-      rawCanvasRef.current = decoded.canvas;
-      runOcr(decoded.canvas, blurBoost);
+      if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
+        const buf = await file.arrayBuffer();
+        pdfBufRef.current = buf;
+        const rendered = await renderPdfPage(buf, 1);
+        setPageCount(rendered.pageCount);
+        setCurrentPage(1);
+        setImageUrl(rendered.url);
+        setImageSize({ w: rendered.canvas.width, h: rendered.canvas.height });
+        rawCanvasRef.current = rendered.canvas;
+        runOcr(rendered.canvas, blurBoost);
+        return;
+      }
+
+      pdfBufRef.current = null;
+      setPageCount(1);
+      setCurrentPage(1);
+      const blobUrl = URL.createObjectURL(file);
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = reject;
+        el.src = blobUrl;
+      });
+      const maxSide = 2000;
+      const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+      const w = Math.max(32, Math.round(img.naturalWidth * scale));
+      const h = Math.max(32, Math.round(img.naturalHeight * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      canvas.getContext("2d", { willReadFrequently: true })!.drawImage(img, 0, 0, w, h);
+      setImageUrl(blobUrl);
+      setImageSize({ w, h });
+      rawCanvasRef.current = canvas;
+      runOcr(canvas, blurBoost);
     } catch (err) {
       setStatusText(`Could not open file: ${err instanceof Error ? err.message : String(err)}`);
     }
+  };
+
+  const handlePageChange = async (nextPage: number) => {
+    if (!pdfBufRef.current) return;
+    setCurrentPage(nextPage);
+    const rendered = await renderPdfPage(pdfBufRef.current, nextPage);
+    setImageUrl(rendered.url);
+    setImageSize({ w: rendered.canvas.width, h: rendered.canvas.height });
+    rawCanvasRef.current = rendered.canvas;
+    runOcr(rendered.canvas, blurBoost);
   };
 
   const handleDocSwitch = (nextType: DocType) => {
@@ -200,12 +230,46 @@ export default function App() {
     });
   };
 
+  const handleAssignLineToField = (key: string, val: string) => {
+    const patch: Partial<ExtractedField> = { nepali: val, rawOcr: val };
+    if (key === "district" || key === "birthDistrict") {
+      const s = snapDistrict(val);
+      patch.nepali = s.nepali;
+      patch.english = s.english;
+      patch.snapped = s.snapped;
+      patch.badge = s.meta;
+    } else if (key === "municipality") {
+      const s = snapMunicipality(val);
+      patch.nepali = s.nepali;
+      patch.english = s.english;
+      patch.snapped = s.snapped;
+    } else if (["fullName", "fatherName", "motherName", "spouseName", "ownerName", "taxpayerName", "applicantName"].includes(key)) {
+      const s = snapPersonName(val);
+      patch.nepali = s.nepali;
+      patch.english = s.english;
+      patch.snapped = s.snapped;
+    } else if (["dateOfBirth", "issueDate", "paymentDate"].includes(key)) {
+      const ad = bsToAd(val);
+      patch.english = ad ? `${neDigitsToAscii(val)} B.S. (${ad})` : neDigitsToAscii(val);
+      patch.badge = ad ? "B.S. → A.D." : undefined;
+    } else if (key === "area") {
+      const conv = convertNepalArea(val);
+      patch.english = conv ? `${neDigitsToAscii(val)} (${conv})` : neDigitsToAscii(val);
+      patch.badge = conv ? "Area Converted" : undefined;
+    } else if (key === "totalPaid") {
+      patch.english = `NPR ${neDigitsToAscii(val)}`;
+      const w = nprToWords(val);
+      if (w) handleFieldChange("amountWords", { english: w, badge: "Auto-Words" });
+    } else {
+      patch.english = transliterateDeva(val);
+    }
+    handleFieldChange(key, patch);
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-[#FAF8F4] text-[#1A1C1E]">
-      {/* Expressive M3X Top Navigation Bar */}
       <header className="no-print sticky top-0 z-30 bg-[#FAF8F4]/90 backdrop-blur-xl border-b border-[#E6DFD3]">
         <div className="max-w-[1680px] mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
-          {/* Brand */}
           <div className="flex items-center gap-3">
             <div className="h-10 w-10 rounded-[16px] bg-[#1D3557] text-white flex items-center justify-center shadow-sm">
               <Building2 className="w-5 h-5" />
@@ -216,7 +280,7 @@ export default function App() {
                   Pebble Lantern
                 </h1>
                 <span className="px-2 py-0.5 rounded-full bg-[#FDE4DC] text-[#9A2E17] text-[10px] font-bold uppercase tracking-wider">
-                  Studio
+                  Studio v3
                 </span>
               </div>
               <p className="text-[11px] text-[#666A73] hidden sm:block">
@@ -225,7 +289,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* 4-Document Expressive Pill Switcher */}
           <div className="flex items-center gap-1.5 p-1 rounded-full bg-[#ECE7DC] overflow-x-auto max-w-full">
             {(["citizenship", "lalpurja", "tax_receipt", "tax_clearance"] as DocType[]).map((dt) => {
               const active = docType === dt;
@@ -247,13 +310,14 @@ export default function App() {
             })}
           </div>
 
-          {/* Live Engine & Sample Controls */}
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => {
                 setImageUrl(null);
                 setLines([]);
+                setPageCount(1);
+                setCurrentPage(1);
                 setParsed(getDemoSample(docType));
                 setMobileTab("fields");
               }}
@@ -273,7 +337,6 @@ export default function App() {
           </div>
         </div>
 
-        {/* Mobile Segmented Switcher */}
         <div className="lg:hidden px-4 pb-2.5 flex items-center gap-2">
           {(
             [
@@ -298,7 +361,6 @@ export default function App() {
         </div>
       </header>
 
-      {/* Active Document Banner */}
       <div className="no-print max-w-[1680px] w-full mx-auto px-4 sm:px-6 pt-4 pb-1">
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-[22px] bg-[#F4F0E8] border border-[#E6DFD3]">
           <div className="flex items-center gap-2.5">
@@ -313,10 +375,8 @@ export default function App() {
         </div>
       </div>
 
-      {/* Main 3-Pane Responsive Workspace */}
       <main className="flex-1 max-w-[1680px] w-full mx-auto p-4 sm:px-6 pb-6">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:h-[calc(100vh-158px)]">
-          {/* Pane 1: Scan Canvas */}
           <section
             className={`no-print lg:col-span-4 h-full min-h-[420px] ${
               mobileTab === "scan" ? "block" : "hidden lg:block"
@@ -326,20 +386,22 @@ export default function App() {
               imageUrl={imageUrl}
               imageSize={imageSize}
               lines={lines}
+              fields={parsed.fields}
+              pageCount={pageCount}
+              currentPage={currentPage}
               isRunning={isRunning}
               statusText={statusText}
               blurBoost={blurBoost}
               onToggleBlurBoost={() => setBlurBoost((v) => !v)}
               onFileSelected={handleFileSelected}
+              onPageChange={handlePageChange}
+              onAssignLineToField={handleAssignLineToField}
               onRescan={() => {
-                if (rawCanvasRef.current) {
-                  runOcr(rawCanvasRef.current, blurBoost);
-                }
+                if (rawCanvasRef.current) runOcr(rawCanvasRef.current, blurBoost);
               }}
             />
           </section>
 
-          {/* Pane 2: Smart Structured Field Editor */}
           <section
             className={`no-print lg:col-span-4 h-full min-h-[420px] ${
               mobileTab === "fields" ? "block" : "hidden lg:block"
@@ -353,7 +415,6 @@ export default function App() {
             />
           </section>
 
-          {/* Pane 3: Official Format-Preserving English Certificate */}
           <section
             className={`lg:col-span-4 h-full min-h-[420px] ${
               mobileTab === "certificate" ? "block" : "hidden lg:block"

@@ -605,13 +605,46 @@ export function snapPersonName(raw: string): SnapResult {
 
 /** Exact Bikram Sambat (B.S.) -> Gregorian (A.D.) converter for Nepali legal documents.
  *  Uses calendar offset calibration (~56 years, 8 months, 17 days) with exact month lengths. */
+const NE_MONTH_MAP: Record<string, number> = {
+  "बैशाख": 1, "वैशाख": 1, "बशाख": 1, "baisakh": 1, "baishakh": 1,
+  "जेठ": 2, "जेष्ठ": 2, "ज्येष्ठ": 2, "jestha": 2, "jeth": 2,
+  "असार": 3, "अषाढ": 3, "आषाढ": 3, "ashadh": 3, "asar": 3,
+  "साउन": 4, "श्रावण": 4, "सावन": 4, "shrawan": 4, "saun": 4,
+  "भदौ": 5, "भाद्र": 5, "भद्र": 5, "bhadra": 5, "bhadau": 5,
+  "असोज": 6, "आश्विन": 6, "अश्विन": 6, "ashwin": 6, "asoj": 6,
+  "कार्तिक": 7, "कात्तिक": 7, "kartik": 7,
+  "मंसिर": 8, "मङ्सिर": 8, "मार्ग": 8, "मार्गशीर्ष": 8, "mangsir": 8,
+  "पुष": 9, "पुस": 9, "पौष": 9, "poush": 9, "push": 9,
+  "माघ": 10, "magh": 10,
+  "फागुन": 11, "फाल्गुन": 11, "falgun": 11, "fagun": 11,
+  "चैत": 12, "चैत्र": 12, "chaitra": 12, "chait": 12,
+};
+
 export function bsToAd(bsInput: string): string {
-  const ascii = neDigitsToAscii(bsInput).replace(/[^\d/\-.]/g, " ").trim();
-  const m = ascii.match(/(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})/);
-  if (!m) return "";
-  const by = parseInt(m[1], 10);
-  const bm = parseInt(m[2], 10);
-  const bd = parseInt(m[3], 10);
+  const asciiRaw = neDigitsToAscii(bsInput);
+  let by = 0, bm = 0, bd = 0;
+
+  // Pattern 1: Numeric YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD
+  const m = asciiRaw.match(/(19\d{2}|20\d{2})\s*[/\-.,:]\s*(\d{1,2})\s*[/\-.,:]\s*(\d{1,2})/);
+  if (m) {
+    by = parseInt(m[1], 10);
+    bm = parseInt(m[2], 10);
+    bd = parseInt(m[3], 10);
+  } else {
+    // Pattern 2: Handwritten Nepali Citizenship format ("साल २०५६ महिना भाद्र गते १२" or "२०५६ भाद्र १२")
+    const ym = asciiRaw.match(/(19\d{2}|20\d{2})/);
+    if (ym) {
+      by = parseInt(ym[1], 10);
+      const low = asciiRaw.toLowerCase();
+      for (const [k, v] of Object.entries(NE_MONTH_MAP)) {
+        if (low.includes(k)) { bm = v; break; }
+      }
+      const rest = asciiRaw.replace(ym[1], " ");
+      const dm = rest.match(/\b([1-2]?\d|3[0-2])\b/);
+      if (dm) bd = parseInt(dm[1], 10);
+    }
+  }
+  if (!by || !bm || !bd) return "";
   if (by < 1950 || by > 2100 || bm < 1 || bm > 12 || bd < 1 || bd > 32) return "";
 
   // Standard Nepal B.S. month lengths (average year = 365.25 days; Baisakh 1 = April 13/14)
