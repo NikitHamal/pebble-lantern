@@ -1,0 +1,68 @@
+name: Deploy Pages
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install & Build
+        run: |
+          npm install
+          npm run build
+
+      - name: Copy ONNX Runtime Web WASM
+        run: |
+          mkdir -p dist/ort
+          cp node_modules/onnxruntime-web/dist/ort.wasm.min.js dist/ort/
+          cp node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm dist/ort/
+          cp node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs dist/ort/
+
+      - name: Fetch Fine-Tuned Glyph Core & Detector Assets
+        run: |
+          mkdir -p dist/models
+          REL_OWN="https://github.com/${{ github.repository }}/releases/download/v1.0.0"
+          REL_PUB="https://github.com/prashantchataut/ocr/releases/download/v1.0.0-preview"
+          curl -fsSL "$REL_OWN/glyph-core.int8.onnx" -o dist/models/glyph-core.int8.onnx || curl -fsSL "$REL_PUB/glyph-core.int8.onnx" -o dist/models/glyph-core.int8.onnx
+          curl -fsSL "$REL_OWN/charset.json" -o dist/models/charset.json || curl -fsSL "$REL_PUB/charset.json" -o dist/models/charset.json
+          curl -fsSL "$REL_PUB/det.onnx" -o dist/models/det.onnx
+          touch dist/.nojekyll
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
