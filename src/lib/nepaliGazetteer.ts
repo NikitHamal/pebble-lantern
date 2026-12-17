@@ -314,7 +314,6 @@ export const NEPAL_CASTES: Record<string, string> = {
   "ढुङ्गेल": "Dhungel",
   "सिटौला": "Sitaula",
   "निरौला": "Niraula",
-  "दाहाल": "Dahal",
   "अछामी": "Achhami",
   "बञ्जारा": "Banjara",
   "खड्गी": "Khadgi",
