@@ -369,28 +369,150 @@ export function parseDocument(lines: LineResult[], forcedType?: DocType): Parsed
       { key: "amountWords", label: "Amount in Words", labelNe: "अक्षरेपी", nepali: "", english: words, badge: words ? "Auto-Words" : undefined, group: "financial" },
     ];
   } else {
-    const rawRef = matchVal(sorted, /(?:चलानी\s*नं?\.?|च\.?\s*नं?\.?)\s*[:：\-]?/);
-    const rawDispatch = matchVal(sorted, /(?:पत्र\s*संख्या|प\.?\s*सं\.?)\s*[:：\-]?/);
-    const rawDate = matchVal(sorted, /मिति\s*[:：\-]?/);
-    const rawApplicant = matchVal(sorted, /(?:नाम\s*थर|श्री|सुश्री|करदाता)\s*[:：\-]?/);
-    const rawPan = matchVal(sorted, /(?:स्थायी\s*लेखा\s*नं?\.?|PAN)\s*[:：\-]?/i);
-    const rawFy = matchVal(sorted, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/);
-    const rawDist = matchVal(sorted, /जिल्ला\s*[:：\-]?/);
-    const rawMun = matchVal(sorted, /(?:नगरपालिका|महानगरपालिका|गाउँपालिका)\s*[:：\-]?/);
+    const isCodeLike = (s: string) => /[०-९0-9]{2,}/.test(s) && s.length <= 28 && !/[।]/.test(s);
+    const extractFy = (s: string) => {
+      const m = s.match(/([०-९0-9]{4}\s*[./\-]\s*[०-९0-9]{2,4})/);
+      return m ? m[1].replace(/\s+/g, "") : "";
+    };
+    const extractCode = (s: string) => {
+      const m = s.match(/([०-९0-9][०-९0-9\-./]{1,22})/);
+      return m ? m[1].replace(/\s+/g, "") : "";
+    };
+
+    const rawRefCand = matchVal(sorted, /(?:चलानी\s*नं?\.?|च\.?\s*नं?\.?)\s*[:：\-]?/);
+    const rawCertNoLine = sorted.find((l) => /^नं\.?\s*[:：\-]?\s*[०-९0-9]/.test(l.text.trim()))?.text || "";
+    const rawRef = isCodeLike(rawRefCand)
+      ? extractCode(rawRefCand)
+      : extractCode(rawCertNoLine.replace(/^नं\.?\s*[:：\-]?/, ""));
+
+    const rawDispatchCand = matchVal(sorted, /(?:पत्र\s*संख्या|प\.?\s*सं\.?)\s*[:：\-]?/);
+    const rawDispatch = isCodeLike(rawDispatchCand) ? extractCode(rawDispatchCand) : "";
+
+    const rawDateCand =
+      matchVal(sorted, /(?:प्रमाण\s*पत्र\s*तयार\s*मिति|जारी\s*मिति|मिति)\s*[:：\-]?/) ||
+      matchVal(sorted, /प्रिन्ट\s*मिति\s*[:：\-]?/);
+    const rawDateMatch = rawDateCand.match(/([०-९0-9]{4}\s*[./\-]\s*[०-९0-9]{1,2}\s*[./\-]\s*[०-९0-9]{1,2})/);
+    const rawDate = rawDateMatch ? rawDateMatch[1].replace(/\s+/g, "") : rawDateCand;
+
+    const rawApplicantLine = sorted.find((l) => /^(?:श्री|सुश्री|करदाता|नाम\s*थर)\s*[:：\-]?\s*\S/.test(l.text.trim()));
+    const rawApplicant = rawApplicantLine
+      ? rawApplicantLine.text.trim().replace(/^(?:श्री|सुश्री|करदाताको\s*नाम|करदाता|नाम\s*थर)\s*[:：\-]?\s*/, "")
+      : matchVal(sorted, /(?:नाम\s*थर|श्री|सुश्री|करदाता)\s*[:：\-]?/);
+
+    const rawPanCand = matchVal(sorted, /(?:स्थायी\s*लेखा\s*नं?\.?|PAN)\s*[:：\-]?/i);
+    const rawPan = (neDigitsToAscii(rawPanCand).match(/\d{9}/) ? rawPanCand.match(/[०-९0-9]{9}/)?.[0] || rawPanCand : extractCode(rawPanCand));
+
+    const fyLine = sorted.find((l) => /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?\s*[०-९0-9]{4}/.test(l.text));
+    const rawFy = fyLine
+      ? extractFy(fyLine.text.slice(fyLine.text.search(/(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)/)))
+      : extractFy(matchVal(sorted, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/));
+
+    // Issuing Office: Inland Revenue Office / Taxpayer Service Office / Municipality
+    const IRO_BRANCH_EN: Record<string, string> = {
+      "नयाँबानेश्वर": "New Baneshwor",
+      "नयाबानेश्वर": "New Baneshwor",
+      "बानेश्वर": "Baneshwor",
+      "बालाजु": "Balaju",
+      "चाबहिल": "Chabahil",
+      "कलंकी": "Kalanki",
+      "पुतलीसडक": "Putalisadak",
+      "त्रिपुरेश्वर": "Tripureshwor",
+      "महाराजगञ्ज": "Maharajgunj",
+      "ललितपुर": "Lalitpur",
+      "भक्तपुर": "Bhaktapur",
+      "पोखरा": "Pokhara",
+      "हेटौंडा": "Hetauda",
+      "हेटौडा": "Hetauda",
+      "भरतपुर": "Bharatpur",
+      "विराटनगर": "Biratnagar",
+      "वीरगञ्ज": "Birgunj",
+      "बुटवल": "Butwal",
+      "धरान": "Dharan",
+      "नेपालगञ्ज": "Nepalgunj",
+      "धनगढी": "Dhangadhi",
+      "जनकपुर": "Janakpur",
+    };
+    const iroLine = sorted.find((l) => /आन्तरिक\s*राजस्व\s*कार्यालय/.test(l.text))?.text.trim() || "";
+    const tsoLine = sorted.find((l) => /करदाता\s*सेवा\s*कार्यालय/.test(l.text))?.text.trim() || "";
+    const munLine = sorted.find((l) => /(?:महानगरपालिका|उपमहानगरपालिका|नगरपालिका|गाउँपालिका)/.test(l.text))?.text.trim() || "";
+
+    let officeNe = "";
+    let officeEn = "";
+    let officeSnapped = false;
+    if (iroLine) {
+      officeNe = iroLine;
+      const branchNe = iroLine.replace(/.*आन्तरिक\s*राजस्व\s*कार्यालय\s*[,:\-]?\s*/, "").trim();
+      const branchSnap = IRO_BRANCH_EN[branchNe] || snapMunicipality(branchNe).english || transliterateDeva(branchNe);
+      officeEn = branchSnap ? `Inland Revenue Office, ${branchSnap}` : "Inland Revenue Office";
+      officeSnapped = Boolean(IRO_BRANCH_EN[branchNe]);
+    } else if (tsoLine) {
+      officeNe = tsoLine;
+      const branchNe = tsoLine.replace(/.*करदाता\s*सेवा\s*कार्यालय\s*[,:\-]?\s*/, "").trim();
+      const branchSnap = IRO_BRANCH_EN[branchNe] || snapMunicipality(branchNe).english || transliterateDeva(branchNe);
+      officeEn = branchSnap ? `Taxpayer Service Office, ${branchSnap}` : "Taxpayer Service Office";
+      officeSnapped = Boolean(IRO_BRANCH_EN[branchNe]);
+    } else if (munLine) {
+      const mSnap = snapMunicipality(munLine);
+      officeNe = mSnap.nepali || munLine;
+      officeEn = mSnap.english || transliterateDeva(neDigitsToAscii(munLine));
+      officeSnapped = mSnap.snapped;
+    }
+
+    // District: match "<District> जिल्ला", explicit "जिल्ला: <District>", or known district in address lines
+    let rawDist = "";
+    for (const l of sorted) {
+      const mAfter = l.text.match(/जिल्ला\s*[:：\-]\s*([\u0900-\u097F]{2,20})/);
+      if (mAfter) {
+        rawDist = mAfter[1];
+        break;
+      }
+      const mBefore = l.text.match(/([\u0900-\u097F]{2,20})\s+जिल्ला/);
+      if (mBefore) {
+        rawDist = mBefore[1];
+        break;
+      }
+    }
+    if (!rawDist) {
+      for (const l of sorted) {
+        const parts = l.text.split(/[,\s/·]+/).filter((w) => w.length >= 3);
+        for (const w of parts) {
+          const cand = snapDistrict(w);
+          if (cand.snapped) {
+            rawDist = cand.nepali;
+            break;
+          }
+        }
+        if (rawDist) break;
+      }
+    }
+
+    // Bottom income / tax table cells (e.g. पारिश्रमिक आय रु | दाखिला भएको आयकर रु)
+    let rawIncome = "";
+    let rawTaxPaid = "";
+    const incomeHdr = sorted.find((l) => /पारिश्रमिक\s*आय|करयोग्य\s*आय/.test(l.text));
+    if (incomeHdr) {
+      const numsBelow = sorted
+        .filter((l) => l.box[1] > incomeHdr.box[1] && l.box[1] < incomeHdr.box[1] + 120 && /^[०-९0-9,]+\.[०-९0-9]{2}$/.test(l.text.trim()))
+        .sort((a, b) => a.box[0] - b.box[0]);
+      if (numsBelow.length >= 1) rawIncome = numsBelow[0].text.trim();
+      if (numsBelow.length >= 2) rawTaxPaid = numsBelow[1].text.trim();
+    }
 
     const nameSnap = snapPersonName(rawApplicant);
     const distSnap = snapDistrict(rawDist);
-    const munSnap = snapMunicipality(rawMun);
     const dateAd = bsToAd(rawDate);
+    const fyEn = neDigitsToAscii(rawFy).replace(/\./g, "/");
 
     fields = [
-      { key: "refNo", label: "Reference / Chalani No.", labelNe: "च.नं.", nepali: rawRef, english: neDigitsToAscii(rawRef), group: "office" },
+      { key: "refNo", label: "Reference / Cert. No.", labelNe: "च.नं. / नं.", nepali: rawRef, english: neDigitsToAscii(rawRef), group: "office" },
       { key: "dispatchNo", label: "Dispatch / Patra Sankhya", labelNe: "प.सं.", nepali: rawDispatch, english: neDigitsToAscii(rawDispatch), group: "office" },
       { key: "issueDate", label: "Certificate Date", labelNe: "मिति", nepali: rawDate, english: dateAd ? `${neDigitsToAscii(rawDate)} B.S. (${dateAd})` : neDigitsToAscii(rawDate), badge: dateAd ? "B.S. → A.D." : undefined, group: "office" },
       { key: "applicantName", label: "Applicant / Entity Name", labelNe: "निवेदक / करदाताको नाम", nepali: nameSnap.nepali, english: nameSnap.english, snapped: nameSnap.snapped, rawOcr: rawApplicant, group: "identity" },
-      { key: "panNo", label: "PAN Number (if applicable)", labelNe: "स्थायी लेखा नं.", nepali: rawPan, english: neDigitsToAscii(rawPan), group: "financial" },
-      { key: "fiscalYear", label: "Cleared Fiscal Year(s)", labelNe: "आर्थिक वर्ष", nepali: rawFy, english: neDigitsToAscii(rawFy), group: "financial" },
-      { key: "municipality", label: "Issuing Municipality / Office", labelNe: "कार्यालय / न.पा.", nepali: munSnap.nepali, english: munSnap.english || transliterateDeva(neDigitsToAscii(rawMun)), snapped: munSnap.snapped, rawOcr: rawMun, group: "address" },
+      { key: "panNo", label: "PAN Number", labelNe: "स्थायी लेखा नं.", nepali: rawPan, english: neDigitsToAscii(rawPan).replace(/[^\d]/g, ""), group: "financial" },
+      { key: "fiscalYear", label: "Cleared Fiscal Year(s)", labelNe: "आर्थिक वर्ष", nepali: rawFy, english: fyEn, group: "financial" },
+      { key: "taxableIncome", label: "Remuneration / Income (NPR)", labelNe: "पारिश्रमिक आय रु.", nepali: rawIncome, english: rawIncome ? `NPR ${neDigitsToAscii(rawIncome)}` : "", group: "financial" },
+      { key: "taxPaid", label: "Income Tax Paid (NPR)", labelNe: "दाखिला आयकर रु.", nepali: rawTaxPaid, english: rawTaxPaid ? `NPR ${neDigitsToAscii(rawTaxPaid)}` : "", group: "financial" },
+      { key: "municipality", label: "Issuing Office", labelNe: "कार्यालय / न.पा.", nepali: officeNe, english: officeEn, snapped: officeSnapped, rawOcr: iroLine || tsoLine || munLine, group: "address" },
       { key: "district", label: "District", labelNe: "जिल्ला", nepali: distSnap.nepali, english: distSnap.english, snapped: distSnap.snapped, rawOcr: rawDist, badge: distSnap.meta, group: "address" },
     ];
   }
