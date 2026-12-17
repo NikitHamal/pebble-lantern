@@ -2,25 +2,15 @@
 
 @layer base {
   :root {
-    /* Material 3 Expressive Tonal System — Warm Alabaster · Deep Indigo · Himalayan Terracotta */
-    --md-surface: #fcf9f4;
-    --md-surface-container-lowest: #ffffff;
-    --md-surface-container-low: #f6f2ea;
-    --md-surface-container: #efeae0;
-    --md-surface-container-high: #e8e1d5;
+    --md-surface: #faf8f5;
+    --md-surface-low: #f3efe8;
+    --md-surface-container: #ebe5dc;
+    --md-surface-high: #e2dbd0;
     --md-primary: #1b365d;
-    --md-on-primary: #ffffff;
-    --md-primary-container: #d6e3ff;
-    --md-on-primary-container: #071e3f;
-    --md-secondary: #515d76;
-    --md-secondary-container: #dde3f4;
-    --md-tertiary: #c4492d;
-    --md-tertiary-container: #ffdad1;
-    --md-on-tertiary-container: #3b0902;
-    --md-success: #146c43;
-    --md-success-container: #d1f4e0;
-    --md-outline: #d7cfc2;
-    --md-outline-variant: #e7e0d4;
+    --md-primary-container: #dce5f2;
+    --md-tertiary: #b84228;
+    --md-tertiary-container: #f8ddd6;
+    --md-outline: #d8d0c5;
   }
 
   html,
@@ -29,7 +19,6 @@
     background-color: var(--md-surface);
     color: #191c20;
     -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
     overscroll-behavior-y: none;
   }
 }
@@ -42,54 +31,23 @@
   font-family: "Crimson Pro", Georgia, "Times New Roman", serif;
 }
 
-/* Material 3 Expressive Spring Motion */
-.m3-spring {
-  transition: transform 260ms cubic-bezier(0.34, 1.56, 0.64, 1),
-    background-color 200ms ease,
-    border-color 200ms ease,
-    box-shadow 220ms ease,
-    color 180ms ease;
+/* Crisp flat transitions — zero bounce, zero shadows */
+.m3-flat {
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 
-.m3-spring:active {
-  transform: scale(0.97);
-}
-
-@keyframes scanPulse {
-  0% {
-    transform: translateY(0%);
-    opacity: 0.25;
-  }
-  50% {
-    opacity: 0.92;
-  }
-  100% {
-    transform: translateY(100%);
-    opacity: 0.25;
-  }
-}
-
-.scan-beam {
-  animation: scanPulse 1.9s ease-in-out infinite;
-}
-
-/* Clean subtle scrollbars */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #d3cabd;
+  background: #cfc6b9;
   border-radius: 999px;
 }
-::-webkit-scrollbar-thumb:hover {
-  background: #b5aa99;
-}
 
-/* Official A4 Print Styles — prints ONLY the formatted English translation certificate */
 @media print {
   @page {
     size: A4 portrait;
@@ -104,7 +62,6 @@
   }
   .print-only-sheet {
     display: block !important;
-    box-shadow: none !important;
     border: none !important;
     padding: 0 !important;
     margin: 0 !important;

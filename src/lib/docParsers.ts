@@ -196,9 +196,11 @@ export function parseDocument(lines: LineResult[], forcedType?: DocType): Parsed
       matchVal(frontLines, /लि[ङ्गङग]+\s*[:：\-]?/) ||
       matchVal(backLines, /Sex\s*[:：\-]?/i);
 
-    // Date of Birth (Nepali B.S. + English back A.D.)
+    // Date of Birth (Nepali B.S. + English back A.D.) — strictly validate date/year so address lines are never grabbed
+    const isDateLike = (s: string) => /(?:साल|महिना|गते|(?:२०|१९|20|19)[०-९0-9]{2}|[०-९0-9]{2,4}[-/.][०-९0-9]{1,2})/.test(s);
+    const dobCand = matchVal(frontLines, /जन्म\s*मिति\s*[:：\-]?/);
     const rawDob =
-      matchVal(frontLines, /जन्म\s*मिति\s*[:：\-]?/) ||
+      (isDateLike(dobCand) ? dobCand : "") ||
       (joined.match(/साल\s*[:：]?\s*[०-९0-9]{4}\s*महिना\s*[:：]?\s*\S+\s*गते\s*[:：]?\s*[०-९0-9]{1,2}/)?.[0] ?? "") ||
       (joined.match(/(?:२०|१९|20|19)[०-९0-9]{2}[-/.][०-९0-9]{1,2}[-/.][०-९0-9]{1,2}/)?.[0] ?? "");
     const backJoined = backLines.map((l) => l.text).join(" ");
@@ -292,13 +294,13 @@ export function parseDocument(lines: LineResult[], forcedType?: DocType): Parsed
       { key: "citizenshipNo", label: "Citizenship Certificate No.", labelNe: "ना.प्र.नं.", nepali: rawNo, english: neDigitsToAscii(rawNo), group: "identity" },
       { key: "fullName", label: "Full Name", labelNe: "नाम थर", nepali: nameSnap.nepali, english: finalNameEn, snapped: nameSnap.snapped || !!rawNameEn, rawOcr: rawNameNe || rawNameEn, badge: rawNameEn ? "Front+Back" : undefined, group: "identity" },
       { key: "sex", label: "Sex", labelNe: "लिङ्ग", nepali: rawSex || (sexEn === "Female" ? "महिला" : sexEn === "Male" ? "पुरुष" : ""), english: sexEn, group: "identity" },
-      { key: "dateOfBirth", label: "Date of Birth", labelNe: "जन्म मिति", nepali: rawDob, english: dobAd ? `${neDigitsToAscii(rawDob)} B.S. (${dobAd})` : neDigitsToAscii(rawDob), badge: dobAd ? "B.S. → A.D." : undefined, group: "identity" },
+      { key: "dateOfBirth", label: "Date of Birth", labelNe: "जन्म मिति", nepali: rawDob, english: dobAd ? (rawDob ? `${neDigitsToAscii(rawDob).replace(/[\u0900-\u097F]+/g, " ").replace(/\s+/g, " ").trim()} B.S. (${dobAd})` : dobAd) : transliterateDeva(neDigitsToAscii(rawDob)), badge: dobAd ? "B.S. → A.D." : undefined, group: "identity" },
       { key: "citizenshipType", label: "Citizenship Type", labelNe: "नागरिकताको किसिम", nepali: rawType || "वंशज", english: ctzTypeEn, group: "identity" },
       { key: "birthDistrict", label: "Birth Place (District)", labelNe: "जन्म स्थान (जिल्ला)", nepali: birthDistSnap.nepali || distSnap.nepali, english: birthDistSnap.english || distSnap.english, snapped: birthDistSnap.snapped, rawOcr: rawBirthDist, badge: birthDistSnap.meta || distSnap.meta, group: "address" },
-      { key: "birthMunicipality", label: "Birth Place (VDC / Municipality)", labelNe: "जन्म स्थान (गा.वि.स. / न.पा.)", nepali: birthMunSnap.nepali || rawBirthMun, english: birthMunSnap.english || rawBirthMun, snapped: birthMunSnap.snapped, rawOcr: rawBirthMun, group: "address" },
+      { key: "birthMunicipality", label: "Birth Place (VDC / Municipality)", labelNe: "जन्म स्थान (गा.वि.स. / न.पा.)", nepali: birthMunSnap.nepali || rawBirthMun, english: birthMunSnap.english || transliterateDeva(neDigitsToAscii(rawBirthMun)), snapped: birthMunSnap.snapped, rawOcr: rawBirthMun, group: "address" },
       { key: "birthWardNo", label: "Birth Ward No.", labelNe: "जन्म वडा नं.", nepali: rawBirthWard, english: neDigitsToAscii(rawBirthWard).replace(/[^\d]/g, ""), group: "address" },
       { key: "district", label: "Permanent District", labelNe: "स्थायी जिल्ला", nepali: distSnap.nepali, english: distSnap.english, snapped: distSnap.snapped, rawOcr: rawDist, badge: distSnap.meta, group: "address" },
-      { key: "municipality", label: "Permanent Municipality / VDC", labelNe: "स्थायी न.पा. / गा.वि.स.", nepali: munSnap.nepali, english: munSnap.english, snapped: munSnap.snapped, rawOcr: rawMun, group: "address" },
+      { key: "municipality", label: "Permanent Municipality / VDC", labelNe: "स्थायी न.पा. / गा.वि.स.", nepali: munSnap.nepali, english: munSnap.english || transliterateDeva(neDigitsToAscii(rawMun)), snapped: munSnap.snapped, rawOcr: rawMun, group: "address" },
       { key: "wardNo", label: "Permanent Ward No.", labelNe: "स्थायी वडा नं.", nepali: rawWard, english: neDigitsToAscii(rawWard).replace(/[^\d]/g, ""), group: "address" },
       { key: "fatherName", label: "Father's Full Name", labelNe: "बाबुको नाम थर", nepali: fatherSnap.nepali, english: fatherSnap.english, snapped: fatherSnap.snapped, rawOcr: rawFather, group: "family" },
       { key: "fatherCitizenshipNo", label: "Father's C.C. No.", labelNe: "बाबुको ना.प्र.नं.", nepali: rawFatherNo, english: neDigitsToAscii(rawFatherNo), group: "family" },
@@ -331,7 +333,7 @@ export function parseDocument(lines: LineResult[], forcedType?: DocType): Parsed
       { key: "ownerName", label: "Landowner Full Name", labelNe: "जग्गाधनीको नाम थर", nepali: ownerSnap.nepali, english: ownerSnap.english, snapped: ownerSnap.snapped, rawOcr: rawOwner, group: "identity" },
       { key: "fatherName", label: "Father / Husband's Name", labelNe: "बाबु / पतिको नाम", nepali: fatherSnap.nepali, english: fatherSnap.english, snapped: fatherSnap.snapped, rawOcr: rawFather, group: "family" },
       { key: "district", label: "District", labelNe: "जिल्ला", nepali: distSnap.nepali, english: distSnap.english, snapped: distSnap.snapped, rawOcr: rawDist, badge: distSnap.meta, group: "address" },
-      { key: "municipality", label: "Municipality / VDC", labelNe: "न.पा. / गा.वि.स.", nepali: munSnap.nepali, english: munSnap.english, snapped: munSnap.snapped, rawOcr: rawMun, group: "address" },
+      { key: "municipality", label: "Municipality / VDC", labelNe: "न.पा. / गा.वि.स.", nepali: munSnap.nepali, english: munSnap.english || transliterateDeva(neDigitsToAscii(rawMun)), snapped: munSnap.snapped, rawOcr: rawMun, group: "address" },
       { key: "wardNo", label: "Ward No.", labelNe: "वडा नं.", nepali: rawWard, english: neDigitsToAscii(rawWard), group: "address" },
       { key: "sheetNo", label: "Map Sheet No.", labelNe: "नक्सा सिट नं.", nepali: rawSheet, english: neDigitsToAscii(rawSheet), group: "property" },
       { key: "kittaNo", label: "Plot / Parcel (Kitta) No.", labelNe: "कित्ता नं.", nepali: rawKitta, english: neDigitsToAscii(rawKitta), group: "property" },
@@ -360,7 +362,7 @@ export function parseDocument(lines: LineResult[], forcedType?: DocType): Parsed
       { key: "fiscalYear", label: "Fiscal Year", labelNe: "आर्थिक वर्ष", nepali: rawFy, english: neDigitsToAscii(rawFy), group: "financial" },
       { key: "paymentDate", label: "Payment Date", labelNe: "मिति", nepali: rawDate, english: dateAd ? `${neDigitsToAscii(rawDate)} B.S. (${dateAd})` : neDigitsToAscii(rawDate), badge: dateAd ? "B.S. → A.D." : undefined, group: "office" },
       { key: "taxpayerName", label: "Taxpayer Full Name", labelNe: "करदाताको नाम", nepali: nameSnap.nepali, english: nameSnap.english, snapped: nameSnap.snapped, rawOcr: rawTaxpayer, group: "identity" },
-      { key: "municipality", label: "Issuing Municipality / Ward", labelNe: "नगरपालिका / वडा", nepali: munSnap.nepali, english: munSnap.english, snapped: munSnap.snapped, rawOcr: rawMun, group: "address" },
+      { key: "municipality", label: "Issuing Municipality / Ward", labelNe: "नगरपालिका / वडा", nepali: munSnap.nepali, english: munSnap.english || transliterateDeva(neDigitsToAscii(rawMun)), snapped: munSnap.snapped, rawOcr: rawMun, group: "address" },
       { key: "district", label: "District", labelNe: "जिल्ला", nepali: distSnap.nepali, english: distSnap.english, snapped: distSnap.snapped, rawOcr: rawDist, badge: distSnap.meta, group: "address" },
       { key: "kittaNo", label: "Parcel / Kitta No.", labelNe: "कित्ता नं.", nepali: rawKitta, english: neDigitsToAscii(rawKitta), group: "property" },
       { key: "totalPaid", label: "Total Tax Paid (NPR)", labelNe: "जम्मा बुझाएको रकम", nepali: rawTotal, english: rawTotal ? `NPR ${neDigitsToAscii(rawTotal)}` : "", group: "financial" },
@@ -388,7 +390,7 @@ export function parseDocument(lines: LineResult[], forcedType?: DocType): Parsed
       { key: "applicantName", label: "Applicant / Entity Name", labelNe: "निवेदक / करदाताको नाम", nepali: nameSnap.nepali, english: nameSnap.english, snapped: nameSnap.snapped, rawOcr: rawApplicant, group: "identity" },
       { key: "panNo", label: "PAN Number (if applicable)", labelNe: "स्थायी लेखा नं.", nepali: rawPan, english: neDigitsToAscii(rawPan), group: "financial" },
       { key: "fiscalYear", label: "Cleared Fiscal Year(s)", labelNe: "आर्थिक वर्ष", nepali: rawFy, english: neDigitsToAscii(rawFy), group: "financial" },
-      { key: "municipality", label: "Issuing Municipality / Office", labelNe: "कार्यालय / न.पा.", nepali: munSnap.nepali, english: munSnap.english, snapped: munSnap.snapped, rawOcr: rawMun, group: "address" },
+      { key: "municipality", label: "Issuing Municipality / Office", labelNe: "कार्यालय / न.पा.", nepali: munSnap.nepali, english: munSnap.english || transliterateDeva(neDigitsToAscii(rawMun)), snapped: munSnap.snapped, rawOcr: rawMun, group: "address" },
       { key: "district", label: "District", labelNe: "जिल्ला", nepali: distSnap.nepali, english: distSnap.english, snapped: distSnap.snapped, rawOcr: rawDist, badge: distSnap.meta, group: "address" },
     ];
   }

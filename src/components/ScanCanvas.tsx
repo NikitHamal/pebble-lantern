@@ -1,12 +1,10 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useRef, useState } from "react";
 import {
-  Camera,
   ChevronLeft,
   ChevronRight,
   Eye,
   EyeOff,
   RotateCw,
-  Sparkles,
   Upload,
   Wand2,
   ZoomIn,
@@ -49,61 +47,50 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
   onRescan,
 }) => {
   const fileRef = useRef<HTMLInputElement>(null);
-  const cameraRef = useRef<HTMLInputElement>(null);
   const [showBoxes, setShowBoxes] = useState(true);
   const [zoom, setZoom] = useState(1);
-  const [rot, setRot] = useState(0);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
-  const [dragActive, setDragActive] = useState(false);
+  const [assignKey, setAssignKey] = useState<string>("");
 
-  useEffect(() => {
-    setSelectedIdx(null);
-    setZoom(1);
-    setRot(0);
-  }, [imageUrl]);
-
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    setDragActive(false);
-    const f = e.dataTransfer.files?.[0];
-    if (f) onFileSelected(f);
-  };
+  const selectedLine = selectedIdx !== null ? lines[selectedIdx] : null;
 
   return (
-    <div className="flex flex-col h-full bg-white rounded-[28px] border border-[#E6DFD3] shadow-[0_2px_16px_rgba(29,53,87,0.05)] overflow-hidden">
-      {/* Top Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 bg-[#F4F0E8]/70 border-b border-[#EAE3D7]">
-        <div className="flex items-center gap-2">
-          <span className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-[#1D3557] text-white">
-            <Sparkles className="w-4 h-4" />
-          </span>
-          <div>
-            <h2 className="text-sm font-semibold text-[#1D3557] leading-tight">Source Scan</h2>
-            <p className="text-[11px] text-[#666A73] leading-tight">
-              {lines.length > 0 ? `${lines.length} lines detected on-device` : "Private on-device OCR"}
-            </p>
-          </div>
-        </div>
+    <div className="flex flex-col h-full bg-[#F3EFE8] rounded-2xl border border-[#DFD8CC] overflow-hidden">
+      <input
+        ref={fileRef}
+        type="file"
+        accept="image/*,application/pdf"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onFileSelected(f);
+          e.target.value = "";
+        }}
+      />
 
-        <div className="flex items-center gap-1.5">
+      {/* Compact single-row toolbar */}
+      <div className="px-2.5 py-2 bg-[#EBE5DC] border-b border-[#DFD8CC] flex flex-wrap items-center justify-between gap-1.5">
+        <div className="flex items-center gap-1">
           {pageCount > 1 && (
-            <div className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-white border border-[#E2DACD] text-[11px] font-semibold text-[#1D3557]">
+            <div className="inline-flex items-center rounded-full bg-[#FAF8F5] border border-[#D8D0C5] px-1 py-0.5 text-xs font-semibold text-[#1B365D]">
               <button
                 type="button"
                 disabled={currentPage <= 1 || isRunning}
                 onClick={() => onPageChange(currentPage - 1)}
-                className="p-0.5 rounded-full hover:bg-[#EAE5DD] disabled:opacity-30 cursor-pointer"
+                className="p-0.5 rounded-full hover:bg-[#EBE5DC] disabled:opacity-35 cursor-pointer"
+                title="Previous page"
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
               </button>
-              <span>
+              <span className="px-1.5 tabular-nums">
                 {currentPage}/{pageCount}
               </span>
               <button
                 type="button"
                 disabled={currentPage >= pageCount || isRunning}
                 onClick={() => onPageChange(currentPage + 1)}
-                className="p-0.5 rounded-full hover:bg-[#EAE5DD] disabled:opacity-30 cursor-pointer"
+                className="p-0.5 rounded-full hover:bg-[#EBE5DC] disabled:opacity-35 cursor-pointer"
+                title="Next page"
               >
                 <ChevronRight className="w-3.5 h-3.5" />
               </button>
@@ -112,150 +99,95 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
 
           <button
             type="button"
+            onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))}
+            className="p-1.5 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-[#1B365D] hover:bg-white cursor-pointer"
+            title="Zoom out"
+          >
+            <ZoomOut className="w-3.5 h-3.5" />
+          </button>
+          <span className="text-[11px] font-semibold text-[#4E5563] tabular-nums w-9 text-center">
+            {Math.round(zoom * 100)}%
+          </span>
+          <button
+            type="button"
+            onClick={() => setZoom((z) => Math.min(2.5, +(z + 0.25).toFixed(2)))}
+            className="p-1.5 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-[#1B365D] hover:bg-white cursor-pointer"
+            title="Zoom in"
+          >
+            <ZoomIn className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setShowBoxes((v) => !v)}
+            className={`m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer border ${
+              showBoxes
+                ? "bg-[#DCE5F2] border-[#C4D3E8] text-[#1B365D]"
+                : "bg-[#FAF8F5] border-[#D8D0C5] text-[#4E5563]"
+            }`}
+          >
+            {showBoxes ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+            <span>Boxes</span>
+          </button>
+
+          <button
+            type="button"
             onClick={onToggleBlurBoost}
-            title="Enhances blurry phone photos & suppresses red stamps before OCR"
-            className={`m3-spring inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer ${
+            className={`m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer border ${
               blurBoost
-                ? "bg-[#FDE4DC] text-[#9A2E17] ring-1 ring-[#C84B31]/30"
-                : "bg-[#EAE5DD] text-[#4A4E57] hover:bg-[#DFD9CE]"
+                ? "bg-[#F8DDD6] border-[#EBC4BA] text-[#7A2311]"
+                : "bg-[#FAF8F5] border-[#D8D0C5] text-[#4E5563]"
             }`}
           >
             <Wand2 className="w-3.5 h-3.5" />
-            <span>Blur Boost {blurBoost ? "ON" : "OFF"}</span>
+            <span>Boost</span>
           </button>
 
           {imageUrl && (
-            <>
-              <button
-                type="button"
-                onClick={() => setShowBoxes((v) => !v)}
-                className="m3-spring p-1.5 rounded-full bg-[#EAE5DD] text-[#353942] hover:bg-[#DDD6C9] cursor-pointer"
-                title={showBoxes ? "Hide OCR boxes" : "Show OCR boxes"}
-              >
-                {showBoxes ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-              </button>
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.min(2.2, +(z + 0.25).toFixed(2)))}
-                className="m3-spring p-1.5 rounded-full bg-[#EAE5DD] text-[#353942] hover:bg-[#DDD6C9] cursor-pointer"
-                title="Zoom in"
-              >
-                <ZoomIn className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.max(0.75, +(z - 0.25).toFixed(2)))}
-                className="m3-spring p-1.5 rounded-full bg-[#EAE5DD] text-[#353942] hover:bg-[#DDD6C9] cursor-pointer"
-                title="Zoom out"
-              >
-                <ZoomOut className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setRot((r) => (r + 90) % 360)}
-                className="m3-spring p-1.5 rounded-full bg-[#EAE5DD] text-[#353942] hover:bg-[#DDD6C9] cursor-pointer"
-                title="Rotate 90°"
-              >
-                <RotateCw className="w-3.5 h-3.5" />
-              </button>
-            </>
+            <button
+              type="button"
+              disabled={isRunning}
+              onClick={onRescan}
+              className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-xs font-medium text-[#1B365D] hover:bg-white disabled:opacity-40 cursor-pointer"
+            >
+              <RotateCw className={`w-3.5 h-3.5 ${isRunning ? "animate-spin" : ""}`} />
+              <span>Rescan</span>
+            </button>
           )}
         </div>
       </div>
 
-      {/* Canvas / Dropzone */}
-      <div
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragActive(true);
-        }}
-        onDragLeave={() => setDragActive(false)}
-        onDrop={handleDrop}
-        className={`relative flex-1 min-h-[280px] overflow-auto flex items-center justify-center p-4 transition-colors ${
-          dragActive ? "bg-[#D8E4F8]/40" : "bg-[#FAF8F4]"
-        }`}
-      >
-        <input
-          ref={fileRef}
-          type="file"
-          accept="image/*,application/pdf"
-          className="hidden"
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) onFileSelected(f);
-            e.target.value = "";
-          }}
-        />
-        <input
-          ref={cameraRef}
-          type="file"
-          accept="image/*"
-          capture="environment"
-          className="hidden"
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) onFileSelected(f);
-            e.target.value = "";
-          }}
-        />
-
+      {/* Canvas Viewport */}
+      <div className="flex-1 overflow-auto relative bg-[#FAF8F5] flex items-start justify-center p-3">
         {!imageUrl ? (
-          <div className="w-full max-w-sm text-center py-8 px-6 rounded-[28px] border-2 border-dashed border-[#D3CBBF] bg-white/80">
-            <div className="mx-auto mb-4 h-14 w-14 rounded-[20px] bg-[#D8E4F8] text-[#1D3557] flex items-center justify-center">
-              <Upload className="w-7 h-7" />
+          <div
+            onClick={() => fileRef.current?.click()}
+            className="m-auto w-full max-w-sm rounded-2xl border-2 border-dashed border-[#CFC6B8] bg-[#F3EFE8] hover:border-[#1B365D] p-8 text-center space-y-3 cursor-pointer m3-flat"
+          >
+            <div className="mx-auto h-11 w-11 rounded-2xl bg-[#DCE5F2] text-[#1B365D] flex items-center justify-center">
+              <Upload className="w-5 h-5" />
             </div>
-            <h3 className="text-base font-semibold text-[#1D3557]">Drop a Nepali document or photo</h3>
-            <p className="mt-1.5 text-xs text-[#616670] leading-relaxed">
-              Citizenship, Lalpurja, Tax Receipt, or Tax Clearance — JPG, PNG, or multi-page PDF. Runs 100% locally in your browser.
-            </p>
-            <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => fileRef.current?.click()}
-                className="m3-spring inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-[#1D3557] text-white text-xs font-semibold shadow-sm hover:bg-[#152843] cursor-pointer"
-              >
-                <Upload className="w-4 h-4" />
-                Upload File
-              </button>
-              <button
-                type="button"
-                onClick={() => cameraRef.current?.click()}
-                className="m3-spring inline-flex items-center gap-2 px-4 py-2.5 rounded-full bg-[#FDE4DC] text-[#9A2E17] text-xs font-semibold hover:bg-[#FAD4C8] cursor-pointer"
-              >
-                <Camera className="w-4 h-4" />
-                Camera
-              </button>
-            </div>
+            <div className="text-sm font-semibold text-[#1B365D]">Open Image or PDF</div>
           </div>
         ) : (
           <div
-            className="relative inline-block origin-center transition-transform duration-200"
-            style={{ transform: `scale(${zoom}) rotate(${rot}deg)` }}
+            className="relative inline-block origin-top-left"
+            style={{ width: `${Math.round(zoom * 100)}%`, maxWidth: zoom === 1 ? "100%" : "none" }}
           >
             <img
               src={imageUrl}
-              alt="Uploaded document"
-              className={`max-h-[460px] w-auto rounded-2xl shadow-md block select-none ${
-                blurBoost ? "contrast-115 saturate-90" : ""
-              }`}
+              alt="Scan"
+              className="block w-full h-auto rounded-lg border border-[#E2DBD0]"
             />
-
-            {isRunning && (
-              <div className="absolute inset-0 rounded-2xl overflow-hidden pointer-events-none">
-                <div className="scan-beam w-full h-1.5 bg-gradient-to-r from-transparent via-[#C84B31] to-transparent shadow-[0_0_20px_#C84B31]" />
-                <div className="absolute inset-x-3 bottom-3 px-3.5 py-2 rounded-full bg-[#1D3557]/90 text-white text-xs font-medium backdrop-blur-md text-center">
-                  {statusText || "Running on-device Glyph Core OCR…"}
-                </div>
-              </div>
-            )}
-
-            {showBoxes && imageSize && lines.length > 0 && (
+            {showBoxes && imageSize && imageSize.w > 0 && (
               <svg
                 viewBox={`0 0 ${imageSize.w} ${imageSize.h}`}
-                className="absolute inset-0 w-full h-full rounded-2xl"
+                className="absolute inset-0 w-full h-full"
               >
-                {lines.map((l, idx) => {
-                  const [x, y, w, h] = l.box;
+                {lines.map((ln, idx) => {
+                  const [x, y, w, h] = ln.box;
                   const active = selectedIdx === idx;
                   return (
                     <rect
@@ -264,12 +196,15 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
                       y={y}
                       width={w}
                       height={h}
-                      rx={4}
-                      onClick={() => setSelectedIdx(active ? null : idx)}
-                      className="cursor-pointer transition-all"
-                      fill={active ? "rgba(200, 75, 49, 0.25)" : "rgba(29, 53, 87, 0.08)"}
-                      stroke={active ? "#C84B31" : "#1D3557"}
-                      strokeWidth={active ? 3 : 1.5}
+                      rx={3}
+                      fill={active ? "rgba(184, 66, 40, 0.22)" : "rgba(27, 54, 93, 0.08)"}
+                      stroke={active ? "#B84228" : "#1B365D"}
+                      strokeWidth={Math.max(2, imageSize.w / 700)}
+                      className="cursor-pointer"
+                      onClick={() => {
+                        setSelectedIdx(idx);
+                        if (!assignKey && fields.length) setAssignKey(fields[0].key);
+                      }}
                     />
                   );
                 })}
@@ -277,61 +212,51 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
             )}
           </div>
         )}
+
+        {isRunning && (
+          <div className="absolute bottom-3 left-3 right-3 rounded-xl bg-[#1B365D] text-white px-3 py-2 text-xs font-medium flex items-center justify-between">
+            <span>{statusText}</span>
+            <span>{lines.length} lines</span>
+          </div>
+        )}
       </div>
 
-      {/* Bottom Action & Click-to-Assign Line Inspector */}
-      {imageUrl && (
-        <div className="px-4 py-2.5 bg-[#F4F0E8]/70 border-t border-[#EAE3D7] space-y-2">
-          {selectedIdx !== null && lines[selectedIdx] ? (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="font-ne text-xs font-semibold text-[#1D3557] truncate max-w-[58%]">
-                #{selectedIdx + 1} ({Math.round(lines[selectedIdx].confidence * 100)}%):{" "}
-                {lines[selectedIdx].text}
-              </div>
-              <select
-                defaultValue=""
-                onChange={(e) => {
-                  if (e.target.value) {
-                    onAssignLineToField(e.target.value, lines[selectedIdx].text);
-                    e.target.value = "";
-                  }
-                }}
-                className="px-2.5 py-1 rounded-full bg-white border border-[#D3CBBF] text-[11px] font-semibold text-[#1D3557] cursor-pointer"
-              >
-                <option value="" disabled>
-                  Assign line to field…
-                </option>
-                {fields.map((f) => (
-                  <option key={f.key} value={f.key}>
-                    → {f.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          ) : (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-[#5B606A]">
-                Tap any OCR box to inspect or 1-click assign to a field
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={onRescan}
-                  disabled={isRunning}
-                  className="m3-spring px-3.5 py-1.5 rounded-full bg-[#D8E4F8] text-[#0D213F] text-xs font-semibold hover:bg-[#C6D8F5] disabled:opacity-50 cursor-pointer"
-                >
-                  Re-scan
-                </button>
-                <button
-                  type="button"
-                  onClick={() => fileRef.current?.click()}
-                  className="m3-spring px-3.5 py-1.5 rounded-full bg-[#1D3557] text-white text-xs font-semibold hover:bg-[#152843] cursor-pointer"
-                >
-                  New Scan
-                </button>
-              </div>
-            </div>
-          )}
+      {/* Compact Line Assign Bar (only shown when a box is clicked) */}
+      {selectedLine && (
+        <div className="px-3 py-2 bg-[#EBE5DC] border-t border-[#DFD8CC] flex flex-wrap items-center gap-2">
+          <span className="font-ne text-xs font-medium text-[#191C20] truncate max-w-[220px]">
+            {selectedLine.text}
+          </span>
+          <select
+            value={assignKey}
+            onChange={(e) => setAssignKey(e.target.value)}
+            className="px-2 py-1 rounded-lg bg-white border border-[#D8D0C5] text-xs text-[#1B365D]"
+          >
+            {fields.map((f) => (
+              <option key={f.key} value={f.key}>
+                {f.label}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={() => {
+              if (assignKey) {
+                onAssignLineToField(assignKey, selectedLine.text);
+                setSelectedIdx(null);
+              }
+            }}
+            className="px-3 py-1 rounded-full bg-[#1B365D] text-white text-xs font-semibold cursor-pointer"
+          >
+            Assign
+          </button>
+          <button
+            type="button"
+            onClick={() => setSelectedIdx(null)}
+            className="px-2 py-1 text-xs text-[#5A606D] cursor-pointer"
+          >
+            Close
+          </button>
         </div>
       )}
     </div>
