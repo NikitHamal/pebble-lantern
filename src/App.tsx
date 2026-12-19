@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, FileText, Plus, Trash2 } from "lucide-react";
 import {
+  buildMarkdown,
   DOC_META,
   parseDocument,
   type DocType,
@@ -16,7 +17,7 @@ import {
   snapPersonName,
   transliterateDeva,
 } from "./lib/nepaliGazetteer";
-import { ocrClient, type LineResult } from "./lib/ocrClient";
+import { ocrClient, type LineResult, type TableResult } from "./lib/ocrClient";
 import { ScanCanvas } from "./components/ScanCanvas";
 import { FieldEditor } from "./components/FieldEditor";
 import { CertificatePreview } from "./components/CertificatePreview";
@@ -27,6 +28,7 @@ interface PageCache {
   imageUrl: string;
   imageSize: { w: number; h: number };
   lines: LineResult[];
+  tables: TableResult[];
   plainText: string;
   docType: DocType;
   fields: ExtractedField[];
@@ -45,6 +47,7 @@ interface PacketDoc {
   scanningPage: number | null;
   statusText: string;
   liveLines: LineResult[];
+  liveTables: TableResult[];
   liveImageUrl: string | null;
   liveImageSize: { w: number; h: number } | null;
 }
@@ -53,7 +56,6 @@ const DOC_TYPES: DocType[] = ["citizenship", "lalpurja", "tax_receipt", "tax_cle
 
 async function renderPageToCanvas(
   file: File,
-  blurBoost: boolean,
   pageNumber = 1
 ): Promise<{ canvas: HTMLCanvasElement; url: string; w: number; h: number; pageCount: number }> {
   let sourceCanvas: HTMLCanvasElement;
@@ -83,19 +85,6 @@ async function renderPageToCanvas(
     sourceCanvas.height = Math.round(bmp.height * scale);
     sourceCanvas.getContext("2d")!.drawImage(bmp, 0, 0, sourceCanvas.width, sourceCanvas.height);
     bmp.close();
-  }
-
-  if (blurBoost) {
-    const ctx = sourceCanvas.getContext("2d")!;
-    const imgData = ctx.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
-    const d = imgData.data;
-    for (let i = 0; i < d.length; i += 4) {
-      for (let c = 0; c < 3; c++) {
-        const v = (d[i + c] - 128) * 1.32 + 132;
-        d[i + c] = v < 0 ? 0 : v > 255 ? 255 : v;
-      }
-    }
-    ctx.putImageData(imgData, 0, 0);
   }
 
   const url = sourceCanvas.toDataURL("image/jpeg", 0.9);
@@ -142,22 +131,6 @@ function buildFieldPatch(f: ExtractedField, rawText: string): Partial<ExtractedF
   return patch;
 }
 
-function buildMarkdown(docName: string, pageNum: number, docType: DocType, fields: ExtractedField[], lines: LineResult[]): string {
-  const filled = fields.filter((f) => f.english.trim() || f.nepali.trim());
-  const tableRows = filled.map((f) => `| ${f.label} | ${f.nepali || "—"} | ${f.english || "—"} |`).join("\n");
-  const rawLines = lines.map((l) => `- ${l.text}`).join("\n");
-  return [
-    `# ${DOC_META[docType].title} — ${docName} (Page ${pageNum})`,
-    "",
-    "| Field | Nepali | English |",
-    "| :--- | :--- | :--- |",
-    tableRows || "| — | — | — |",
-    "",
-    "## Raw OCR Lines",
-    rawLines || "_No text detected._",
-  ].join("\n");
-}
-
 export default function App() {
   const [packet, setPacket] = useState<PacketDoc[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -177,6 +150,10 @@ export default function App() {
     activeDoc !== null && activeDoc.scanningPage === activeDoc.currentPage
       ? activeDoc.liveLines
       : activePageCache?.lines ?? [];
+  const activeTables =
+    activeDoc !== null && activeDoc.scanningPage === activeDoc.currentPage
+      ? activeDoc.liveTables
+      : activePageCache?.tables ?? [];
   const activeImageUrl = activePageCache?.imageUrl ?? activeDoc?.liveImageUrl ?? null;
   const activeImageSize = activePageCache?.imageSize ?? activeDoc?.liveImageSize ?? null;
   const isScanning = activeDoc !== null && activeDoc.scanningPage !== null;
@@ -197,10 +174,11 @@ export default function App() {
         scanningPage: pageNum,
         statusText: `Scanning page ${pageNum}…`,
         liveLines: [],
+        liveTables: [],
       }));
 
       try {
-        const { canvas, url, w, h, pageCount } = await renderPageToCanvas(file, boost, pageNum);
+        const { canvas, url, w, h, pageCount } = await renderPageToCanvas(file, pageNum);
         updateDoc(docId, (d) => ({
           ...d,
           pageCount,
@@ -212,36 +190,46 @@ export default function App() {
 
         await new Promise<void>((resolve, reject) => {
           const streamed: LineResult[] = [];
-          ocrClient.run(canvas, "auto", {
-            onStatus: (text) => updateDoc(docId, (d) => ({ ...d, statusText: text })),
-            onLine: (line) => {
-              streamed.push(line);
-              updateDoc(docId, (d) => ({ ...d, liveLines: [...streamed] }));
+          const streamedTables: TableResult[] = [];
+          ocrClient.run(
+            canvas,
+            "auto",
+            {
+              onStatus: (text) => updateDoc(docId, (d) => ({ ...d, statusText: text })),
+              onLine: (line) => {
+                streamed.push(line);
+                updateDoc(docId, (d) => ({ ...d, liveLines: [...streamed] }));
+              },
+              onTable: (table) => {
+                streamedTables.push(table);
+                updateDoc(docId, (d) => ({ ...d, liveTables: [...streamedTables] }));
+              },
+              onDone: (finalLines, finalTables, plainText, totalMs) => {
+                const parsed = parseDocument(finalLines, forcedType, finalTables);
+                const pageData: PageCache = {
+                  imageUrl: url,
+                  imageSize: { w, h },
+                  lines: finalLines,
+                  tables: finalTables,
+                  plainText: plainText || finalLines.map((l) => l.text).join("\n"),
+                  docType: parsed.docType,
+                  fields: parsed.fields,
+                  snappedCount: parsed.snappedCount,
+                  avgConfidence: parsed.avgConfidence,
+                  elapsedMs: totalMs,
+                };
+                updateDoc(docId, (d) => ({
+                  ...d,
+                  pages: { ...d.pages, [pageNum]: pageData },
+                  scanningPage: null,
+                  statusText: `${finalLines.length} lines${finalTables.length ? ` · ${finalTables.length} ${finalTables.length === 1 ? "table" : "tables"}` : ""} · ${(totalMs / 1000).toFixed(1)}s`,
+                }));
+                resolve();
+              },
+              onError: (msg) => reject(new Error(msg)),
             },
-            onTable: () => {},
-            onDone: (finalLines, _tables, plainText, totalMs) => {
-              const parsed = parseDocument(finalLines, forcedType);
-              const pageData: PageCache = {
-                imageUrl: url,
-                imageSize: { w, h },
-                lines: finalLines,
-                plainText: plainText || finalLines.map((l) => l.text).join("\n"),
-                docType: parsed.docType,
-                fields: parsed.fields,
-                snappedCount: parsed.snappedCount,
-                avgConfidence: parsed.avgConfidence,
-                elapsedMs: totalMs,
-              };
-              updateDoc(docId, (d) => ({
-                ...d,
-                pages: { ...d.pages, [pageNum]: pageData },
-                scanningPage: null,
-                statusText: `${finalLines.length} lines · ${(totalMs / 1000).toFixed(1)}s`,
-              }));
-              resolve();
-            },
-            onError: (msg) => reject(new Error(msg)),
-          });
+            { denoise: boost, suppressRed: false, deskew: true }
+          );
         });
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -268,6 +256,7 @@ export default function App() {
         scanningPage: null,
         statusText: "",
         liveLines: [],
+        liveTables: [],
         liveImageUrl: null,
         liveImageSize: null,
       }));
@@ -299,7 +288,7 @@ export default function App() {
   const handleSwitchDocType = (newType: DocType) => {
     setDefaultDocType(newType);
     if (!activeDoc || !activePageCache) return;
-    const parsed = parseDocument(activePageCache.lines, newType);
+    const parsed = parseDocument(activePageCache.lines, newType, activePageCache.tables);
     updateDoc(activeDoc.id, (d) => ({
       ...d,
       pages: {
@@ -356,7 +345,8 @@ export default function App() {
     activeDoc?.currentPage || 1,
     activeDocType,
     activeFields,
-    activeLines
+    activeLines,
+    activeTables
   );
   const jsonOut = JSON.stringify(
     {
@@ -367,7 +357,20 @@ export default function App() {
       fields: Object.fromEntries(
         activeFields.map((f) => [f.key, { nepali: f.nepali, english: f.english }])
       ),
-      lines: activeLines.map((l) => ({ text: l.text, confidence: +l.confidence.toFixed(3), box: l.box })),
+      tables: activeTables.map((t) => ({
+        box: t.box,
+        rows: t.rows,
+        cols: t.cols,
+        grid: t.grid,
+        cells: t.cells,
+        markdown: t.markdown,
+      })),
+      lines: activeLines.map((l) => ({
+        text: l.text,
+        confidence: +l.confidence.toFixed(3),
+        box: l.box,
+        ...(l.review ? { review: true } : {}),
+      })),
     },
     null,
     2
