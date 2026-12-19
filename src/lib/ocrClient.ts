@@ -1,6 +1,6 @@
-import type { LayoutMode, LineResult, TableCellResult, TableResult } from "./ocr.worker";
+import type { LayoutMode, LineResult, RunOptions, TableCellResult, TableResult } from "./ocr.worker";
 
-export type { LayoutMode, LineResult, TableCellResult, TableResult };
+export type { LayoutMode, LineResult, RunOptions, TableCellResult, TableResult };
 
 export interface RunCallbacks {
   onStatus: (text: string, downloadPct?: number | null, cached?: boolean) => void;
@@ -70,7 +70,7 @@ class OcrClient {
     };
   }
 
-  run(canvas: HTMLCanvasElement, mode: LayoutMode, callbacks: RunCallbacks): number {
+  run(canvas: HTMLCanvasElement, mode: LayoutMode, callbacks: RunCallbacks, options?: RunOptions): number {
     const w = this.ensureWorker();
     const jobId = ++this.jobCounter;
     this.activeJobId = jobId;
@@ -88,6 +88,7 @@ class OcrClient {
         width: canvas.width,
         height: canvas.height,
         mode,
+        options,
       },
       [buf]
     );

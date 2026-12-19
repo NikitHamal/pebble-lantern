@@ -135,6 +135,7 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
           <button
             type="button"
             onClick={onToggleBlurBoost}
+            title="Adaptive background denoising & watermark suppression"
             className={`m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer border ${
               blurBoost
                 ? "bg-[#F8DDD6] border-[#EBC4BA] text-[#7A2311]"
@@ -142,7 +143,7 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
             }`}
           >
             <Wand2 className="w-3.5 h-3.5" />
-            <span>Boost</span>
+            <span>Denoise</span>
           </button>
 
           {imageUrl && (
@@ -189,6 +190,7 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
                 {lines.map((ln, idx) => {
                   const [x, y, w, h] = ln.box;
                   const active = selectedIdx === idx;
+                  const needsReview = Boolean(ln.review);
                   return (
                     <rect
                       key={idx}
@@ -197,8 +199,15 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
                       width={w}
                       height={h}
                       rx={3}
-                      fill={active ? "rgba(184, 66, 40, 0.22)" : "rgba(27, 54, 93, 0.08)"}
-                      stroke={active ? "#B84228" : "#1B365D"}
+                      fill={
+                        active
+                          ? "rgba(184, 66, 40, 0.22)"
+                          : needsReview
+                            ? "rgba(217, 119, 6, 0.14)"
+                            : "rgba(27, 54, 93, 0.08)"
+                      }
+                      stroke={active ? "#B84228" : needsReview ? "#D97706" : "#1B365D"}
+                      strokeDasharray={needsReview && !active ? "6 3" : undefined}
                       strokeWidth={Math.max(2, imageSize.w / 700)}
                       className="cursor-pointer"
                       onClick={() => {
@@ -227,6 +236,11 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
           <span className="font-ne text-xs font-medium text-[#191C20] truncate max-w-[220px]">
             {selectedLine.text}
           </span>
+          {selectedLine.review && (
+            <span className="px-1.5 py-0.5 rounded-full bg-[#FEF3C7] border border-[#F59E0B] text-[10px] font-semibold text-[#92400E]">
+              Review ({Math.round(selectedLine.confidence * 100)}%)
+            </span>
+          )}
           <select
             value={assignKey}
             onChange={(e) => setAssignKey(e.target.value)}

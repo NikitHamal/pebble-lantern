@@ -5,7 +5,8 @@
    4. Tax Clearance Certificate (कर चुक्ता प्रमाणपत्र)
 */
 
-import type { LineResult } from "./ocrClient";
+import type { LineResult, TableResult } from "./ocrClient";
+import { toMarkdownTable } from "./table";
 import {
   bsToAd,
   convertNepalArea,
@@ -157,7 +158,11 @@ function matchVal(lines: LineResult[], regex: RegExp, cutRegex?: RegExp): string
   return "";
 }
 
-export function parseDocument(lines: LineResult[], forcedType?: DocType): ParsedDocument {
+export function parseDocument(
+  lines: LineResult[],
+  forcedType?: DocType,
+  tables: TableResult[] = []
+): ParsedDocument {
   const sorted = [...lines].sort((a, b) => a.box[1] - b.box[1] || a.box[0] - b.box[0]);
   const autoType = detectDocType(sorted);
   const docType = forcedType || autoType;
@@ -497,6 +502,18 @@ export function parseDocument(lines: LineResult[], forcedType?: DocType): Parsed
       if (numsBelow.length >= 1) rawIncome = numsBelow[0].text.trim();
       if (numsBelow.length >= 2) rawTaxPaid = numsBelow[1].text.trim();
     }
+    if ((!rawIncome || !rawTaxPaid) && tables.length) {
+      for (const tbl of tables) {
+        for (let r = 0; r < tbl.grid.length - 1; r++) {
+          const row = tbl.grid[r];
+          const nextRow = tbl.grid[r + 1];
+          const incCol = row.findIndex((c) => /पारिश्रमिक\s*आय|करयोग्य\s*आय/.test(c));
+          const taxCol = row.findIndex((c) => /दाखिला.*आयकर|आयकर\s*रु/.test(c));
+          if (!rawIncome && incCol >= 0 && nextRow[incCol]?.trim()) rawIncome = nextRow[incCol].trim();
+          if (!rawTaxPaid && taxCol >= 0 && nextRow[taxCol]?.trim()) rawTaxPaid = nextRow[taxCol].trim();
+        }
+      }
+    }
 
     const nameSnap = snapPersonName(rawApplicant);
     const distSnap = snapDistrict(rawDist);
@@ -519,6 +536,40 @@ export function parseDocument(lines: LineResult[], forcedType?: DocType): Parsed
 
   const snappedCount = fields.filter((f) => f.snapped).length;
   return { docType, detectedAuto: !forcedType, fields, snappedCount, avgConfidence };
+}
+
+/** Formats extracted fields, detected tables, and raw OCR lines into clean GitHub-Flavored Markdown. */
+export function buildMarkdown(
+  docName: string,
+  pageNum: number,
+  docType: DocType,
+  fields: ExtractedField[],
+  lines: LineResult[],
+  tables: TableResult[] = []
+): string {
+  const filled = fields.filter((f) => f.english.trim() || f.nepali.trim());
+  const tableRows = filled.map((f) => `| ${f.label} | ${f.nepali || "—"} | ${f.english || "—"} |`).join("\n");
+  const rawLines = lines
+    .map((l) => `- ${l.text}${l.review ? " _(review)_" : ""}`)
+    .join("\n");
+
+  const sections: string[] = [
+    `# ${DOC_META[docType].title} — ${docName} (Page ${pageNum})`,
+    "",
+    "| Field | Nepali | English |",
+    "| :--- | :--- | :--- |",
+    tableRows || "| — | — | — |",
+  ];
+
+  const renderedTables = tables
+    .map((t) => (t.markdown && t.markdown.trim() ? t.markdown.trim() : toMarkdownTable(t.grid)))
+    .filter(Boolean);
+  if (renderedTables.length > 0) {
+    sections.push("", "## Detected Tables", "", renderedTables.join("\n\n"));
+  }
+
+  sections.push("", "## Raw OCR Lines", rawLines || "_No text detected._");
+  return sections.join("\n");
 }
 
 /** Realistic instant demo samples for all 4 document types (shows intentional blurry OCR typos getting auto-snapped!). */
