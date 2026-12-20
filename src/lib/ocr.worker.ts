@@ -280,15 +280,26 @@ function rgbaToDbTensor(rgba: Uint8ClampedArray, W: number, H: number, nw: numbe
   return out;
 }
 
-async function detectBoxes(det: ort.InferenceSession, rgba: Uint8ClampedArray, W: number, H: number): Promise<Box[]> {
+export async function detectBoxes(det: ort.InferenceSession, rgba: Uint8ClampedArray, W: number, H: number): Promise<Box[]> {
   const { nh, nw } = dbInputSize(W, H);
   const input = rgbaToDbTensor(rgba, W, H, nw, nh);
-  const out = await det.run({ [det.inputNames[0]]: new ort.Tensor("float32", input, [1, 3, nh, nw]) });
-  const pm = out[det.outputNames[0]].data as Float32Array;
-  return dbBoxes(pm, nh, nw, W, H);
+  const inputTensor = new ort.Tensor("float32", input, [1, 3, nh, nw]);
+  let out: ort.InferenceSession.OnnxValueMapType | undefined;
+  try {
+    out = await det.run({ [det.inputNames[0]]: inputTensor });
+    const pm = out[det.outputNames[0]].data as Float32Array;
+    return dbBoxes(pm, nh, nw, W, H);
+  } finally {
+    inputTensor.dispose();
+    if (out) {
+      for (const tensor of Object.values(out)) {
+        if (typeof tensor?.dispose === "function") tensor.dispose();
+      }
+    }
+  }
 }
 
-function otsu(gray: Float32Array): number {
+function otsu(gray: ArrayLike<number>): number {
   const h = new Int32Array(256);
   for (let i = 0; i < gray.length; i++) h[Math.max(0, Math.min(255, gray[i] | 0))]++;
   let sum = 0;
@@ -307,7 +318,7 @@ function otsu(gray: Float32Array): number {
   return thr;
 }
 
-function segmentLinesFallback(gray: Float32Array, w: number, h: number): Box[] {
+function segmentLinesFallback(gray: ArrayLike<number>, w: number, h: number): Box[] {
   const thr = otsu(gray);
   const ink = new Uint8Array(w * h);
   let dark = 0;
@@ -344,21 +355,32 @@ function segmentLinesFallback(gray: Float32Array, w: number, h: number): Box[] {
   return boxes;
 }
 
-async function infer(m: LoadedModel, inp: Float32Array, W: number, relaxOrtho = false) {
+export async function infer(m: LoadedModel, inp: Float32Array, W: number, relaxOrtho = false) {
   const H = m.geo.height;
-  const t0 = performance.now();
-  const out = await m.session.run({ [m.session.inputNames[0]]: new ort.Tensor("float32", inp, [1, 1, H, W]) });
-  const ms = performance.now() - t0;
-  const lg = out[m.session.outputNames[0]];
-  const [, T, K] = lg.dims;
-  const data = lg.data as Float32Array;
-  const ids = scriptDecode(data, T, K, m.groups, relaxOrtho);
-  return { ...summarizePath(data, T, K, ids, m.chars), ms };
+  const inputTensor = new ort.Tensor("float32", inp, [1, 1, H, W]);
+  let out: ort.InferenceSession.OnnxValueMapType | undefined;
+  try {
+    const t0 = performance.now();
+    out = await m.session.run({ [m.session.inputNames[0]]: inputTensor });
+    const ms = performance.now() - t0;
+    const lg = out[m.session.outputNames[0]];
+    const [, T, K] = lg.dims;
+    const data = lg.data as Float32Array;
+    const ids = scriptDecode(data, T, K, m.groups, relaxOrtho);
+    return { ...summarizePath(data, T, K, ids, m.chars), ms };
+  } finally {
+    inputTensor.dispose();
+    if (out) {
+      for (const tensor of Object.values(out)) {
+        if (typeof tensor?.dispose === "function") tensor.dispose();
+      }
+    }
+  }
 }
 
 async function recognizeBox(
   m: LoadedModel,
-  gray: Float32Array,
+  gray: ArrayLike<number>,
   W: number,
   H: number,
   box: Box,
@@ -427,205 +449,235 @@ async function checkCached(baseUrl: string): Promise<boolean> {
   }
 }
 
-(self as unknown as DedicatedWorkerGlobalScope).onmessage = async (ev: MessageEvent<WorkerIn>) => {
-  const msg = ev.data;
+async function runOcrJob(
+  jobId: number,
+  baseUrl: string,
+  rgba: Uint8ClampedArray | null,
+  width: number,
+  height: number,
+  mode: LayoutMode,
+  options?: RunOptions
+) {
+  latestJobId = jobId;
+  const denoise = options?.denoise ?? true;
+  const shouldSuppressRed = options?.suppressRed ?? mode === "notebook";
+  const enableDeskew = options?.deskew ?? true;
 
-  if (msg.type === "init") {
-    const cached = await checkCached(msg.baseUrl);
-    post({ type: "cache-status", cached });
-    return;
-  }
+  try {
+    const model = await getModel(baseUrl, jobId);
+    if (latestJobId !== jobId || !rgba) return;
 
-  if (msg.type === "cancel") {
-    if (msg.jobId >= latestJobId) latestJobId = msg.jobId + 1;
-    return;
-  }
+    const tStart = performance.now();
+    const aspect = width / Math.max(1, height);
+    const effectiveMode: Exclude<LayoutMode, "auto"> =
+      mode !== "auto" ? mode : aspect > 4.2 && height < 220 ? "line" : "notebook";
 
-  if (msg.type === "run") {
-    const { jobId, baseUrl, width, height, mode, options } = msg;
-    latestJobId = jobId;
-    const rgba = new Uint8ClampedArray(msg.rgba);
-    const denoise = options?.denoise ?? true;
-    const shouldSuppressRed = options?.suppressRed ?? mode === "notebook";
-    const enableDeskew = options?.deskew ?? true;
-
-    try {
-      const model = await getModel(baseUrl, jobId);
-      if (latestJobId !== jobId) return;
-
-      const tStart = performance.now();
-      const aspect = width / Math.max(1, height);
-      const effectiveMode: Exclude<LayoutMode, "auto"> =
-        mode !== "auto" ? mode : aspect > 4.2 && height < 220 ? "line" : "notebook";
-
-      post({ type: "status", jobId, text: "Preparing & deskewing page…", downloadPct: null });
-      let workRgba: Uint8ClampedArray = rgba;
-      let appliedDeskew = 0;
-      if (enableDeskew && effectiveMode !== "line") {
-        const quickLum = suppressRedMarks(rgba, width, height, false);
-        const skew = estimateSkewAngle(quickLum, width, height, 10);
-        if (Math.abs(skew) >= 0.4) {
-          appliedDeskew = -skew;
-          workRgba = rotateRgba(rgba, width, height, appliedDeskew, 250);
-        }
+    post({ type: "status", jobId, text: "Preparing & deskewing page…", downloadPct: null });
+    let workRgba: Uint8ClampedArray | null = rgba;
+    let quickLum: Uint8Array | null = null;
+    let appliedDeskew = 0;
+    if (enableDeskew && effectiveMode !== "line") {
+      quickLum = suppressRedMarks(rgba, width, height, false);
+      const skew = estimateSkewAngle(quickLum, width, height, 10);
+      if (Math.abs(skew) >= 0.4) {
+        quickLum = null;
+        appliedDeskew = -skew;
+        workRgba = rotateRgba(rgba, width, height, appliedDeskew, 250);
       }
-      const mapBox = (b: Box): Box =>
-        appliedDeskew ? unrotateBox(b, width, height, appliedDeskew) : b;
+    }
+    // Release original RGBA buffer as soon as deskewing completes
+    rgba = null;
 
-      const lum = suppressRedMarks(workRgba, width, height, shouldSuppressRed);
-      const { fl: rawGray } = flatten(lum, width, height, denoise);
+    const mapBox = (b: Box): Box =>
+      appliedDeskew ? unrotateBox(b, width, height, appliedDeskew) : b;
+
+    let lum: Uint8Array | null =
+      !appliedDeskew && !shouldSuppressRed && quickLum
+        ? quickLum
+        : suppressRedMarks(workRgba, width, height, shouldSuppressRed);
+    quickLum = null;
+
+    let rawGray: Uint8Array | null = flatten(lum, width, height, denoise).fl;
+    // Release intermediate luminance buffer immediately after flattening
+    lum = null;
+    if (latestJobId !== jobId) return;
+
+    const results: LineResult[] = [];
+    const tableResults: TableResult[] = [];
+    const docBlocks: { y: number; text: string }[] = [];
+
+    if (effectiveMode === "line") {
+      // workRgba is not needed in single-line recognition mode
+      workRgba = null;
+      post({ type: "status", jobId, text: "Recognizing line…" });
+      const line = await recognizeBox(model, rawGray, width, height, [0, 0, width, height], false);
+      rawGray = null;
+      if (latestJobId !== jobId) return;
+      if (line.text) {
+        results.push(line);
+        docBlocks.push({ y: 0, text: line.text });
+        post({ type: "line", jobId, line });
+      }
+    } else {
+      // 1. Detect bordered tables and erase their gridlines cleanly in place before recognition
+      const { tables: detectedTables, cleanGray } =
+        effectiveMode === "notebook" ? detectTables(rawGray, width, height) : { tables: [], cleanGray: rawGray };
+      rawGray = null;
+
+      const det = await getDetector(baseUrl, jobId);
       if (latestJobId !== jobId) return;
 
-      const results: LineResult[] = [];
-      const tableResults: TableResult[] = [];
-      const docBlocks: { y: number; text: string }[] = [];
+      // 2. Detect non-table text lines
+      post({
+        type: "status",
+        jobId,
+        text: detectedTables.length
+          ? `Found ${detectedTables.length} ${detectedTables.length === 1 ? "table" : "tables"} · detecting text…`
+          : effectiveMode === "notebook"
+            ? "Segmenting lines…"
+            : "Detecting text…",
+      });
 
-      if (effectiveMode === "line") {
-        post({ type: "status", jobId, text: "Recognizing line…" });
-        const line = await recognizeBox(model, rawGray, width, height, [0, 0, width, height], false);
-        if (latestJobId !== jobId) return;
-        if (line.text) {
-          results.push(line);
-          docBlocks.push({ y: 0, text: line.text });
-          post({ type: "line", jobId, line });
+      let boxes = await detectBoxes(det, workRgba, width, height);
+      // Release full-page RGBA buffer before line and table recognition loops start
+      workRgba = null;
+      if (latestJobId !== jobId) return;
+
+      if (detectedTables.length) {
+        boxes = boxes.filter((b) => !boxInsideTables(b, detectedTables));
+      }
+
+      if (effectiveMode === "notebook") {
+        if (boxes.length) {
+          const gapH = mode === "notebook" ? 2.2 : 0.8;
+          const split1 = splitTallBoxes(boxes, cleanGray, width, height);
+          const rows = splitTallBoxes(mergeRows(split1, gapH), cleanGray, width, height);
+          boxes = readingOrder(
+            rows.map(([x, y, w, h]) => {
+              const px = Math.round(0.35 * h), py = Math.round(0.08 * h);
+              const x0 = Math.max(0, x - px), y0 = Math.max(0, y - py);
+              const x1 = Math.min(width, x + w + px), y1 = Math.min(height, y + h + py);
+              return [x0, y0, x1 - x0, y1 - y0] as Box;
+            })
+          );
+        } else if (!detectedTables.length) {
+          boxes = segmentLinesFallback(cleanGray, width, height);
         }
       } else {
-        // 1. Detect bordered tables and erase their gridlines cleanly before recognition
-        const { tables: detectedTables, cleanGray } =
-          effectiveMode === "notebook" ? detectTables(rawGray, width, height) : { tables: [], cleanGray: rawGray };
+        boxes = readingOrder(boxes);
+      }
 
-        const det = await getDetector(baseUrl, jobId);
+      // Recognize non-table lines
+      for (let i = 0; i < boxes.length; i++) {
         if (latestJobId !== jobId) return;
-
-        // 2. Detect non-table text lines
-        post({
-          type: "status",
-          jobId,
-          text: detectedTables.length
-            ? `Found ${detectedTables.length} ${detectedTables.length === 1 ? "table" : "tables"} · detecting text…`
-            : effectiveMode === "notebook"
-              ? "Segmenting lines…"
-              : "Detecting text…",
-        });
-
-        let boxes = await detectBoxes(det, workRgba, width, height);
+        post({ type: "status", jobId, text: `Reading text line ${i + 1} of ${boxes.length}…` });
+        const rawLine = await recognizeBox(model, cleanGray, width, height, boxes[i], false);
         if (latestJobId !== jobId) return;
-
-        if (detectedTables.length) {
-          boxes = boxes.filter((b) => !boxInsideTables(b, detectedTables));
-        }
-
-        if (effectiveMode === "notebook") {
-          if (boxes.length) {
-            const gapH = mode === "notebook" ? 2.2 : 0.8;
-            const split1 = splitTallBoxes(boxes, cleanGray, width, height);
-            const rows = splitTallBoxes(mergeRows(split1, gapH), cleanGray, width, height);
-            boxes = readingOrder(
-              rows.map(([x, y, w, h]) => {
-                const px = Math.round(0.35 * h), py = Math.round(0.08 * h);
-                const x0 = Math.max(0, x - px), y0 = Math.max(0, y - py);
-                const x1 = Math.min(width, x + w + px), y1 = Math.min(height, y + h + py);
-                return [x0, y0, x1 - x0, y1 - y0] as Box;
-              })
-            );
-          } else if (!detectedTables.length) {
-            boxes = segmentLinesFallback(cleanGray, width, height);
-          }
-        } else {
-          boxes = readingOrder(boxes);
-        }
-
-        // Recognize non-table lines
-        for (let i = 0; i < boxes.length; i++) {
-          if (latestJobId !== jobId) return;
-          post({ type: "status", jobId, text: `Reading text line ${i + 1} of ${boxes.length}…` });
-          const rawLine = await recognizeBox(model, cleanGray, width, height, boxes[i], false);
-          if (latestJobId !== jobId) return;
-          if (keepLine(rawLine)) {
-            const line: LineResult = { ...rawLine, box: mapBox(rawLine.box) };
-            results.push(line);
-            docBlocks.push({ y: rawLine.box[1], text: line.text });
-            post({ type: "line", jobId, line });
-          }
-        }
-
-        // 3. Recognize each table cell-by-cell (preserving colSpan/rowSpan & multi-line merged cells)
-        for (let ti = 0; ti < detectedTables.length; ti++) {
-          const tbl = detectedTables[ti];
-          const grid: string[][] = Array.from({ length: tbl.rows }, () => Array(tbl.cols).fill(""));
-          const cellResults: TableCellResult[] = [];
-          const nonEmptyCount = tbl.cells.filter((c) => c.cropBoxes.length > 0).length;
-          let doneCells = 0;
-
-          for (const cell of tbl.cells) {
-            if (latestJobId !== jobId) return;
-            const parts: string[] = [];
-            if (cell.cropBoxes.length > 0) {
-              doneCells++;
-              post({
-                type: "status",
-                jobId,
-                text: `Reading table ${ti + 1}/${detectedTables.length} · cell ${doneCells}/${nonEmptyCount}…`,
-              });
-              for (const crop of cell.cropBoxes) {
-                if (latestJobId !== jobId) return;
-                const rawLine = await recognizeBox(model, cleanGray, width, height, crop, true);
-                if (latestJobId !== jobId) return;
-                if (keepLine(rawLine)) {
-                  const line: LineResult = { ...rawLine, box: mapBox(rawLine.box) };
-                  parts.push(line.text);
-                  results.push(line);
-                  post({ type: "line", jobId, line });
-                }
-              }
-            }
-            const text = parts.join(" ").trim();
-            grid[cell.row][cell.col] = text;
-            cellResults.push({
-              row: cell.row,
-              col: cell.col,
-              rowSpan: cell.rowSpan,
-              colSpan: cell.colSpan,
-              text,
-            });
-          }
-
-          const markdown = toMarkdownTable(grid);
-          const tRes: TableResult = {
-            box: mapBox(tbl.box),
-            rows: tbl.rows,
-            cols: tbl.cols,
-            grid,
-            cells: cellResults,
-            markdown,
-          };
-          tableResults.push(tRes);
-          docBlocks.push({ y: tbl.box[1], text: markdown });
-          post({ type: "table", jobId, table: tRes });
+        if (keepLine(rawLine)) {
+          const line: LineResult = { ...rawLine, box: mapBox(rawLine.box) };
+          results.push(line);
+          docBlocks.push({ y: rawLine.box[1], text: line.text });
+          post({ type: "line", jobId, line });
         }
       }
 
-      if (latestJobId !== jobId) return;
-      // Sort final document output in top-to-bottom reading order
-      docBlocks.sort((a, b) => a.y - b.y);
-      const plainText = docBlocks.map((b) => b.text).join("\n\n");
+      // 3. Recognize each table cell-by-cell (preserving colSpan/rowSpan & multi-line merged cells)
+      for (let ti = 0; ti < detectedTables.length; ti++) {
+        const tbl = detectedTables[ti];
+        const grid: string[][] = Array.from({ length: tbl.rows }, () => Array(tbl.cols).fill(""));
+        const cellResults: TableCellResult[] = [];
+        const nonEmptyCount = tbl.cells.filter((c) => c.cropBoxes.length > 0).length;
+        let doneCells = 0;
 
-      post({
-        type: "done",
-        jobId,
-        lines: results,
-        tables: tableResults,
-        plainText,
-        totalMs: performance.now() - tStart,
-        cached: true,
-      });
-    } catch (err) {
-      if (latestJobId !== jobId) return;
-      post({
-        type: "error",
-        jobId,
-        message: err instanceof Error ? err.message : "Failed to run on-device OCR.",
-      });
+        for (const cell of tbl.cells) {
+          if (latestJobId !== jobId) return;
+          const parts: string[] = [];
+          if (cell.cropBoxes.length > 0) {
+            doneCells++;
+            post({
+              type: "status",
+              jobId,
+              text: `Reading table ${ti + 1}/${detectedTables.length} · cell ${doneCells}/${nonEmptyCount}…`,
+            });
+            for (const crop of cell.cropBoxes) {
+              if (latestJobId !== jobId) return;
+              const rawLine = await recognizeBox(model, cleanGray, width, height, crop, true);
+              if (latestJobId !== jobId) return;
+              if (keepLine(rawLine)) {
+                const line: LineResult = { ...rawLine, box: mapBox(rawLine.box) };
+                parts.push(line.text);
+                results.push(line);
+                post({ type: "line", jobId, line });
+              }
+            }
+          }
+          const text = parts.join(" ").trim();
+          grid[cell.row][cell.col] = text;
+          cellResults.push({
+            row: cell.row,
+            col: cell.col,
+            rowSpan: cell.rowSpan,
+            colSpan: cell.colSpan,
+            text,
+          });
+        }
+
+        const markdown = toMarkdownTable(grid);
+        const tRes: TableResult = {
+          box: mapBox(tbl.box),
+          rows: tbl.rows,
+          cols: tbl.cols,
+          grid,
+          cells: cellResults,
+          markdown,
+        };
+        tableResults.push(tRes);
+        docBlocks.push({ y: tbl.box[1], text: markdown });
+        post({ type: "table", jobId, table: tRes });
+      }
     }
+
+    if (latestJobId !== jobId) return;
+    // Sort final document output in top-to-bottom reading order
+    docBlocks.sort((a, b) => a.y - b.y);
+    const plainText = docBlocks.map((b) => b.text).join("\n\n");
+
+    post({
+      type: "done",
+      jobId,
+      lines: results,
+      tables: tableResults,
+      plainText,
+      totalMs: performance.now() - tStart,
+      cached: true,
+    });
+  } catch (err) {
+    if (latestJobId !== jobId) return;
+    post({
+      type: "error",
+      jobId,
+      message: err instanceof Error ? err.message : "Failed to run on-device OCR.",
+    });
   }
-};
+}
+
+if (typeof self !== "undefined") {
+  (self as unknown as DedicatedWorkerGlobalScope).onmessage = (ev: MessageEvent<WorkerIn>) => {
+    const msg = ev.data;
+
+    if (msg.type === "init") {
+      void checkCached(msg.baseUrl).then((cached) => post({ type: "cache-status", cached }));
+      return;
+    }
+
+    if (msg.type === "cancel") {
+      if (msg.jobId >= latestJobId) latestJobId = msg.jobId + 1;
+      return;
+    }
+
+    if (msg.type === "run") {
+      const { jobId, baseUrl, rgba, width, height, mode, options } = msg;
+      void runOcrJob(jobId, baseUrl, new Uint8ClampedArray(rgba), width, height, mode, options);
+    }
+  };
+}

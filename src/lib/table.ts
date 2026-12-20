@@ -53,20 +53,22 @@ function clusterPositions(vals: number[], tol = 6): number[] {
   return out;
 }
 
+const DARK_THRESH = 185;
+
 /** Detects long horizontal dark line segments (tolerating tiny 3px anti-aliasing gaps). */
-function findHorizontalLines(dark: Uint8Array, W: number, H: number, minLen: number): Segment[] {
+function findHorizontalLines(gray: ArrayLike<number>, W: number, H: number, minLen: number): Segment[] {
   const segs: Segment[] = [];
   for (let y = 0; y < H; y++) {
     const off = y * W;
     let x = 0;
     while (x < W) {
-      while (x < W && !dark[off + x]) x++;
+      while (x < W && gray[off + x] >= DARK_THRESH) x++;
       if (x >= W) break;
       const start = x;
       let gap = 0;
       let lastDark = x;
       while (x < W) {
-        if (dark[off + x]) {
+        if (gray[off + x] < DARK_THRESH) {
           lastDark = x;
           gap = 0;
         } else {
@@ -85,7 +87,7 @@ function findHorizontalLines(dark: Uint8Array, W: number, H: number, minLen: num
 
 /** Detects vertical dark lines that bridge from `y0` to `y1` inside [x0..x1]. */
 function findVerticalLinesInBand(
-  dark: Uint8Array,
+  gray: ArrayLike<number>,
   W: number,
   x0: number,
   x1: number,
@@ -106,7 +108,7 @@ function findVerticalLinesInBand(
     let gap = 0;
     let lastDarkY = y0;
     for (let y = y0; y <= y1; y++) {
-      if (dark[y * W + x]) {
+      if (gray[y * W + x] < DARK_THRESH) {
         if (cur === 0) curStart = y;
         cur++;
         lastDarkY = y;
@@ -133,7 +135,7 @@ function findVerticalLinesInBand(
 }
 
 /** Checks whether a continuous dark horizontal border exists along a single row near `y` across [x0..x1]. */
-function hasHorizontalBorder(dark: Uint8Array, W: number, H: number, y: number, x0: number, x1: number): boolean {
+function hasHorizontalBorder(gray: ArrayLike<number>, W: number, H: number, y: number, x0: number, x1: number): boolean {
   const sx = Math.min(x1, x0 + 3);
   const ex = Math.max(sx, x1 - 3);
   const span = ex - sx + 1;
@@ -146,7 +148,7 @@ function hasHorizontalBorder(dark: Uint8Array, W: number, H: number, y: number, 
     let cur = 0;
     let gap = 0;
     for (let x = sx; x <= ex; x++) {
-      if (dark[off + x]) {
+      if (gray[off + x] < DARK_THRESH) {
         cur++;
         gap = 0;
         if (cur > bestRun) bestRun = cur;
@@ -160,7 +162,7 @@ function hasHorizontalBorder(dark: Uint8Array, W: number, H: number, y: number, 
 }
 
 /** Checks whether a continuous dark vertical border exists along a single column near `x` across [y0..y1]. */
-function hasVerticalBorder(dark: Uint8Array, W: number, x: number, y0: number, y1: number): boolean {
+function hasVerticalBorder(gray: ArrayLike<number>, W: number, x: number, y0: number, y1: number): boolean {
   const sy = Math.min(y1, y0 + 2);
   const ey = Math.max(sy, y1 - 2);
   const span = ey - sy + 1;
@@ -172,7 +174,7 @@ function hasVerticalBorder(dark: Uint8Array, W: number, x: number, y0: number, y
     let cur = 0;
     let gap = 0;
     for (let y = sy; y <= ey; y++) {
-      if (dark[y * W + xx]) {
+      if (gray[y * W + xx] < DARK_THRESH) {
         cur++;
         gap = 0;
         if (cur > bestRun) bestRun = cur;
@@ -187,7 +189,7 @@ function hasVerticalBorder(dark: Uint8Array, W: number, x: number, y0: number, y
 
 /** Extracts 1 or more tight text-line crops inside a cell region on cleanGray. */
 function extractCellLineCrops(
-  cleanGray: Float32Array,
+  cleanGray: ArrayLike<number>,
   W: number,
   cx0: number,
   cy0: number,
@@ -282,19 +284,16 @@ function extractCellLineCrops(
   return crops;
 }
 
-/** Groups horizontal segments into contiguous table bands and resolves merged cells (colspan/rowspan). */
-export function detectTables(gray: Float32Array, W: number, H: number): {
+/** Groups horizontal segments into contiguous table bands and resolves merged cells (colspan/rowspan).
+ *  Operates directly on `gray` without copying on zero-table pages, and erases verified gridlines
+ *  in place when tables are found. */
+export function detectTables(gray: Uint8Array, W: number, H: number): {
   tables: DetectedTable[];
-  cleanGray: Float32Array;
+  cleanGray: Uint8Array;
 } {
-  const cleanGray = new Float32Array(gray);
-  const dark = new Uint8Array(W * H);
-  // Flattened paper is ~250; black & light-gray gridlines (#B8B8B8) are < 185
-  for (let i = 0; i < W * H; i++) dark[i] = gray[i] < 185 ? 1 : 0;
-
   const minHLine = Math.max(80, Math.floor(W * 0.22));
-  const hRaw = findHorizontalLines(dark, W, H, minHLine);
-  if (hRaw.length < 3) return { tables: [], cleanGray };
+  const hRaw = findHorizontalLines(gray, W, H, minHLine);
+  if (hRaw.length < 3) return { tables: [], cleanGray: gray };
 
   // Merge vertically adjacent or collinear horizontal segments (thick 2-4px borders or slightly broken lines)
   const hMerged: Segment[] = [];
@@ -321,10 +320,19 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
   const hLines = hMerged
     .filter((s) => s.end - s.start + 1 >= Math.max(100, Math.floor(W * 0.28)))
     .sort((a, b) => a.pos - b.pos);
-  if (hLines.length < 3) return { tables: [], cleanGray };
+  if (hLines.length < 3) return { tables: [], cleanGray: gray };
 
   const used = new Uint8Array(hLines.length);
-  const tables: DetectedTable[] = [];
+  const pendingTables: {
+    rowYs: number[];
+    colXs: number[];
+    nRows: number;
+    nCols: number;
+    y0: number;
+    y1: number;
+    hBorder: boolean[][];
+    vBorder: boolean[][];
+  }[] = [];
 
   for (let i = 0; i < hLines.length; i++) {
     if (used[i]) continue;
@@ -342,7 +350,7 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
       if (overlap < 0.7 * minSpan || dy < 12 || dy > H * 0.6) continue;
 
       const vBetween = findVerticalLinesInBand(
-        dark,
+        gray,
         W,
         Math.max(0, Math.min(gx0, cand.start) - 4),
         Math.min(W - 1, Math.max(gx1, cand.end) + 4),
@@ -369,11 +377,11 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
 
     // Collect candidate vertical dividers and require multi-row consensus for 3+ row tables
     const allVXs: number[] = [
-      ...findVerticalLinesInBand(dark, W, Math.max(0, gx0 - 5), Math.min(W - 1, gx1 + 5), y0, y1, false),
+      ...findVerticalLinesInBand(gray, W, Math.max(0, gx0 - 5), Math.min(W - 1, gx1 + 5), y0, y1, false),
     ];
     for (let r = 0; r < nRows; r++) {
       const rv = findVerticalLinesInBand(
-        dark,
+        gray,
         W,
         Math.max(0, gx0 - 5),
         Math.min(W - 1, gx1 + 5),
@@ -388,7 +396,7 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
     const colXs = candXs.filter((vx) => {
       let count = 0;
       for (let r = 0; r < nRows; r++) {
-        if (hasVerticalBorder(dark, W, vx, rowYs[r], rowYs[r + 1])) count++;
+        if (hasVerticalBorder(gray, W, vx, rowYs[r], rowYs[r + 1])) count++;
       }
       return count >= minRowsForCol;
     });
@@ -398,27 +406,35 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
 
     const nCols = colXs.length - 1;
 
-    // Determine exact presence of every horizontal & vertical border segment
+    // Determine exact presence of every horizontal & vertical border segment before erasing in place
     const hBorder: boolean[][] = Array.from({ length: nRows + 1 }, (_, r) =>
       Array.from({ length: nCols }, (_, c) =>
-        r === 0 || r === nRows ? true : hasHorizontalBorder(dark, W, H, rowYs[r], colXs[c], colXs[c + 1])
+        r === 0 || r === nRows ? true : hasHorizontalBorder(gray, W, H, rowYs[r], colXs[c], colXs[c + 1])
       )
     );
     const vBorder: boolean[][] = Array.from({ length: nRows }, (_, r) =>
       Array.from({ length: nCols + 1 }, (_, c) =>
-        c === 0 || c === nCols ? true : hasVerticalBorder(dark, W, colXs[c], rowYs[r], rowYs[r + 1])
+        c === 0 || c === nCols ? true : hasVerticalBorder(gray, W, colXs[c], rowYs[r], rowYs[r + 1])
       )
     );
 
-    // Selectively erase ONLY borders that actually exist (thin ±2px pad protects matras in compact rows)
-    const padErase = 2;
+    pendingTables.push({ rowYs, colXs, nRows, nCols, y0, y1, hBorder, vBorder });
+  }
+
+  if (!pendingTables.length) return { tables: [], cleanGray: gray };
+
+  const tables: DetectedTable[] = [];
+  const padErase = 2;
+
+  for (const { rowYs, colXs, nRows, nCols, y0, y1, hBorder, vBorder } of pendingTables) {
+    // Selectively erase ONLY borders that actually exist directly in place (thin ±2px pad protects matras in compact rows)
     for (let r = 0; r <= nRows; r++) {
       const ry = rowYs[r];
       for (let c = 0; c < nCols; c++) {
         if (!hBorder[r][c]) continue;
         for (let yy = Math.max(0, ry - padErase); yy <= Math.min(H - 1, ry + padErase); yy++) {
           for (let xx = Math.max(0, colXs[c] - padErase); xx <= Math.min(W - 1, colXs[c + 1] + padErase); xx++) {
-            cleanGray[yy * W + xx] = 250;
+            gray[yy * W + xx] = 250;
           }
         }
       }
@@ -429,7 +445,7 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
         const cx = colXs[c];
         for (let yy = Math.max(0, rowYs[r] - padErase); yy <= Math.min(H - 1, rowYs[r + 1] + padErase); yy++) {
           for (let xx = Math.max(0, cx - padErase); xx <= Math.min(W - 1, cx + padErase); xx++) {
-            cleanGray[yy * W + xx] = 250;
+            gray[yy * W + xx] = 250;
           }
         }
       }
@@ -480,7 +496,7 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
         const x1Cell = colXs[c + colSpan];
         const y1Cell = rowYs[r + rowSpan];
         const cellBox: Box = [x0Cell, y0Cell, x1Cell - x0Cell, y1Cell - y0Cell];
-        const cropBoxes = extractCellLineCrops(cleanGray, W, x0Cell + 2, y0Cell + 2, x1Cell - 2, y1Cell - 2);
+        const cropBoxes = extractCellLineCrops(gray, W, x0Cell + 2, y0Cell + 2, x1Cell - 2, y1Cell - 2);
 
         cells.push({ row: r, col: c, rowSpan, colSpan, cellBox, cropBoxes });
       }
@@ -496,7 +512,7 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
     });
   }
 
-  return { tables, cleanGray };
+  return { tables, cleanGray: gray };
 }
 
 /** Checks if a text bounding box overlaps significantly with any detected table. */
