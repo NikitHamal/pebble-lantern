@@ -4,7 +4,11 @@ import { parseDocument } from "../docParsers";
 import {
   buildActiveLearningBundle,
   clampBox,
+  COMMERCIAL_ALLOWLIST_LICENSES,
   computeSplitHint,
+  CONSENT_STATUS_OPTIONS,
+  isCommercialEligible,
+  LICENSE_STATUS_OPTIONS,
   resolveExportLabel,
   type CropPngEncoder,
   type DatasetMetadataEntry,
@@ -294,5 +298,84 @@ describe("buildActiveLearningBundle", () => {
     const b = computeSplitHint("doc-42:sample.pdf");
     expect(a).toBe(b);
     expect(["train", "val", "test"]).toContain(a);
+  });
+
+  it("exposes allowlisted consent/license options defaulting to non-commercial and stamps every metadata.jsonl entry", async () => {
+    expect(CONSENT_STATUS_OPTIONS.map((o) => o.value)).toEqual([
+      "unverified",
+      "internal_only",
+      "user_consented",
+      "commercial_approved",
+    ]);
+    expect(LICENSE_STATUS_OPTIONS[0]).toBe("unspecified");
+    expect(COMMERCIAL_ALLOWLIST_LICENSES).toEqual([
+      "CC0-1.0",
+      "CC-BY-4.0",
+      "CC-BY-3.0",
+      "MIT",
+      "Apache-2.0",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "ISC",
+      "Unlicense",
+      "proprietary-consented",
+    ]);
+
+    expect(isCommercialEligible("unverified", "unspecified")).toBe(false);
+    expect(isCommercialEligible("internal_only", "CC-BY-4.0")).toBe(false);
+    expect(isCommercialEligible("user_consented", "unspecified")).toBe(false);
+    expect(isCommercialEligible("user_consented", "CC-BY-4.0")).toBe(true);
+    expect(isCommercialEligible("commercial_approved", "proprietary-consented")).toBe(true);
+
+    const fakeCanvas = { width: 1000, height: 1400 } as HTMLCanvasElement;
+    const page: ExportPageInput = {
+      docId: "doc-3",
+      docName: "pan_scan.png",
+      pageNumber: 1,
+      docType: "tax_clearance",
+      blurBoost: false,
+      suppressRedMarks: false,
+      rawCanvas: fakeCanvas,
+      fields: [
+        {
+          key: "panNo",
+          label: "PAN",
+          labelNe: "स्थायी लेखा नं.",
+          nepali: "६०९८२१४५३",
+          english: "609821453",
+          rawOcr: "६०९८२१४५२",
+          initialRawOcr: "६०९८२१४५२",
+          sourceBox: [20, 40, 200, 30],
+          sourceConfidence: 0.88,
+          userEdited: true,
+          group: "financial",
+        },
+      ],
+      droppedLines: [
+        {
+          box: [20, 100, 180, 24],
+          text: "??",
+          confidence: 0.35,
+          ms: 9,
+          review: true,
+        },
+      ],
+    };
+
+    const bundle = await buildActiveLearningBundle([page], mockEncoder, {
+      consentStatus: "commercial_approved",
+      licenseStatus: "Apache-2.0",
+    });
+
+    const metaEntries: DatasetMetadataEntry[] = bundle.metadataJsonl
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(metaEntries).toHaveLength(2);
+    for (const entry of metaEntries) {
+      expect(entry.consentStatus).toBe("commercial_approved");
+      expect(entry.licenseStatus).toBe("Apache-2.0");
+      expect(entry.train_only).toBe(true);
+    }
   });
 });

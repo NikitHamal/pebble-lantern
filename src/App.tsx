@@ -6,7 +6,7 @@ import {
   type DocType,
   type ExtractedField,
 } from "./lib/docMeta";
-import type { ExportPageInput, FieldEditDiff } from "./lib/datasetExport";
+import type { ExportBundleOptions, ExportPageInput, FieldEditDiff } from "./lib/datasetExport";
 import type { TranslationProvider } from "./lib/translator";
 import {
   TRANSLATION_DEBOUNCE_MS,
@@ -50,6 +50,9 @@ const CertificatePreview = React.lazy(() =>
 );
 const TablePreview = React.lazy(() =>
   import("./components/TablePreview").then((m) => ({ default: m.TablePreview }))
+);
+const ExportDatasetDialog = React.lazy(() =>
+  import("./components/ExportDatasetDialog").then((m) => ({ default: m.ExportDatasetDialog }))
 );
 
 const OFFLINE_PROVIDER_ID = "offline-glossary";
@@ -297,6 +300,7 @@ export default function App() {
   const [notebookMode, setNotebookMode] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [isExportingDataset, setIsExportingDataset] = useState(false);
+  const [showExportDatasetDialog, setShowExportDatasetDialog] = useState(false);
   const [exportScope, setExportScope] = useState<ExportScope>("all");
   const [batchScanningDocId, setBatchScanningDocId] = useState<string | null>(null);
   const [isPreparingExport, setIsPreparingExport] = useState(false);
@@ -1713,7 +1717,9 @@ export default function App() {
   );
   const totalExportItems = datasetItemCounts.verified + datasetItemCounts.hard;
 
-  const handleExportDataset = async () => {
+  const handleExportDataset = async (
+    options: Pick<ExportBundleOptions, "consentStatus" | "licenseStatus"> = {}
+  ) => {
     if (isExportingDataset || packet.length === 0) return;
     setIsExportingDataset(true);
     try {
@@ -1735,9 +1741,13 @@ export default function App() {
         }
       }
       const { buildActiveLearningBundle, downloadZipBytes } = await import("./lib/datasetExport");
-      const bundle = await buildActiveLearningBundle(pageInputs);
+      const bundle = await buildActiveLearningBundle(pageInputs, undefined, {
+        consentStatus: options.consentStatus ?? "unverified",
+        licenseStatus: options.licenseStatus ?? "unspecified",
+      });
       const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
       downloadZipBytes(bundle.zipBytes, `pebble-lantern-dataset-${stamp}.zip`);
+      setShowExportDatasetDialog(false);
     } finally {
       setIsExportingDataset(false);
     }
@@ -2018,7 +2028,7 @@ export default function App() {
               <button
                 type="button"
                 disabled={isExportingDataset || packet.length === 0}
-                onClick={handleExportDataset}
+                onClick={() => setShowExportDatasetDialog(true)}
                 title={
                   packet.length === 0
                     ? "Open and edit a document to export an active-learning dataset bundle"
@@ -2153,6 +2163,20 @@ export default function App() {
           </div>
         </section>
       </main>
+
+      {showExportDatasetDialog && (
+        <Suspense fallback={null}>
+          <ExportDatasetDialog
+            verifiedCount={datasetItemCounts.verified}
+            hardCropCount={datasetItemCounts.hard}
+            isExporting={isExportingDataset}
+            onConfirm={(opts) => {
+              void handleExportDataset(opts);
+            }}
+            onCancel={() => setShowExportDatasetDialog(false)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

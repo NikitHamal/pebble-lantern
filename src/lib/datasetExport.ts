@@ -28,6 +28,65 @@ export interface FieldEditDiff {
 export type SplitHint = "train" | "val" | "test";
 export type ConsentStatus = "user_consented" | "internal_only" | "unverified" | "commercial_approved";
 
+export const CONSENT_STATUS_OPTIONS: ReadonlyArray<{
+  value: ConsentStatus;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "unverified",
+    label: "Unverified (default)",
+    description: "Consent has not been verified; blocked in --commercial ingestion mode.",
+  },
+  {
+    value: "internal_only",
+    label: "Internal Only",
+    description: "Research/internal evaluation only; not eligible for commercial shards.",
+  },
+  {
+    value: "user_consented",
+    label: "User Consented",
+    description: "Explicit document owner consent granted for model retraining.",
+  },
+  {
+    value: "commercial_approved",
+    label: "Commercial Approved",
+    description: "Cleared for commercial retraining when paired with an allowlisted license.",
+  },
+];
+
+export const VALID_COMMERCIAL_CONSENT: ReadonlySet<ConsentStatus> = new Set<ConsentStatus>([
+  "user_consented",
+  "commercial_approved",
+]);
+
+export const COMMERCIAL_ALLOWLIST_LICENSES = [
+  "CC0-1.0",
+  "CC-BY-4.0",
+  "CC-BY-3.0",
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unlicense",
+  "proprietary-consented",
+] as const;
+
+export type AllowlistedLicense = (typeof COMMERCIAL_ALLOWLIST_LICENSES)[number];
+export type LicenseStatus = "unspecified" | AllowlistedLicense;
+
+export const LICENSE_STATUS_OPTIONS: ReadonlyArray<LicenseStatus> = [
+  "unspecified",
+  ...COMMERCIAL_ALLOWLIST_LICENSES,
+];
+
+const COMMERCIAL_ALLOWLIST_SET: ReadonlySet<string> = new Set<string>(COMMERCIAL_ALLOWLIST_LICENSES);
+
+export function isCommercialEligible(consentStatus: ConsentStatus, licenseStatus: string): boolean {
+  return VALID_COMMERCIAL_CONSENT.has(consentStatus) && COMMERCIAL_ALLOWLIST_SET.has(licenseStatus);
+}
+
 export interface ExportBundleOptions {
   modelVersion?: string;
   modelAssetsSha256?: Record<string, string>;
