@@ -138,7 +138,8 @@ export default function App() {
   const [tab, setTab] = useState<OutputTab>("fields");
   const [defaultDocType, setDefaultDocType] = useState<DocType>("citizenship");
   const [draftFieldsByType, setDraftFieldsByType] = useState<Partial<Record<DocType, ExtractedField[]>>>({});
-  const [blurBoost, setBlurBoost] = useState(true);
+  const [blurBoost, setBlurBoost] = useState(false);
+  const [notebookMode, setNotebookMode] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -169,7 +170,14 @@ export default function App() {
   }, []);
 
   const scanPage = useCallback(
-    async (docId: string, file: File, pageNum: number, boost: boolean, forcedType?: DocType) => {
+    async (
+      docId: string,
+      file: File,
+      pageNum: number,
+      boost: boolean,
+      forcedType?: DocType,
+      notebook = false
+    ) => {
       updateDoc(docId, (d) => ({
         ...d,
         currentPage: pageNum,
@@ -195,7 +203,7 @@ export default function App() {
           const streamedTables: TableResult[] = [];
           ocrClient.run(
             canvas,
-            "auto",
+            notebook ? "notebook" : "auto",
             {
               onStatus: (text) => updateDoc(docId, (d) => ({ ...d, statusText: text })),
               onLine: (line) => {
@@ -230,7 +238,7 @@ export default function App() {
               },
               onError: (msg) => reject(new Error(msg)),
             },
-            { denoise: boost, suppressRed: false, deskew: true }
+            { denoise: true, suppressRed: notebook, deskew: true, blurBoost: boost }
           );
         });
       } catch (err: unknown) {
@@ -267,10 +275,10 @@ export default function App() {
       setActiveId(created[0].id);
 
       for (const doc of created) {
-        await scanPage(doc.id, doc.file, 1, blurBoost);
+        await scanPage(doc.id, doc.file, 1, blurBoost, undefined, notebookMode);
       }
     },
-    [blurBoost, scanPage]
+    [blurBoost, notebookMode, scanPage]
   );
 
   // Instant 0ms switch for already-scanned pages; only scans if not in page cache!
@@ -283,7 +291,7 @@ export default function App() {
         statusText: `${d.pages[nextPage].lines.length} lines (cached)`,
       }));
     } else {
-      scanPage(activeDoc.id, activeDoc.file, nextPage, blurBoost);
+      scanPage(activeDoc.id, activeDoc.file, nextPage, blurBoost, undefined, notebookMode);
     }
   };
 
@@ -493,7 +501,15 @@ export default function App() {
               const next = !blurBoost;
               setBlurBoost(next);
               if (activeDoc) {
-                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, next, activeDocType);
+                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, next, activeDocType, notebookMode);
+              }
+            }}
+            notebookMode={notebookMode}
+            onToggleNotebookMode={() => {
+              const next = !notebookMode;
+              setNotebookMode(next);
+              if (activeDoc) {
+                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, next);
               }
             }}
             onFileSelected={(file) => handleFilesAdded([file])}
@@ -501,7 +517,7 @@ export default function App() {
             onAssignLineToField={handleAssignLineToField}
             onRescan={() => {
               if (activeDoc) {
-                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType);
+                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, notebookMode);
               }
             }}
           />
