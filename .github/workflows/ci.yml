@@ -32,5 +32,9 @@ jobs:
 
       - name: Download and verify pinned model assets
         run: |
-          npm run assets:setup
-          node scripts/setup-assets.mjs --verify
+          # v1.0.0 pins legacy non-commercial n041 (commercial_eligible: false in models.lock.json).
+          # Verify byte lengths and SHA-256 with --allow-non-commercial until a commercial release replaces v1.0.0.
+          node scripts/setup-assets.mjs --allow-non-commercial
+          node scripts/setup-assets.mjs --verify --allow-non-commercial
+          # Confirm the default commercial provenance gate fails closed on legacy v1.0.0 assets.
+          ! node scripts/setup-assets.mjs --verify

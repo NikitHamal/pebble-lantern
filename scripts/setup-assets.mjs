@@ -108,12 +108,7 @@ function arraysEqual(a, b) {
   return a.length === b.length && a.every((v, idx) => v === b[idx]);
 }
 
-export function verifyLockfileEntryProvenance(asset) {
-  if (asset.commercial_eligible !== true) {
-    throw new Error(
-      `Commercial provenance gate blocked ${asset.name}: models.lock.json must set commercial_eligible=true (got ${JSON.stringify(asset.commercial_eligible)})`
-    );
-  }
+export function verifyLockfileEntryProvenance(asset, { allowNonCommercial = false } = {}) {
   if (
     !asset.provenance_summary ||
     typeof asset.provenance_summary !== "object" ||
@@ -124,6 +119,15 @@ export function verifyLockfileEntryProvenance(asset) {
       `Commercial provenance gate blocked ${asset.name}: models.lock.json missing non-empty provenance_summary`
     );
   }
+  if (asset.commercial_eligible === true) {
+    return { commercial: true };
+  }
+  if (allowNonCommercial && asset.commercial_eligible === false) {
+    return { commercial: false };
+  }
+  throw new Error(
+    `Commercial provenance gate blocked ${asset.name}: models.lock.json must set commercial_eligible=true (got ${JSON.stringify(asset.commercial_eligible)})`
+  );
 }
 
 function verifyProvenanceSummaryMatch(assetName, lockSummary, actualProv) {
@@ -150,9 +154,20 @@ function verifyProvenanceSummaryMatch(assetName, lockSummary, actualProv) {
   }
 }
 
-export function verifyOnnxAssetProvenance(asset, buffer) {
-  verifyLockfileEntryProvenance(asset);
+export function verifyOnnxAssetProvenance(asset, buffer, { allowNonCommercial = false } = {}) {
+  const lockStatus = verifyLockfileEntryProvenance(asset, { allowNonCommercial });
   const props = parseOnnxMetadataProps(buffer);
+  if (!lockStatus.commercial) {
+    if (props.commercial_eligible === "true") {
+      throw new Error(
+        `Commercial provenance gate blocked ${asset.name}: ONNX metadata_props claims commercial_eligible="true" but models.lock.json marks commercial_eligible=false`
+      );
+    }
+    console.warn(
+      `WARN: Skipping commercial provenance gate for legacy non-commercial asset ${asset.name} (--allow-non-commercial)`
+    );
+    return null;
+  }
   if (props.commercial_eligible !== "true") {
     throw new Error(
       `Commercial provenance gate blocked ${asset.name}: ONNX metadata_props lacks commercial_eligible="true" (got ${JSON.stringify(props.commercial_eligible)})`
@@ -180,8 +195,8 @@ export function verifyOnnxAssetProvenance(asset, buffer) {
   return { commercial_eligible: true, license_provenance: prov };
 }
 
-export function verifyCharsetAssetProvenance(asset, buffer) {
-  verifyLockfileEntryProvenance(asset);
+export function verifyCharsetAssetProvenance(asset, buffer, { allowNonCommercial = false } = {}) {
+  const lockStatus = verifyLockfileEntryProvenance(asset, { allowNonCommercial });
   let cs;
   try {
     cs = JSON.parse(Buffer.from(buffer).toString("utf8"));
@@ -192,6 +207,17 @@ export function verifyCharsetAssetProvenance(asset, buffer) {
   }
   if (!cs || typeof cs !== "object" || Array.isArray(cs)) {
     throw new Error(`Commercial provenance gate blocked ${asset.name}: charset.json must be a JSON object`);
+  }
+  if (!lockStatus.commercial) {
+    if (cs.commercial_eligible === true) {
+      throw new Error(
+        `Commercial provenance gate blocked ${asset.name}: charset.json claims commercial_eligible=true but models.lock.json marks commercial_eligible=false`
+      );
+    }
+    console.warn(
+      `WARN: Skipping commercial provenance gate for legacy non-commercial asset ${asset.name} (--allow-non-commercial)`
+    );
+    return null;
   }
   if (cs.commercial_eligible !== true) {
     throw new Error(
@@ -237,6 +263,7 @@ export async function runSetupAssets({
   modelsDir,
   target = "public",
   verifyOnly = false,
+  allowNonCommercial = false,
 } = {}) {
   const manifest = JSON.parse(await readFile(lockfilePath, "utf8"));
   const outDir = modelsDir ?? `${target}/models`;
@@ -292,18 +319,30 @@ export async function runSetupAssets({
       }
       if (isOcrProvenanceAsset(asset)) {
         if (asset.name.endsWith(".onnx")) {
-          onnxProvenanceMap.set(asset.name, verifyOnnxAssetProvenance(asset, bytes));
+          const verified = verifyOnnxAssetProvenance(asset, bytes, { allowNonCommercial });
+          if (verified) {
+            onnxProvenanceMap.set(asset.name, verified);
+          }
         } else if (asset.name === "charset.json") {
-          charsetProvenance = verifyCharsetAssetProvenance(asset, bytes);
+          const verified = verifyCharsetAssetProvenance(asset, bytes, { allowNonCommercial });
+          if (verified) {
+            charsetProvenance = verified;
+          }
         }
       }
       await mkdir(outDir, { recursive: true });
       await writeFile(path, bytes);
     } else if (isOcrProvenanceAsset(asset)) {
       if (asset.name.endsWith(".onnx")) {
-        onnxProvenanceMap.set(asset.name, verifyOnnxAssetProvenance(asset, bytes));
+        const verified = verifyOnnxAssetProvenance(asset, bytes, { allowNonCommercial });
+        if (verified) {
+          onnxProvenanceMap.set(asset.name, verified);
+        }
       } else if (asset.name === "charset.json") {
-        charsetProvenance = verifyCharsetAssetProvenance(asset, bytes);
+        const verified = verifyCharsetAssetProvenance(asset, bytes, { allowNonCommercial });
+        if (verified) {
+          charsetProvenance = verified;
+        }
       }
     }
 
@@ -325,7 +364,8 @@ const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(proc
 if (isMain) {
   const target = process.argv.includes("--dist") ? "dist" : "public";
   const verifyOnly = process.argv.includes("--verify");
+  const allowNonCommercial = process.argv.includes("--allow-non-commercial");
   const lockfilePath = getArgValue(process.argv, "--lockfile");
   const modelsDir = getArgValue(process.argv, "--dir");
-  await runSetupAssets({ lockfilePath, modelsDir, target, verifyOnly });
+  await runSetupAssets({ lockfilePath, modelsDir, target, verifyOnly, allowNonCommercial });
 }

@@ -118,10 +118,10 @@ function makeFixture({
   return { dir, lockPath };
 }
 
-function runVerify(lockPath: string, modelsDir: string) {
+function runVerify(lockPath: string, modelsDir: string, extraArgs: string[] = []) {
   return spawnSync(
     process.execPath,
-    [SCRIPT, "--verify", "--lockfile", lockPath, "--dir", modelsDir],
+    [SCRIPT, "--verify", "--lockfile", lockPath, "--dir", modelsDir, ...extraArgs],
     { encoding: "utf8" }
   );
 }
@@ -252,5 +252,55 @@ describe("setup-assets.mjs ONNX protobuf provenance verification", () => {
     const resNonCommLock = runVerify(nonCommLock.lockPath, nonCommLock.dir);
     expect(resNonCommLock.status).not.toBe(0);
     expect(resNonCommLock.stderr).toContain("models.lock.json must set commercial_eligible=true");
+  });
+
+  it("allows legacy commercial_eligible=false assets only with --allow-non-commercial and still rejects contradictions", () => {
+    const legacyFixture = makeFixture({
+      onnxProps: {},
+      charsetObj: { blank: 0, chars: "abc" },
+      lockCommercial: false,
+      lockSummary: {
+        status: "legacy_unverified_pending_commercial_reexport",
+        source_run: "n041",
+        cleared_sources: [],
+      },
+    });
+    const resDefault = runVerify(legacyFixture.lockPath, legacyFixture.dir);
+    expect(resDefault.status).not.toBe(0);
+    expect(resDefault.stderr).toContain("models.lock.json must set commercial_eligible=true");
+
+    const resAllowed = runVerify(legacyFixture.lockPath, legacyFixture.dir, [
+      "--allow-non-commercial",
+    ]);
+    expect(resAllowed.status, resAllowed.stderr).toBe(0);
+    expect(resAllowed.stdout).toContain("Verified glyph-core.int8.onnx");
+    expect(resAllowed.stdout).toContain("Verified charset.json");
+    expect(resAllowed.stderr).toContain("--allow-non-commercial");
+
+    const claimedCommercialWithMissingProps = makeFixture({
+      onnxProps: {},
+      charsetObj: { blank: 0, chars: "abc" },
+      lockCommercial: true,
+      lockSummary: { cleared_sources: ["synth"], manifest_schema_version: "1.0" },
+    });
+    const resBypassAttempt = runVerify(
+      claimedCommercialWithMissingProps.lockPath,
+      claimedCommercialWithMissingProps.dir,
+      ["--allow-non-commercial"]
+    );
+    expect(resBypassAttempt.status).not.toBe(0);
+    expect(resBypassAttempt.stderr).toContain('lacks commercial_eligible="true"');
+
+    const contradictoryOnnx = makeFixture({
+      onnxProps: { commercial_eligible: "true" },
+      charsetObj: { blank: 0, chars: "abc" },
+      lockCommercial: false,
+      lockSummary: { status: "legacy_unverified_pending_commercial_reexport" },
+    });
+    const resContradiction = runVerify(contradictoryOnnx.lockPath, contradictoryOnnx.dir, [
+      "--allow-non-commercial",
+    ]);
+    expect(resContradiction.status).not.toBe(0);
+    expect(resContradiction.stderr).toContain('claims commercial_eligible="true"');
   });
 });
