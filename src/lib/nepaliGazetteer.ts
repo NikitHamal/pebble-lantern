@@ -358,31 +358,87 @@ export function neDigitsToAscii(s: string): string {
   return s.replace(/[०-९]/g, (ch) => String(ch.charCodeAt(0) - 0x0966));
 }
 
-/** Confusion-aware Devanagari edit distance (low cost for ब/व, श/ष/स, ण/न, ि/ी, ु/ू). */
-function devaDistance(a: string, b: string): number {
-  const norm = (s: string) =>
-    s
-      .normalize("NFC")
-      .replace(/व/g, "ब")
-      .replace(/[शष]/g, "स")
-      .replace(/ण/g, "न")
-      .replace(/ी/g, "ि")
-      .replace(/ू/g, "ु")
-      .replace(/[ँं]/g, "ं");
-  const s1 = norm(a);
-  const s2 = norm(b);
+/** Confusion-aware Devanagari normalization (collapses ब/व, श/ष/स, ण/न, ि/ी, ु/ू, ँ/ं). */
+function normalizeDeva(s: string): string {
+  return s
+    .normalize("NFC")
+    .replace(/व/g, "ब")
+    .replace(/[शष]/g, "स")
+    .replace(/ण/g, "न")
+    .replace(/ी/g, "ि")
+    .replace(/ू/g, "ु")
+    .replace(/[ँं]/g, "ं");
+}
+
+interface IndexedDistrictCandidate {
+  raw: string;
+  norm: string;
+}
+
+interface IndexedDistrict {
+  entry: DistrictEntry;
+  enLower: string;
+  candidates: IndexedDistrictCandidate[];
+}
+
+interface IndexedNameEntry {
+  ne: string;
+  en: string;
+  norm: string;
+}
+
+const INDEXED_DISTRICTS: IndexedDistrict[] = NEPAL_DISTRICTS.map((entry) => ({
+  entry,
+  enLower: entry.en.toLowerCase(),
+  candidates: [entry.ne, ...(entry.aliases || [])].map((raw) => ({
+    raw,
+    norm: normalizeDeva(raw),
+  })),
+}));
+
+const INDEXED_MUNICIPALITIES: IndexedNameEntry[] = Object.entries(NEPAL_MUNICIPALITIES).map(
+  ([ne, en]) => ({ ne, en, norm: normalizeDeva(ne) }),
+);
+
+const INDEXED_CASTES: IndexedNameEntry[] = Object.entries(NEPAL_CASTES).map(
+  ([ne, en]) => ({ ne, en, norm: normalizeDeva(ne) }),
+);
+
+let dpBuf = new Int32Array(64);
+
+/** Bounded edit distance on pre-normalized Devanagari strings with length pruning and reusable DP buffer. */
+function devaDistance(s1: string, s2: string, maxDist: number): number {
+  if (maxDist < 0) return maxDist + 1;
   if (s1 === s2) return 0;
   const m = s1.length;
   const n = s2.length;
-  const dp = new Array(n + 1).fill(0).map((_, i) => i);
+  if (Math.abs(m - n) > maxDist) return maxDist + 1;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  if (n + 1 > dpBuf.length) {
+    let nextLen = dpBuf.length;
+    while (nextLen < n + 1) nextLen *= 2;
+    dpBuf = new Int32Array(nextLen);
+  }
+  const dp = dpBuf;
+  for (let j = 0; j <= n; j++) dp[j] = j;
   for (let i = 1; i <= m; i++) {
+    const c1 = s1.charCodeAt(i - 1);
     let prev = dp[0];
     dp[0] = i;
+    let rowMin = i;
     for (let j = 1; j <= n; j++) {
       const tmp = dp[j];
-      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + (s1[i - 1] === s2[j - 1] ? 0 : 1));
+      const cost = c1 === s2.charCodeAt(j - 1) ? 0 : 1;
+      const ins = dp[j] + 1;
+      const del = dp[j - 1] + 1;
+      const sub = prev + cost;
+      const val = ins < del ? (ins < sub ? ins : sub) : (del < sub ? del : sub);
+      dp[j] = val;
+      if (val < rowMin) rowMin = val;
       prev = tmp;
     }
+    if (rowMin > maxDist) return maxDist + 1;
   }
   return dp[n];
 }
@@ -447,31 +503,35 @@ export function snapDistrict(raw: string): SnapResult {
   const clean = raw.replace(/जिल्ला|[:：,.\s]+/g, " ").trim();
   if (!clean) return { original: raw, nepali: "", english: "", snapped: false };
 
+  const cleanLower = clean.toLowerCase();
+  const cleanNorm = normalizeDeva(clean);
+  const threshold = clean.length <= 4 ? 1 : 2;
+
   let best: DistrictEntry | null = null;
-  let bestD = 99;
-  for (const d of NEPAL_DISTRICTS) {
-    const cands = [d.ne, ...(d.aliases || [])];
-    for (const c of cands) {
-      if (clean === c || clean.includes(c)) {
+  let bestD = threshold + 1;
+  for (const d of INDEXED_DISTRICTS) {
+    for (const c of d.candidates) {
+      if (clean === c.raw || clean.includes(c.raw)) {
         return {
           original: raw,
-          nepali: d.ne,
-          english: d.en,
-          snapped: clean !== d.ne,
-          meta: `${d.province} Province`,
+          nepali: d.entry.ne,
+          english: d.entry.en,
+          snapped: clean !== d.entry.ne,
+          meta: `${d.entry.province} Province`,
         };
       }
-      const dist = devaDistance(clean, c);
-      if (dist < bestD) {
-        bestD = dist;
-        best = d;
+      if (bestD > 0) {
+        const dist = devaDistance(cleanNorm, c.norm, bestD - 1);
+        if (dist < bestD) {
+          bestD = dist;
+          best = d.entry;
+        }
       }
     }
-    if (clean.toLowerCase() === d.en.toLowerCase()) {
-      return { original: raw, nepali: d.ne, english: d.en, snapped: false, meta: `${d.province} Province` };
+    if (cleanLower === d.enLower) {
+      return { original: raw, nepali: d.entry.ne, english: d.entry.en, snapped: false, meta: `${d.entry.province} Province` };
     }
   }
-  const threshold = clean.length <= 4 ? 1 : 2;
   if (best && bestD <= threshold) {
     return {
       original: raw,
@@ -515,26 +575,29 @@ export function snapMunicipality(raw: string): SnapResult {
 
   if (!base) return { original: raw, nepali: clean, english: suffixEn.trim(), snapped: false };
 
+  if (Object.prototype.hasOwnProperty.call(NEPAL_MUNICIPALITIES, base)) {
+    return {
+      original: raw,
+      nepali: base + suffixNe,
+      english: NEPAL_MUNICIPALITIES[base] + suffixEn,
+      snapped: false,
+    };
+  }
+
+  const baseNorm = normalizeDeva(base);
+  const threshold = base.length <= 4 ? 1 : 2;
   let bestNe = "";
   let bestEn = "";
-  let bestD = 99;
-  for (const [ne, en] of Object.entries(NEPAL_MUNICIPALITIES)) {
-    if (base === ne) {
-      return {
-        original: raw,
-        nepali: ne + suffixNe,
-        english: en + suffixEn,
-        snapped: false,
-      };
-    }
-    const d = devaDistance(base, ne);
+  let bestD = threshold + 1;
+  for (const m of INDEXED_MUNICIPALITIES) {
+    const d = devaDistance(baseNorm, m.norm, bestD - 1);
     if (d < bestD) {
       bestD = d;
-      bestNe = ne;
-      bestEn = en;
+      bestNe = m.ne;
+      bestEn = m.en;
+      if (bestD === 0) break;
     }
   }
-  const threshold = base.length <= 4 ? 1 : 2;
   if (bestNe && bestD <= threshold) {
     return {
       original: raw,
@@ -573,18 +636,21 @@ export function snapPersonName(raw: string): SnapResult {
       return;
     }
     if (isLast && part.length >= 3) {
+      const partNorm = normalizeDeva(part);
+      const threshold = part.length <= 4 ? 1 : 2;
       let bestNe = "";
       let bestEn = "";
-      let bestD = 99;
-      for (const [ne, en] of Object.entries(NEPAL_CASTES)) {
-        const d = devaDistance(part, ne);
+      let bestD = threshold + 1;
+      for (const c of INDEXED_CASTES) {
+        const d = devaDistance(partNorm, c.norm, bestD - 1);
         if (d < bestD) {
           bestD = d;
-          bestNe = ne;
-          bestEn = en;
+          bestNe = c.ne;
+          bestEn = c.en;
+          if (bestD === 0) break;
         }
       }
-      if (bestNe && bestD <= (part.length <= 4 ? 1 : 2)) {
+      if (bestNe && bestD <= threshold) {
         snapped = true;
         neOut.push(bestNe);
         enOut.push(bestEn);
