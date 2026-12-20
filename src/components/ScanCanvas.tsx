@@ -1,5 +1,6 @@
 import React, { useRef, useState } from "react";
 import {
+  BookOpen,
   ChevronLeft,
   ChevronRight,
   Eye,
@@ -24,6 +25,8 @@ interface ScanCanvasProps {
   statusText: string;
   blurBoost: boolean;
   onToggleBlurBoost: () => void;
+  notebookMode: boolean;
+  onToggleNotebookMode: () => void;
   onFileSelected: (file: File) => void;
   onPageChange: (page: number) => void;
   onAssignLineToField: (fieldKey: string, text: string) => void;
@@ -41,6 +44,8 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
   statusText,
   blurBoost,
   onToggleBlurBoost,
+  notebookMode,
+  onToggleNotebookMode,
   onFileSelected,
   onPageChange,
   onAssignLineToField,
@@ -135,7 +140,8 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
           <button
             type="button"
             onClick={onToggleBlurBoost}
-            title="Adaptive background denoising & watermark suppression"
+            aria-pressed={blurBoost}
+            title="Opt-in soft contrast boost for low-contrast blurry scans"
             className={`m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer border ${
               blurBoost
                 ? "bg-[#F8DDD6] border-[#EBC4BA] text-[#7A2311]"
@@ -143,7 +149,22 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
             }`}
           >
             <Wand2 className="w-3.5 h-3.5" />
-            <span>Denoise</span>
+            <span>Boost</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleNotebookMode}
+            aria-pressed={notebookMode}
+            title="Notebook red-line mode: suppress red margin lines and red-ink annotations"
+            className={`m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer border ${
+              notebookMode
+                ? "bg-[#F8DDD6] border-[#EBC4BA] text-[#7A2311]"
+                : "bg-[#FAF8F5] border-[#D8D0C5] text-[#4E5563]"
+            }`}
+          >
+            <BookOpen className="w-3.5 h-3.5" />
+            <span>Notebook</span>
           </button>
 
           {imageUrl && (
@@ -186,6 +207,7 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
               src={imageUrl}
               alt="Scan"
               className="block w-full h-auto rounded-lg border border-[#E2DBD0]"
+              style={blurBoost ? { filter: "contrast(1.32) brightness(1.03)" } : undefined}
             />
             {showBoxes && imageSize && imageSize.w > 0 && (
               <svg

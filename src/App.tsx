@@ -1,15 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, FileText, Plus, Trash2 } from "lucide-react";
 import {
-  buildMarkdown,
   DOC_META,
   parseDocument,
   type DocType,
   type ExtractedField,
 } from "./lib/docParsers";
+import { buildExportJson, buildMarkdown } from "./lib/export";
 import {
   bsToAd,
   convertNepalArea,
+  formatBsDateWithAd,
   neDigitsToAscii,
   nprToWords,
   snapDistrict,
@@ -18,6 +19,7 @@ import {
   transliterateDeva,
 } from "./lib/nepaliGazetteer";
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
+import { canvasToBlobUrl, collectBlobUrls, revokeRemovedBlobUrls } from "./lib/blobPreview";
 import { ocrClient, type LineResult, type TableResult } from "./lib/ocrClient";
 import { boundedSize, LIMITS, validateFile } from "./lib/limits";
 import { ScanCanvas } from "./components/ScanCanvas";
@@ -59,10 +61,11 @@ const DOC_TYPES: DocType[] = ["citizenship", "lalpurja", "tax_receipt", "tax_cle
 async function renderPageToCanvas(
   file: File,
   pageNumber = 1
-): Promise<{ canvas: HTMLCanvasElement; url: string; w: number; h: number; pageCount: number }> {
+): Promise<{ rgba: ArrayBuffer; url: string; w: number; h: number; pageCount: number }> {
   validateFile(file);
 
   let sourceCanvas: HTMLCanvasElement;
+  let ctx: CanvasRenderingContext2D | null;
   let pageCount = 1;
 
   if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
@@ -95,7 +98,7 @@ async function renderPageToCanvas(
       sourceCanvas = document.createElement("canvas");
       sourceCanvas.width = Math.max(1, Math.min(desired.width, Math.floor(vp.width)));
       sourceCanvas.height = Math.max(1, Math.min(desired.height, Math.floor(vp.height)));
-      const ctx = sourceCanvas.getContext("2d", { willReadFrequently: true });
+      ctx = sourceCanvas.getContext("2d", { willReadFrequently: true });
       if (!ctx) throw new Error("Unable to render this PDF page.");
       await page.render({ canvasContext: ctx, viewport: vp }).promise;
     } finally {
@@ -116,7 +119,7 @@ async function renderPageToCanvas(
       sourceCanvas = document.createElement("canvas");
       sourceCanvas.width = target.width;
       sourceCanvas.height = target.height;
-      const ctx = sourceCanvas.getContext("2d", { willReadFrequently: true });
+      ctx = sourceCanvas.getContext("2d", { willReadFrequently: true });
       if (!ctx) throw new Error("Unable to render this image.");
       ctx.drawImage(bmp, 0, 0, sourceCanvas.width, sourceCanvas.height);
     } finally {
@@ -124,8 +127,20 @@ async function renderPageToCanvas(
     }
   }
 
-  const url = sourceCanvas.toDataURL("image/jpeg", 0.9);
-  return { canvas: sourceCanvas, url, w: sourceCanvas.width, h: sourceCanvas.height, pageCount };
+  const url = await canvasToBlobUrl(sourceCanvas, "image/jpeg", 0.9);
+  try {
+    const imgData = ctx.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
+    return {
+      rgba: imgData.data.buffer,
+      url,
+      w: sourceCanvas.width,
+      h: sourceCanvas.height,
+      pageCount,
+    };
+  } catch (err) {
+    URL.revokeObjectURL(url);
+    throw err;
+  }
 }
 
 function buildFieldPatch(f: ExtractedField, rawText: string): Partial<ExtractedField> {
@@ -151,7 +166,7 @@ function buildFieldPatch(f: ExtractedField, rawText: string): Partial<ExtractedF
     patch.snapped = s.snapped;
   } else if (["dateOfBirth", "issueDate", "paymentDate"].includes(f.key)) {
     const ad = bsToAd(val);
-    patch.english = ad ? `${neDigitsToAscii(val)} B.S. (${ad})` : transliterateDeva(neDigitsToAscii(val));
+    patch.english = formatBsDateWithAd(val, ad);
     patch.badge = ad ? "B.S. → A.D." : undefined;
   } else if (f.key === "area") {
     const conv = convertNepalArea(val);
@@ -173,16 +188,22 @@ export default function App() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [tab, setTab] = useState<OutputTab>("fields");
   const [defaultDocType, setDefaultDocType] = useState<DocType>("citizenship");
-  const [blurBoost, setBlurBoost] = useState(true);
+  const [draftFieldsByType, setDraftFieldsByType] = useState<Partial<Record<DocType, ExtractedField[]>>>({});
+  const [blurBoost, setBlurBoost] = useState(false);
+  const [notebookMode, setNotebookMode] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const packetRef = useRef<PacketDoc[]>(packet);
+  packetRef.current = packet;
+  const mountedRef = useRef(true);
+  const prevBlobUrlsRef = useRef<Set<string>>(new Set());
   const activeDoc = packet.find((d) => d.id === activeId) || packet[0] || null;
   const activePageCache = activeDoc ? activeDoc.pages[activeDoc.currentPage] ?? null : null;
 
   const fallbackParsed = parseDocument([], defaultDocType);
   const activeDocType = activePageCache?.docType ?? defaultDocType;
-  const activeFields = activePageCache?.fields ?? fallbackParsed.fields;
+  const activeFields = activePageCache?.fields ?? draftFieldsByType[defaultDocType] ?? fallbackParsed.fields;
   const activeLines =
     activeDoc !== null && activeDoc.scanningPage === activeDoc.currentPage
       ? activeDoc.liveLines
@@ -199,12 +220,34 @@ export default function App() {
     return ocrClient.subscribeCache(() => {});
   }, []);
 
+  useEffect(() => {
+    const currentUrls = collectBlobUrls(packet);
+    revokeRemovedBlobUrls(prevBlobUrlsRef.current, currentUrls);
+    prevBlobUrlsRef.current = currentUrls;
+  }, [packet]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      revokeRemovedBlobUrls(prevBlobUrlsRef.current, new Set());
+      prevBlobUrlsRef.current.clear();
+    };
+  }, []);
+
   const updateDoc = useCallback((id: string, updater: (doc: PacketDoc) => PacketDoc) => {
     setPacket((prev) => prev.map((d) => (d.id === id ? updater(d) : d)));
   }, []);
 
   const scanPage = useCallback(
-    async (docId: string, file: File, pageNum: number, boost: boolean, forcedType?: DocType) => {
+    async (
+      docId: string,
+      file: File,
+      pageNum: number,
+      boost: boolean,
+      forcedType?: DocType,
+      notebook = false
+    ) => {
       updateDoc(docId, (d) => ({
         ...d,
         currentPage: pageNum,
@@ -215,7 +258,11 @@ export default function App() {
       }));
 
       try {
-        const { canvas, url, w, h, pageCount } = await renderPageToCanvas(file, pageNum);
+        const { rgba, url, w, h, pageCount } = await renderPageToCanvas(file, pageNum);
+        if (!mountedRef.current || !packetRef.current.some((d) => d.id === docId)) {
+          if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+          return;
+        }
         updateDoc(docId, (d) => ({
           ...d,
           pageCount,
@@ -229,8 +276,8 @@ export default function App() {
           const streamed: LineResult[] = [];
           const streamedTables: TableResult[] = [];
           ocrClient.run(
-            canvas,
-            "auto",
+            { rgba, width: w, height: h, blurBoost: boost },
+            notebook ? "notebook" : "auto",
             {
               onStatus: (text) => updateDoc(docId, (d) => ({ ...d, statusText: text })),
               onLine: (line) => {
@@ -265,12 +312,17 @@ export default function App() {
               },
               onError: (msg) => reject(new Error(msg)),
             },
-            { denoise: boost, suppressRed: false, deskew: true }
+            { denoise: true, suppressRed: notebook, deskew: true, blurBoost: boost }
           );
         });
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
-        updateDoc(docId, (d) => ({ ...d, scanningPage: null, statusText: msg }));
+        updateDoc(docId, (d) => ({
+          ...d,
+          scanningPage: null,
+          liveImageUrl: d.pages[pageNum]?.imageUrl ?? d.liveImageUrl,
+          statusText: msg,
+        }));
       }
     },
     [updateDoc]
@@ -302,10 +354,10 @@ export default function App() {
       setActiveId(created[0].id);
 
       for (const doc of created) {
-        await scanPage(doc.id, doc.file, 1, blurBoost);
+        await scanPage(doc.id, doc.file, 1, blurBoost, undefined, notebookMode);
       }
     },
-    [blurBoost, scanPage]
+    [blurBoost, notebookMode, scanPage]
   );
 
   // Instant 0ms switch for already-scanned pages; only scans if not in page cache!
@@ -318,7 +370,7 @@ export default function App() {
         statusText: `${d.pages[nextPage].lines.length} lines (cached)`,
       }));
     } else {
-      scanPage(activeDoc.id, activeDoc.file, nextPage, blurBoost);
+      scanPage(activeDoc.id, activeDoc.file, nextPage, blurBoost, undefined, notebookMode);
     }
   };
 
@@ -341,7 +393,16 @@ export default function App() {
   };
 
   const handleChangeField = (key: string, patch: Partial<ExtractedField>) => {
-    if (!activeDoc || !activePageCache) return;
+    if (!activeDoc || !activePageCache) {
+      setDraftFieldsByType((prev) => {
+        const base = prev[defaultDocType] ?? parseDocument([], defaultDocType).fields;
+        return {
+          ...prev,
+          [defaultDocType]: base.map((f) => (f.key === key ? { ...f, ...patch } : f)),
+        };
+      });
+      return;
+    }
     updateDoc(activeDoc.id, (d) => ({
       ...d,
       pages: {
@@ -385,33 +446,15 @@ export default function App() {
     activeLines,
     activeTables
   );
-  const jsonOut = JSON.stringify(
-    {
-      file: activeDoc?.name || null,
-      page: activeDoc?.currentPage || 1,
-      pageCount: activeDoc?.pageCount || 1,
-      documentType: activeDocType,
-      fields: Object.fromEntries(
-        activeFields.map((f) => [f.key, { nepali: f.nepali, english: f.english }])
-      ),
-      tables: activeTables.map((t) => ({
-        box: t.box,
-        rows: t.rows,
-        cols: t.cols,
-        grid: t.grid,
-        cells: t.cells,
-        markdown: t.markdown,
-      })),
-      lines: activeLines.map((l) => ({
-        text: l.text,
-        confidence: +l.confidence.toFixed(3),
-        box: l.box,
-        ...(l.review ? { review: true } : {}),
-      })),
-    },
-    null,
-    2
-  );
+  const jsonOut = buildExportJson({
+    file: activeDoc?.name || null,
+    page: activeDoc?.currentPage || 1,
+    pageCount: activeDoc?.pageCount || 1,
+    documentType: activeDocType,
+    fields: activeFields,
+    tables: activeTables,
+    lines: activeLines,
+  });
 
   const activeRawContent = tab === "text" ? rawTextOut : tab === "markdown" ? markdownOut : jsonOut;
 
@@ -537,7 +580,15 @@ export default function App() {
               const next = !blurBoost;
               setBlurBoost(next);
               if (activeDoc) {
-                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, next, activeDocType);
+                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, next, activeDocType, notebookMode);
+              }
+            }}
+            notebookMode={notebookMode}
+            onToggleNotebookMode={() => {
+              const next = !notebookMode;
+              setNotebookMode(next);
+              if (activeDoc) {
+                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, next);
               }
             }}
             onFileSelected={(file) => handleFilesAdded([file])}
@@ -545,7 +596,7 @@ export default function App() {
             onAssignLineToField={handleAssignLineToField}
             onRescan={() => {
               if (activeDoc) {
-                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType);
+                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, notebookMode);
               }
             }}
           />
