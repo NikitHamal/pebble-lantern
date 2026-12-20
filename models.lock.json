@@ -18,6 +18,13 @@
       "url": "https://github.com/prashantchataut/ocr/releases/download/v1.0.0-preview/det.onnx",
       "bytes": 2429873,
       "sha256": "ee40e80071ba3a320d4efda75f3e22047a7d049e9bf7bcaaf9daea23fc21b935"
+    },
+    {
+      "name": "ne-char5.lm",
+      "url": "https://github.com/NikitHamal/pebble-lantern/releases/download/v1.0.0/ne-char5.lm",
+      "bytes": 2826910,
+      "sha256": "4ed048441968c94811d63d2398a271a50599617581ac58fe0f832390c54011d5",
+      "optional": true
     }
   ]
 }
