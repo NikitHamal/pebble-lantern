@@ -16,23 +16,67 @@ export function escapeHtml(value: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function splitDateParts(raw: string): { year: string; month: string; day: string } {
-  // Prefer A.D. date inside parentheses if present, e.g. "2057-10-16 B.S. (2001-01-29 A.D.)"
-  const adMatch = raw.match(/\(([^)]+)\)/);
-  const target = adMatch ? adMatch[1] : raw;
-  const iso = target.match(/(\d{4})[-/.](\d{1,2}|[A-Za-z]{3,})[-/.](\d{1,2})/);
-  if (iso) return { year: iso[1], month: iso[2], day: iso[3].padStart(2, "0") };
-  const named = target.match(/([A-Za-z]{3,})\s+(\d{1,2}),?\s+(\d{4})/);
-  if (named) return { year: named[3], month: named[1], day: named[2].padStart(2, "0") };
-  return { year: "—", month: "—", day: "—" };
+export interface DateParts {
+  year: string;
+  month: string;
+  day: string;
 }
 
-export function buildDocExportHtml(docType: DocType, fields: ExtractedField[]): string {
+const EMPTY_DATE_PARTS: DateParts = { year: "—", month: "—", day: "—" };
+
+function extractDateParts(segment: string): DateParts {
+  const s = segment.trim();
+  if (!s) return EMPTY_DATE_PARTS;
+  const iso = s.match(/(\d{4})[-/.](\d{1,2}|[A-Za-z]{3,})[-/.](\d{1,2})/);
+  if (iso) {
+    const month = /^\d+$/.test(iso[2]) ? iso[2].padStart(2, "0") : iso[2];
+    return { year: iso[1], month, day: iso[3].padStart(2, "0") };
+  }
+  const ymdNamed = s.match(/(\d{4})\s+([A-Za-z]{3,})\s+(\d{1,2})\b/);
+  if (ymdNamed) {
+    return { year: ymdNamed[1], month: ymdNamed[2], day: ymdNamed[3].padStart(2, "0") };
+  }
+  const named = s.match(/([A-Za-z]{3,})\s+(\d{1,2}),?\s+(\d{4})/);
+  if (named) {
+    return { year: named[3], month: named[1], day: named[2].padStart(2, "0") };
+  }
+  return EMPTY_DATE_PARTS;
+}
+
+export function splitDualDateParts(raw: string): { bs: DateParts; ad: DateParts } {
+  const text = raw.trim();
+  if (!text) return { bs: EMPTY_DATE_PARTS, ad: EMPTY_DATE_PARTS };
+
+  const parenMatch = text.match(/\(([^)]+)\)/);
+  if (parenMatch) {
+    const before = text.slice(0, parenMatch.index).trim();
+    const inside = parenMatch[1].trim();
+    return {
+      bs: extractDateParts(before),
+      ad: extractDateParts(inside),
+    };
+  }
+
+  if (/\bA\.?\s*D\.?\b/i.test(text)) {
+    return { bs: EMPTY_DATE_PARTS, ad: extractDateParts(text) };
+  }
+  if (/\bB\.?\s*S\.?\b/i.test(text)) {
+    return { bs: extractDateParts(text), ad: EMPTY_DATE_PARTS };
+  }
+
+  const parts = extractDateParts(text);
+  const yr = parseInt(parts.year, 10);
+  if (Number.isFinite(yr) && yr >= 2040) {
+    return { bs: parts, ad: EMPTY_DATE_PARTS };
+  }
+  return { bs: EMPTY_DATE_PARTS, ad: parts };
+}
+
+export function buildCertificateDocHtml(docType: DocType, fields: ExtractedField[]): string {
   const meta = DOC_META[docType];
   const getVal = (key: string, fallback = "") =>
     fields.find((f) => f.key === key)?.english?.trim() || fallback;
-
-  const dobParts = splitDateParts(getVal("dateOfBirth"));
+  const { bs: dobBsParts, ad: dobAdParts } = splitDualDateParts(getVal("dateOfBirth"));
   const permAddr = [
     getVal("municipality") && getVal("wardNo")
       ? `${getVal("municipality")}-${getVal("wardNo")}`
@@ -42,8 +86,8 @@ export function buildDocExportHtml(docType: DocType, fields: ExtractedField[]): 
     .filter(Boolean)
     .join(", ");
 
-  if (docType === "citizenship") {
-    return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Nepali Citizenship Certificate</title></head>
+  return docType === "citizenship"
+    ? `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Nepali Citizenship Certificate</title></head>
           <body style="font-family:'Times New Roman',Georgia,serif;max-width:720px;margin:28px auto;color:#000;font-size:11pt;line-height:1.45;">
             <table style="width:100%;border-collapse:collapse;margin-bottom:14px;">
               <tr>
@@ -72,7 +116,7 @@ export function buildDocExportHtml(docType: DocType, fields: ExtractedField[]): 
                     <tr><td></td><td>V.D.C./Mun.: ${escapeHtml(getVal("birthMunicipality"))}</td><td>Ward No.: ${escapeHtml(getVal("birthWardNo"))}</td></tr>
                     <tr><td>Permanent Residence:</td><td>District: ${escapeHtml(getVal("district"))}</td><td></td></tr>
                     <tr><td></td><td>Mun./Sub-Met.: ${escapeHtml(getVal("municipality"))}</td><td>Ward No.: ${escapeHtml(getVal("wardNo"))}</td></tr>
-                    <tr><td>Date of Birth:</td><td colspan="2">Year: ${escapeHtml(dobParts.year)} &nbsp;&nbsp; Month: ${escapeHtml(dobParts.month)} &nbsp;&nbsp; Day: ${escapeHtml(dobParts.day)}</td></tr>
+                    <tr><td>Date of Birth:</td><td colspan="2">Year: ${escapeHtml(dobBsParts.year)} &nbsp;&nbsp; Month: ${escapeHtml(dobBsParts.month)} &nbsp;&nbsp; Day: ${escapeHtml(dobBsParts.day)}</td></tr>
                     <tr><td>Father&apos;s Name, Surname:</td><td>${escapeHtml(getVal("fatherName"))}</td><td>C.C. No.: ${escapeHtml(getVal("fatherCitizenshipNo"))}</td></tr>
                     <tr><td colspan="2">Address: ${escapeHtml(permAddr)}</td><td>Citizenship Type: ${escapeHtml(getVal("citizenshipType", "Descent"))}</td></tr>
                     <tr><td>Mother&apos;s Name, Surname:</td><td>${escapeHtml(getVal("motherName"))}</td><td>C.C. No.:</td></tr>
@@ -88,7 +132,7 @@ export function buildDocExportHtml(docType: DocType, fields: ExtractedField[]): 
               <table style="width:100%;border-collapse:collapse;font-size:10.5pt;line-height:1.45;">
                 <tr><td style="width:34%;font-weight:bold;">Citizenship Certificate No.:</td><td style="width:42%;">${escapeHtml(getVal("citizenshipNo"))}</td><td><strong>Sex:</strong> ${escapeHtml(getVal("sex"))}</td></tr>
                 <tr><td style="font-weight:bold;">Full Name:</td><td colspan="2">${escapeHtml(getVal("fullName").toUpperCase())}</td></tr>
-                <tr><td style="font-weight:bold;">Date of Birth (AD):</td><td colspan="2"><strong>Year:</strong> ${escapeHtml(dobParts.year)} &nbsp;&nbsp; <strong>Month:</strong> ${escapeHtml(dobParts.month)} &nbsp;&nbsp; <strong>Day:</strong> ${escapeHtml(dobParts.day)}</td></tr>
+                <tr><td style="font-weight:bold;">Date of Birth (AD):</td><td colspan="2"><strong>Year:</strong> ${escapeHtml(dobAdParts.year)} &nbsp;&nbsp; <strong>Month:</strong> ${escapeHtml(dobAdParts.month)} &nbsp;&nbsp; <strong>Day:</strong> ${escapeHtml(dobAdParts.day)}</td></tr>
                 <tr><td style="font-weight:bold;">Birth Place:</td><td><strong>District:</strong> ${escapeHtml(getVal("birthDistrict"))}</td><td></td></tr>
                 <tr><td></td><td><strong>V.D.C./Mun.:</strong> ${escapeHtml(getVal("birthMunicipality"))}</td><td><strong>Ward No.:</strong> ${escapeHtml(getVal("birthWardNo"))}</td></tr>
                 <tr><td style="font-weight:bold;">Permanent Address:</td><td><strong>District:</strong> ${escapeHtml(getVal("district"))}</td><td></td></tr>
@@ -120,10 +164,8 @@ export function buildDocExportHtml(docType: DocType, fields: ExtractedField[]): 
               </tr>
             </table>
             <div style="font-size:10pt;">If found in lost condition, please handover this certificate to the District Administration Office or Police Office nearby you.</div>
-          </body></html>`;
-  }
-
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(meta.certTitle)}</title></head>
+          </body></html>`
+    : `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(meta.certTitle)}</title></head>
           <body style="font-family:'Times New Roman',Georgia,serif;max-width:720px;margin:28px auto;color:#000;font-size:11pt;line-height:1.45;">
             <div style="text-align:center;border-bottom:2px solid #000;padding-bottom:10px;margin-bottom:14px;">
               <div style="font-weight:bold;font-size:12pt;">${escapeHtml(meta.headerTop)}</div>
@@ -149,7 +191,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
   const getVal = (key: string, fallback = "") =>
     fields.find((f) => f.key === key)?.english?.trim() || fallback;
 
-  const dobParts = splitDateParts(getVal("dateOfBirth"));
+  const { bs: dobBsParts, ad: dobAdParts } = splitDualDateParts(getVal("dateOfBirth"));
   const permAddr = [
     getVal("municipality") && getVal("wardNo")
       ? `${getVal("municipality")}-${getVal("wardNo")}`
@@ -158,7 +200,6 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
   ]
     .filter(Boolean)
     .join(", ");
-
   const buildPlainText = () =>
     [
       meta.headerTop,
@@ -175,7 +216,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
   };
 
   const handleDownloadDoc = () => {
-    const html = buildDocExportHtml(docType, fields);
+    const html = buildCertificateDocHtml(docType, fields);
 
     const blob = new Blob([html], { type: "application/msword" });
     const a = document.createElement("a");
@@ -274,7 +315,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
                 <div className="grid grid-cols-12">
                   <span className="col-span-4">Date of Birth:</span>
                   <span className="col-span-8">
-                    Year: {dobParts.year} &nbsp;&nbsp; Month: {dobParts.month} &nbsp;&nbsp; Day: {dobParts.day}
+                    Year: {dobBsParts.year} &nbsp;&nbsp; Month: {dobBsParts.month} &nbsp;&nbsp; Day: {dobBsParts.day}
                   </span>
                 </div>
                 <div className="grid grid-cols-12">
@@ -326,8 +367,8 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
               <div className="grid grid-cols-12">
                 <span className="col-span-4 font-bold">Date of Birth (AD):</span>
                 <span className="col-span-8">
-                  <strong>Year:</strong> {dobParts.year} &nbsp;&nbsp; <strong>Month:</strong> {dobParts.month} &nbsp;&nbsp;{" "}
-                  <strong>Day:</strong> {dobParts.day}
+                  <strong>Year:</strong> {dobAdParts.year} &nbsp;&nbsp; <strong>Month:</strong> {dobAdParts.month} &nbsp;&nbsp;{" "}
+                  <strong>Day:</strong> {dobAdParts.day}
                 </span>
               </div>
               <div className="grid grid-cols-12">

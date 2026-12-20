@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildDocExportHtml, escapeHtml } from "../CertificatePreview";
+import { buildCertificateDocHtml, escapeHtml } from "../CertificatePreview";
 import type { ExtractedField } from "../../lib/docParsers";
 
 function makeField(overrides: Partial<ExtractedField> & Pick<ExtractedField, "key" | "label" | "english">): ExtractedField {
@@ -23,7 +23,7 @@ describe("escapeHtml", () => {
   });
 });
 
-describe("buildDocExportHtml", () => {
+describe("buildCertificateDocHtml", () => {
   const marker = '<b data-probe="html-injection">Alice</b>';
 
   it("escapes all interpolated fields in the citizenship branch including uppercased full name", () => {
@@ -49,7 +49,7 @@ describe("buildDocExportHtml", () => {
       makeField({ key: "issueDate", label: "Issue Date", english: `2020-05-10 <AD>` }),
     ];
 
-    const html = buildDocExportHtml("citizenship", fields);
+    const html = buildCertificateDocHtml("citizenship", fields);
 
     expect(html.toLowerCase()).not.toContain(marker.toLowerCase());
     expect(html).not.toContain("<script>");
@@ -82,7 +82,7 @@ describe("buildDocExportHtml", () => {
       }),
     ];
 
-    const taxClearanceHtml = buildDocExportHtml("tax_clearance", fields);
+    const taxClearanceHtml = buildCertificateDocHtml("tax_clearance", fields);
     expect(taxClearanceHtml.toLowerCase()).not.toContain(marker.toLowerCase());
     expect(taxClearanceHtml.toLowerCase()).toContain("&lt;b");
     expect(taxClearanceHtml.toLowerCase()).toContain("alice");
@@ -92,7 +92,7 @@ describe("buildDocExportHtml", () => {
     expect(taxClearanceHtml).toContain("Paid &amp; cleared &lt;100%&gt; &#39;ok&#39;");
 
     // Verify legitimate ampersand in DOC_META.tax_receipt.certTitle is cleanly escaped
-    const taxReceiptHtml = buildDocExportHtml("tax_receipt", fields);
+    const taxReceiptHtml = buildCertificateDocHtml("tax_receipt", fields);
     expect(taxReceiptHtml).toContain("<title>PROPERTY &amp; LAND REVENUE TAX RECEIPT</title>");
     expect(taxReceiptHtml).toContain("PROPERTY &amp; LAND REVENUE TAX RECEIPT</div>");
     expect(taxReceiptHtml).not.toContain("PROPERTY & LAND REVENUE TAX RECEIPT");
