@@ -99,6 +99,7 @@ type WorkerOut =
   | { type: "status"; jobId: number; text: string; downloadPct?: number | null; cached?: boolean }
   | { type: "prepared"; jobId: number; deskewAngle: number; width: number; height: number; rgba: ArrayBuffer }
   | { type: "line"; jobId: number; line: LineResult }
+  | { type: "lines"; jobId: number; lines: LineResult[] }
   | { type: "table"; jobId: number; table: TableResult }
   | { type: "done"; jobId: number; lines: LineResult[]; droppedLines: LineResult[]; tables: TableResult[]; plainText: string; totalMs: number; cached: boolean }
   | { type: "error"; jobId: number; message: string };
@@ -1253,15 +1254,19 @@ if (typeof self !== "undefined") {
             }
           );
           if (!rawLines || latestJobId !== jobId) return;
+          const batchLines: LineResult[] = [];
           for (const rawLine of rawLines) {
             const line = mapLine(rawLine);
             if (keepLine(rawLine)) {
               rawResults.push(rawLine);
               docBlocks.push({ box: rawLine.box, text: rawLine.text });
-              post({ type: "line", jobId, line });
+              batchLines.push(line);
             } else {
               droppedLines.push(line);
             }
+          }
+          if (batchLines.length > 0) {
+            post({ type: "lines", jobId, lines: batchLines });
           }
         }
 
@@ -1315,6 +1320,7 @@ if (typeof self !== "undefined") {
             rawCellLines = recognized;
           }
 
+          const tableBatchLines: LineResult[] = [];
           for (let ci = 0; ci < tbl.cells.length; ci++) {
             const cell = tbl.cells[ci];
             const [startIdx, endIdx] = cellCropRanges[ci];
@@ -1325,7 +1331,7 @@ if (typeof self !== "undefined") {
               if (keepLine(rawLine)) {
                 parts.push(line.text);
                 rawResults.push(rawLine);
-                post({ type: "line", jobId, line });
+                tableBatchLines.push(line);
               } else {
                 droppedLines.push(line);
               }
@@ -1341,6 +1347,9 @@ if (typeof self !== "undefined") {
               colSpan: cell.colSpan,
               text,
             });
+          }
+          if (tableBatchLines.length > 0) {
+            post({ type: "lines", jobId, lines: tableBatchLines });
           }
 
           const markdown = toMarkdownTable(grid);

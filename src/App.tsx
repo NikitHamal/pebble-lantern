@@ -18,9 +18,16 @@ import {
   createHttpTranslationProvider,
   defaultOfflineTranslator,
   isValidHttpUrl,
-  translateTextWithProtection,
   type TranslationProvider,
 } from "./lib/translator";
+import {
+  computeEntitySignature,
+  createFrameLineBatcher,
+  createTranslationController,
+  type OutputTab,
+  type TextViewMode,
+  type TranslationController,
+} from "./lib/translationGate";
 import { buildExportJson, buildMarkdown } from "./lib/export";
 import type { PDFPageProxy } from "pdfjs-dist";
 import { canvasToBlobUrl, collectBlobUrls, revokeRemovedBlobUrls } from "./lib/blobPreview";
@@ -40,8 +47,6 @@ import { ScanCanvas } from "./components/ScanCanvas";
 import { FieldEditor } from "./components/FieldEditor";
 import { CertificatePreview } from "./components/CertificatePreview";
 import { TablePreview } from "./components/TablePreview";
-
-type OutputTab = "fields" | "tables" | "text" | "markdown" | "json" | "certificate";
 
 interface PageCache {
   imageUrl: string;
@@ -178,7 +183,6 @@ async function renderPageToCanvas(
 const TRANSLATOR_ENABLED_STORAGE_KEY = "pebble-lantern:externalTranslatorEnabled";
 const TRANSLATOR_ENDPOINT_STORAGE_KEY = "pebble-lantern:externalTranslatorEndpoint";
 const TRANSLATOR_API_KEY_SESSION_KEY = "pebble-lantern:externalTranslatorApiKey";
-const EXTERNAL_TRANSLATION_DEBOUNCE_MS = 400;
 
 function readStorageItem(storage: Storage | undefined, key: string): string {
   try {
@@ -228,7 +232,17 @@ export default function App() {
     error?: string;
     loading: boolean;
   }>({ providerId: defaultOfflineTranslator.id, usedFallback: false, loading: false });
-  const [textViewMode, setTextViewMode] = useState<"translated" | "raw">("translated");
+  const [textViewMode, setTextViewMode] = useState<TextViewMode>("translated");
+
+  const hasValidExternalEndpoint = isValidHttpUrl(externalEndpoint);
+
+  const activeProviderKey = useMemo(() => {
+    const endpoint = externalEndpoint.trim();
+    if (externalEnabled && hasValidExternalEndpoint) {
+      return `http:${endpoint}:${externalApiKey.trim()}`;
+    }
+    return defaultOfflineTranslator.id;
+  }, [externalEnabled, hasValidExternalEndpoint, externalEndpoint, externalApiKey]);
 
   useEffect(() => {
     writeStorageItem(
@@ -254,8 +268,6 @@ export default function App() {
     );
   }, [externalApiKey]);
 
-  const hasValidExternalEndpoint = isValidHttpUrl(externalEndpoint);
-
   const activeProvider: TranslationProvider = useMemo(() => {
     if (externalEnabled && hasValidExternalEndpoint) {
       return createHttpTranslationProvider({
@@ -277,7 +289,7 @@ export default function App() {
   const activeDoc = packet.find((d) => d.id === activeId) || packet[0] || null;
   const activePageCache = activeDoc ? activeDoc.pages[activeDoc.currentPage] ?? null : null;
 
-  const fallbackParsed = parseDocument([], defaultDocType);
+  const fallbackParsed = useMemo(() => parseDocument([], defaultDocType), [defaultDocType]);
   const activeDocType = activePageCache?.docType ?? defaultDocType;
   const activeFields = activePageCache?.fields ?? draftFieldsByType[defaultDocType] ?? fallbackParsed.fields;
   const activeLines =
@@ -445,7 +457,12 @@ export default function App() {
 
         const suppressRedMarks = notebook;
         await new Promise<void>((resolve, reject) => {
-          const streamed: LineResult[] = [];
+          const lineBatcher = createFrameLineBatcher({
+            onCommit: (snapshot) => {
+              if (isStale()) return;
+              updateDoc(docId, (d) => ({ ...d, liveLines: snapshot }));
+            },
+          });
           const streamedTables: TableResult[] = [];
           let pendingPrepared: Promise<void> = Promise.resolve();
 
@@ -506,8 +523,11 @@ export default function App() {
               },
               onLine: (line) => {
                 if (isStale()) return;
-                streamed.push(line);
-                updateDoc(docId, (d) => ({ ...d, liveLines: [...streamed] }));
+                lineBatcher.push(line);
+              },
+              onLines: (lines) => {
+                if (isStale()) return;
+                lineBatcher.pushMany(lines);
               },
               onTable: (table) => {
                 if (isStale()) return;
@@ -515,6 +535,7 @@ export default function App() {
                 updateDoc(docId, (d) => ({ ...d, liveTables: [...streamedTables] }));
               },
               onDone: (finalLines, finalTables, plainText, totalMs, _cached, droppedLines) => {
+                lineBatcher.cancel();
                 void pendingPrepared
                   .then(() => {
                     if (isStale()) {
@@ -557,6 +578,7 @@ export default function App() {
                   .catch(reject);
               },
               onError: (msg) => {
+                lineBatcher.cancel();
                 if (isStale()) {
                   resolve();
                   return;
@@ -744,31 +766,31 @@ export default function App() {
     });
   };
 
-  const rawTextOut = activePageCache?.plainText || activeLines.map((l) => l.text).join("\n");
+  const activePageKey = activeDoc ? `${activeDoc.id}:${activeDoc.currentPage}` : null;
+  const rawTextOut = useMemo(
+    () => activePageCache?.plainText || activeLines.map((l) => l.text).join("\n"),
+    [activePageCache?.plainText, activeLines]
+  );
+  const lockedEntities = useMemo(() => collectEntitiesFromFields(activeFields), [activeFields]);
+  const entitySignature = useMemo(() => computeEntitySignature(lockedEntities), [lockedEntities]);
+  const lockedEntitiesRef = useRef(lockedEntities);
+  lockedEntitiesRef.current = lockedEntities;
+
+  const translationControllerRef = useRef<TranslationController | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
-    let timerId: ReturnType<typeof setTimeout> | null = null;
-    const controller = new AbortController();
-
-    if (!rawTextOut.trim()) {
-      setTranslatedText("");
-      setTranslationStatus({ providerId: activeProvider.id, usedFallback: false, loading: false });
-      return () => {
-        cancelled = true;
-        controller.abort();
-      };
-    }
-
-    const runTranslation = () => {
-      if (cancelled) return;
-      setTranslationStatus((prev) => ({ ...prev, loading: true }));
-      const entities = collectEntitiesFromFields(activeFields);
-      translateTextWithProtection(rawTextOut, activeProvider, {
-        entities,
-        signal: controller.signal,
-      }).then((res) => {
-        if (cancelled || controller.signal.aborted) return;
+    const controller = createTranslationController({
+      onReset: (providerId) => {
+        setTranslatedText("");
+        setTranslationStatus({ providerId, usedFallback: false, loading: false });
+      },
+      onLoading: () => {
+        setTranslationStatus((prev) => (prev.loading ? prev : { ...prev, loading: true }));
+      },
+      onCancelLoading: () => {
+        setTranslationStatus((prev) => (prev.loading ? { ...prev, loading: false } : prev));
+      },
+      onResult: (res) => {
         setTranslatedText(res.text);
         setTranslationStatus({
           providerId: res.providerId,
@@ -776,43 +798,67 @@ export default function App() {
           error: res.error,
           loading: false,
         });
-      });
-    };
-
-    if (activeProvider.isOffline) {
-      runTranslation();
-    } else {
-      setTranslationStatus((prev) => ({ ...prev, loading: true }));
-      timerId = setTimeout(runTranslation, EXTERNAL_TRANSLATION_DEBOUNCE_MS);
-    }
-
+      },
+    });
+    translationControllerRef.current = controller;
     return () => {
-      cancelled = true;
-      if (timerId !== null) clearTimeout(timerId);
-      controller.abort();
+      controller.dispose();
+      translationControllerRef.current = null;
     };
-  }, [rawTextOut, activeFields, activeProvider]);
+  }, []);
 
-  const markdownOut = buildMarkdown(
-    activeDoc?.name || "Document",
-    activeDoc?.currentPage || 1,
+  useEffect(() => {
+    translationControllerRef.current?.sync({
+      pageKey: activePageKey,
+      rawText: rawTextOut,
+      tab,
+      textViewMode,
+      isScanning,
+      entities: lockedEntitiesRef.current,
+      entitySignature,
+      provider: activeProvider,
+      providerKey: activeProviderKey,
+    });
+  }, [activePageKey, rawTextOut, tab, textViewMode, isScanning, entitySignature, activeProvider, activeProviderKey]);
+
+  const markdownOut = useMemo(() => {
+    if (tab !== "markdown") return "";
+    return buildMarkdown(
+      activeDoc?.name || "Document",
+      activeDoc?.currentPage || 1,
+      activeDocType,
+      activeFields,
+      activeLines,
+      activeTables,
+      translatedText
+    );
+  }, [tab, activeDoc?.name, activeDoc?.currentPage, activeDocType, activeFields, activeLines, activeTables, translatedText]);
+
+  const jsonOut = useMemo(() => {
+    if (tab !== "json") return "";
+    return buildExportJson({
+      file: activeDoc?.name || null,
+      page: activeDoc?.currentPage || 1,
+      pageCount: activeDoc?.pageCount || 1,
+      documentType: activeDocType,
+      fields: activeFields,
+      tables: activeTables,
+      lines: activeLines,
+      translationProvider: translationStatus.providerId,
+      translatedText,
+    });
+  }, [
+    tab,
+    activeDoc?.name,
+    activeDoc?.currentPage,
+    activeDoc?.pageCount,
     activeDocType,
     activeFields,
-    activeLines,
     activeTables,
-    translatedText
-  );
-  const jsonOut = buildExportJson({
-    file: activeDoc?.name || null,
-    page: activeDoc?.currentPage || 1,
-    pageCount: activeDoc?.pageCount || 1,
-    documentType: activeDocType,
-    fields: activeFields,
-    tables: activeTables,
-    lines: activeLines,
-    translationProvider: translationStatus.providerId,
+    activeLines,
+    translationStatus.providerId,
     translatedText,
-  });
+  ]);
 
   const activeTextContent = textViewMode === "translated" && translatedText ? translatedText : rawTextOut;
   const activeRawContent = tab === "text" ? activeTextContent : tab === "markdown" ? markdownOut : jsonOut;
@@ -833,15 +879,19 @@ export default function App() {
     a.click();
   };
 
-  const datasetItemCounts = packet.reduce(
-    (acc, doc) => {
-      for (const pg of Object.values(doc.pages)) {
-        acc.verified += pg.fields.filter((f) => f.userEdited && f.nepali.trim() && f.sourceBox).length;
-        acc.hard += pg.droppedLines.length;
-      }
-      return acc;
-    },
-    { verified: 0, hard: 0 }
+  const datasetItemCounts = useMemo(
+    () =>
+      packet.reduce(
+        (acc, doc) => {
+          for (const pg of Object.values(doc.pages)) {
+            acc.verified += pg.fields.filter((f) => f.userEdited && f.nepali.trim() && f.sourceBox).length;
+            acc.hard += pg.droppedLines.length;
+          }
+          return acc;
+        },
+        { verified: 0, hard: 0 }
+      ),
+    [packet]
   );
   const totalExportItems = datasetItemCounts.verified + datasetItemCounts.hard;
 
