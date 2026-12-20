@@ -5,13 +5,25 @@
       "name": "glyph-core.int8.onnx",
       "url": "https://github.com/NikitHamal/pebble-lantern/releases/download/v1.0.0/glyph-core.int8.onnx",
       "bytes": 6310595,
-      "sha256": "98a961e459962bb6dfb91c77755b31360be3ee7c7f8377af0d90224bf97e87e9"
+      "sha256": "98a961e459962bb6dfb91c77755b31360be3ee7c7f8377af0d90224bf97e87e9",
+      "commercial_eligible": false,
+      "provenance_summary": {
+        "status": "legacy_unverified_pending_commercial_reexport",
+        "source_run": "n041",
+        "cleared_sources": []
+      }
     },
     {
       "name": "charset.json",
       "url": "https://github.com/NikitHamal/pebble-lantern/releases/download/v1.0.0/charset.json",
       "bytes": 708,
-      "sha256": "b7a681889dc183df478972db3ef1fd0ddd9730581ad741e2129b80b9ff9d1b7c"
+      "sha256": "b7a681889dc183df478972db3ef1fd0ddd9730581ad741e2129b80b9ff9d1b7c",
+      "commercial_eligible": false,
+      "provenance_summary": {
+        "status": "legacy_unverified_pending_commercial_reexport",
+        "source_run": "n041",
+        "cleared_sources": []
+      }
     },
     {
       "name": "det.onnx",
