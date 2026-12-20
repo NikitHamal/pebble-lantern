@@ -354,7 +354,7 @@ function drawInk(pixels: Float32Array, W: number, x0: number, y0: number, w: num
 }
 
 function assertMatchesBaseline(pixels: Float32Array, W: number, H: number) {
-  const actual = detectTables(pixels, W, H);
+  const actual = detectTables(pixels.slice(), W, H);
   const expected = baselineDetectTablesPebble(pixels, W, H);
   expect(actual.tables.length).toBe(expected.tables.length);
   for (let i = 0; i < expected.tables.length; i++) {
