@@ -461,7 +461,7 @@ describe("pebble-lantern ocr.worker overlapped model loading", () => {
     let callCount = 0;
     const seenBatches: number[] = [];
     const recSession = {
-      inputNames: ["input"],
+      inputNames: ["input", "widths"],
       outputNames: ["output"],
       run: vi.fn(async (feeds: Record<string, { dims: number[] }>) => {
         callCount++;
