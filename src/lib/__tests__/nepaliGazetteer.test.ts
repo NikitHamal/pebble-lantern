@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { BS_MONTH_DAYS, bsToAd } from "../nepaliGazetteer";
+import {
+  BS_MONTH_DAYS,
+  bsToAd,
+  snapDistrict,
+  snapMunicipality,
+  snapPersonName,
+} from "../nepaliGazetteer";
 
 describe("BS-to-AD exact Panchanga date conversion", () => {
   it("covers every year from 1970 BS to 2100 BS with valid 365/366 day totals", () => {
@@ -64,5 +70,99 @@ describe("BS-to-AD exact Panchanga date conversion", () => {
     expect(bsToAd("2080-12-31")).toBe("");
     // 2081 Baisakh (month 1) has 31 days
     expect(bsToAd("2081-01-32")).toBe("");
+  });
+});
+
+describe("Gazetteer snapping (snapDistrict, snapMunicipality, snapPersonName)", () => {
+  it("snaps districts from demo samples, aliases, OCR typos, English names, and decomposed Unicode", () => {
+    expect(snapDistrict("जिल्ला काठमान्डौ")).toMatchObject({
+      nepali: "काठमाडौं",
+      english: "Kathmandu",
+      snapped: true,
+      meta: "Bagmati Province",
+    });
+    expect(snapDistrict("ललितपूर")).toMatchObject({
+      nepali: "ललितपुर",
+      english: "Lalitpur",
+      snapped: true,
+      meta: "Bagmati Province",
+    });
+    expect(snapDistrict("झापा")).toMatchObject({
+      nepali: "झापा",
+      english: "Jhapa",
+      snapped: false,
+      meta: "Koshi Province",
+    });
+    expect(snapDistrict("kathmandu")).toMatchObject({
+      nepali: "काठमाडौं",
+      english: "Kathmandu",
+      snapped: false,
+      meta: "Bagmati Province",
+    });
+    expect(snapDistrict("काठमाडौं".normalize("NFD"))).toMatchObject({
+      nepali: "काठमाडौं",
+      english: "Kathmandu",
+      meta: "Bagmati Province",
+    });
+    // Non-matching words stay unsnapped
+    expect(snapDistrict("अज्ञातशब्द").snapped).toBe(false);
+    // Very long pasted string exercises dynamic DP buffer growth without error
+    const longInput = "अ".repeat(120);
+    expect(snapDistrict(longInput)).toMatchObject({
+      nepali: longInput,
+      snapped: false,
+    });
+  });
+
+  it("snaps municipalities with exact keys, OCR typos, suffixes, and prototype-safe lookups", () => {
+    expect(snapMunicipality("बूढानीलकण्ठ नगरपालिका")).toEqual({
+      original: "बूढानीलकण्ठ नगरपालिका",
+      nepali: "बूढानीलकण्ठ नगरपालिका",
+      english: "Budhanilkantha Municipality",
+      snapped: false,
+    });
+    expect(snapMunicipality("ललितपूर महानगरपालिका")).toEqual({
+      original: "ललितपूर महानगरपालिका",
+      nepali: "ललितपुर महानगरपालिका",
+      english: "Lalitpur Metropolitan City",
+      snapped: true,
+    });
+    expect(snapMunicipality("सूर्यबिनायक नगरपालिका")).toEqual({
+      original: "सूर्यबिनायक नगरपालिका",
+      nepali: "सूर्यविनायक नगरपालिका",
+      english: "Suryabinayak Municipality",
+      snapped: true,
+    });
+    expect(snapMunicipality("constructor").snapped).toBe(false);
+    expect(snapMunicipality("ख".repeat(120) + " नगरपालिका").snapped).toBe(false);
+  });
+
+  it("snaps person names from demo samples, OCR typos, decomposed Unicode, and non-matching surnames", () => {
+    expect(snapPersonName("आभास वसनेत")).toEqual({
+      original: "आभास वसनेत",
+      nepali: "आभास बस्नेत",
+      english: "Aavash Basnet",
+      snapped: true,
+    });
+    expect(snapPersonName("प्रिया स्रेष्ठ")).toEqual({
+      original: "प्रिया स्रेष्ठ",
+      nepali: "प्रिया श्रेष्ठ",
+      english: "Priya Shrestha",
+      snapped: true,
+    });
+    expect(snapPersonName("रमेश अधिकारि")).toEqual({
+      original: "रमेश अधिकारि",
+      nepali: "रमेश अधिकारी",
+      english: "Ramesh Adhikari",
+      snapped: true,
+    });
+    expect(snapPersonName("लक्ष्मण खडका")).toEqual({
+      original: "लक्ष्मण खडका",
+      nepali: "लक्ष्मण खड्का",
+      english: "Laxman Khadka",
+      snapped: true,
+    });
+    expect(snapPersonName("राम अज्ञातथर").snapped).toBe(false);
+    expect(snapPersonName("राम " + "ग".repeat(120)).snapped).toBe(false);
   });
 });
