@@ -1563,11 +1563,15 @@ if (typeof self !== "undefined") {
             const cell = tbl.cells[ci];
             const [startIdx, endIdx] = cellCropRanges[ci];
             const parts: string[] = [];
+            const mappedCellLines: LineResult[] = [];
+            const keptCellLines: LineResult[] = [];
             for (let k = startIdx; k < endIdx; k++) {
               const rawLine = rawCellLines[k];
               const line = mapLine(rawLine);
+              mappedCellLines.push(line);
               if (keepLine(rawLine)) {
                 parts.push(line.text);
+                keptCellLines.push(line);
                 rawResults.push(rawLine);
                 tableBatchLines.push(line);
               } else {
@@ -1578,12 +1582,52 @@ if (typeof self !== "undefined") {
             if (cell.row >= 0 && cell.row < tbl.rows && cell.col >= 0 && cell.col < tbl.cols) {
               grid[cell.row][cell.col] = text;
             }
+            const linesForMeta = keptCellLines.length > 0 ? keptCellLines : mappedCellLines;
+            const cropBoxes = cell.cropBoxes.map(mapBox);
+            let recognitionBox: Box = mapBox(cell.cellBox);
+            if (linesForMeta.length === 1) {
+              recognitionBox = linesForMeta[0].recognitionBox ?? linesForMeta[0].box;
+            } else if (linesForMeta.length > 1) {
+              let minX = Infinity;
+              let minY = Infinity;
+              let maxX = -Infinity;
+              let maxY = -Infinity;
+              for (const l of linesForMeta) {
+                const b = l.recognitionBox ?? l.box;
+                if (b[0] < minX) minX = b[0];
+                if (b[1] < minY) minY = b[1];
+                if (b[0] + b[2] > maxX) maxX = b[0] + b[2];
+                if (b[1] + b[3] > maxY) maxY = b[1] + b[3];
+              }
+              if (Number.isFinite(minX)) {
+                recognitionBox = [minX, minY, Math.max(1, maxX - minX), Math.max(1, maxY - minY)];
+              }
+            }
+            const confidence =
+              linesForMeta.length > 0
+                ? linesForMeta.reduce((acc, l) => acc + l.confidence, 0) / linesForMeta.length
+                : undefined;
+            const rawConfidence =
+              linesForMeta.length > 0
+                ? linesForMeta.reduce((acc, l) => acc + (l.rawConfidence ?? l.confidence), 0) /
+                  linesForMeta.length
+                : undefined;
+            const usedPadTta =
+              linesForMeta.length > 0 ? linesForMeta.some((l) => Boolean(l.usedPadTta)) : undefined;
+
             cellResults.push({
               row: cell.row,
               col: cell.col,
               rowSpan: cell.rowSpan,
               colSpan: cell.colSpan,
               text,
+              cropBoxes,
+              recognitionBox,
+              ...(confidence !== undefined ? { confidence } : {}),
+              ...(rawConfidence !== undefined ? { rawConfidence } : {}),
+              ...(usedPadTta !== undefined ? { usedPadTta } : {}),
+              initialRawOcr: text,
+              userEdited: false,
             });
           }
           if (tableBatchLines.length > 0) {
