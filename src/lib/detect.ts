@@ -24,6 +24,18 @@ function boxMean(a: ArrayLike<number>, w: number, h: number, r: number): Float32
   return out;
 }
 
+/** Applies the RGB contrast boost `(v - 128) * 1.32 + 132` clamped to `[0, 255]`
+ *  in-place on an RGBA buffer while leaving the alpha channel untouched. */
+export function applyContrastBoost(rgba: Uint8ClampedArray): Uint8ClampedArray {
+  for (let i = 0; i < rgba.length; i += 4) {
+    for (let c = 0; c < 3; c++) {
+      const v = (rgba[i + c] - 128) * 1.32 + 132;
+      rgba[i + c] = v < 0 ? 0 : v > 255 ? 255 : v;
+    }
+  }
+  return rgba;
+}
+
 /** Determines whether red-margin suppression should run for a given layout mode.
  *  Never activates on "auto" mode; requires explicit "notebook" mode (and not explicitly disabled). */
 export function shouldSuppressRed(
@@ -164,7 +176,7 @@ export function estimateSkewAngle(
   gray: ArrayLike<number>,
   w: number,
   h: number,
-  maxAngleDeg = 10
+  maxAngleDeg = 15
 ): number {
   if (w < 40 || h < 40) return 0;
   const maxDim = 360;
@@ -256,7 +268,7 @@ export function estimateSkewAngle(
     }
   }
 
-  if (Math.abs(bestAngle) < 0.4 || bestScore < zeroScore * 1.05) {
+  if (Math.abs(bestAngle) < 0.5 || bestScore < zeroScore * 1.05) {
     return 0;
   }
   return Math.round(bestAngle * 10) / 10;

@@ -6,6 +6,7 @@
    script-aware CTC recognition without ever blocking the browser UI thread. */
 
 import * as ort from "onnxruntime-web/wasm";
+import manifest from "../../models.lock.json";
 import {
   applySoftBlurBoost,
   dbBoxes,
@@ -36,15 +37,6 @@ import {
   type LineResult,
 } from "./recognition";
 import { boxInsideTables, detectTables, toMarkdownTable } from "./table";
-import {
-  areAllModelsCached,
-  CHARSET_FILE,
-  DET_FILE,
-  fetchVersionedAsset,
-  loadModelManifest,
-  MODEL_FILE,
-  type ModelManifest,
-} from "./modelCache";
 
 export type { LineResult };
 export type LayoutMode = "auto" | "notebook" | "line" | "scene";
@@ -89,6 +81,7 @@ type WorkerIn =
       rgba: ArrayBuffer;
       width: number;
       height: number;
+      blurBoost?: boolean;
       mode: LayoutMode;
       options?: RunOptions;
     };
@@ -101,8 +94,36 @@ type WorkerOut =
   | { type: "done"; jobId: number; lines: LineResult[]; tables: TableResult[]; plainText: string; totalMs: number; cached: boolean }
   | { type: "error"; jobId: number; message: string };
 
-const MODEL_BYTES = 8_925_375;
-const DET_BYTES = 2_429_873;
+export const CACHE_NAME =
+  "glyph-ocr-" + manifest.assets.map((asset) => asset.sha256.slice(0, 12)).join("-");
+const MODEL_FILE = "glyph-core.int8.onnx";
+const CHARSET_FILE = "charset.json";
+const DET_FILE = "det.onnx";
+const SHA256_HEADER = "X-Glyph-SHA256";
+const MODEL_BYTES = manifest.assets.find((entry) => entry.name === MODEL_FILE)?.bytes ?? 6_310_595;
+const DET_BYTES = manifest.assets.find((entry) => entry.name === DET_FILE)?.bytes ?? 2_429_873;
+
+class SecureContextRequiredError extends Error {}
+
+export async function verifyAsset(buffer: ArrayBuffer, name: string) {
+  const asset = manifest.assets.find((entry) => entry.name === name);
+  if (!asset || buffer.byteLength !== asset.bytes) {
+    throw new Error(`Invalid model asset: ${name}. Run asset setup or reload to retry.`);
+  }
+  if (typeof crypto === "undefined" || !crypto.subtle) {
+    throw new SecureContextRequiredError(
+      "Model verification requires HTTPS or localhost. Open the secure version of this site."
+    );
+  }
+  const digest = await crypto.subtle.digest("SHA-256", buffer);
+  const hash = Array.from(new Uint8Array(digest))
+    .map((n) => n.toString(16).padStart(2, "0"))
+    .join("");
+  if (hash !== asset.sha256) {
+    throw new Error(`Model integrity check failed: ${name}. Reload to download a verified copy.`);
+  }
+  return asset;
+}
 
 type AssetDownloadState = {
   loaded: number;
@@ -178,22 +199,12 @@ class DownloadProgressTracker {
     this.maxPct = 0;
   }
 }
+
 let configuredOrt = false;
-let manifestPromise: Promise<ModelManifest | null> | null = null;
 let modelPromise: Promise<LoadedModel> | null = null;
 let detectorPromise: Promise<ort.InferenceSession> | null = null;
 let latestJobId = 0;
 const downloadProgress = new DownloadProgressTracker();
-
-function getManifest(baseUrl: string): Promise<ModelManifest | null> {
-  if (!manifestPromise) {
-    manifestPromise = loadModelManifest(baseUrl).then((manifest) => {
-      if (!manifest) manifestPromise = null;
-      return manifest;
-    });
-  }
-  return manifestPromise;
-}
 
 function post(msg: WorkerOut) {
   (self as unknown as DedicatedWorkerGlobalScope).postMessage(msg);
@@ -208,22 +219,123 @@ function configureOrt(baseUrl: string) {
   configuredOrt = true;
 }
 
-async function fetchCached(
-  baseUrl: string,
-  fileName: string,
+export async function fetchCached(
+  url: string,
   onProgress?: (loadedBytes: number, totalBytes: number) => void
 ): Promise<{ buffer: ArrayBuffer; fromCache: boolean }> {
-  const manifest = await getManifest(baseUrl);
-  return fetchVersionedAsset(baseUrl, fileName, manifest, onProgress);
+  const name = new URL(url).pathname.split("/").pop() ?? "";
+  const asset = manifest.assets.find((entry) => entry.name === name);
+  if (!asset) {
+    throw new Error(`Unknown model asset: ${name}`);
+  }
+
+  let cache: Cache | undefined;
+  if (typeof caches !== "undefined") {
+    try {
+      cache = await caches.open(CACHE_NAME);
+      const hit = await cache.match(url);
+      if (hit) {
+        const buffer = await hit.arrayBuffer();
+        try {
+          await verifyAsset(buffer, name);
+          return { buffer, fromCache: true };
+        } catch (err) {
+          if (err instanceof SecureContextRequiredError) throw err;
+          await cache.delete(url);
+        }
+      }
+    } catch (err) {
+      if (err instanceof SecureContextRequiredError) throw err;
+      // CacheStorage disabled in private mode; fall through to network
+    }
+  }
+
+  if (typeof crypto === "undefined" || !crypto.subtle) {
+    throw new SecureContextRequiredError(
+      "Model verification requires HTTPS or localhost. Open the secure version of this site."
+    );
+  }
+
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Failed to fetch ${name} (${res.status})`);
+
+  const merged = new Uint8Array(asset.bytes);
+  let loaded = 0;
+
+  if (res.body) {
+    const reader = res.body.getReader();
+    let lastEmit = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          if (loaded + value.byteLength > asset.bytes) {
+            throw new Error(`Invalid model asset size: ${name} exceeds expected ${asset.bytes} bytes.`);
+          }
+          merged.set(value, loaded);
+          loaded += value.byteLength;
+          if (onProgress) {
+            const now = performance.now();
+            if (now - lastEmit > 80 || loaded >= asset.bytes) {
+              lastEmit = now;
+              onProgress(loaded, asset.bytes);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
+    } finally {
+      reader.releaseLock();
+    }
+  } else {
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.byteLength > asset.bytes) {
+      throw new Error(`Invalid model asset size: ${name} exceeds expected ${asset.bytes} bytes.`);
+    }
+    merged.set(bytes);
+    loaded = bytes.byteLength;
+  }
+
+  if (loaded !== asset.bytes) {
+    throw new Error(
+      `Invalid model asset size: ${name} (expected ${asset.bytes} bytes, received ${loaded} bytes).`
+    );
+  }
+
+  const buffer = merged.buffer;
+  await verifyAsset(buffer, name);
+
+  if (cache) {
+    try {
+      const contentType = name.endsWith(".json") ? "application/json" : "application/octet-stream";
+      await cache.put(
+        url,
+        new Response(buffer.slice(0), {
+          headers: {
+            "Content-Type": contentType,
+            [SHA256_HEADER]: asset.sha256,
+          },
+        })
+      );
+    } catch {
+      // Ignore quota or private-mode cache errors
+    }
+  }
+
+  return { buffer, fromCache: false };
 }
 
 async function getModel(baseUrl: string, jobId: number): Promise<LoadedModel> {
   configureOrt(baseUrl);
   if (!modelPromise) {
+    const modelsBase = new URL("models/", baseUrl).href;
     downloadProgress.register(MODEL_FILE, MODEL_BYTES);
     modelPromise = (async () => {
       const [modelRes, charsetRes] = await Promise.all([
-        fetchCached(baseUrl, MODEL_FILE, (loaded, total) => {
+        fetchCached(modelsBase + MODEL_FILE, (loaded, total) => {
           const progress = downloadProgress.update(MODEL_FILE, loaded, total);
           const mb = (progress.loaded / 1e6).toFixed(1);
           const totMb = (progress.total / 1e6).toFixed(1);
@@ -236,7 +348,7 @@ async function getModel(baseUrl: string, jobId: number): Promise<LoadedModel> {
             downloadPct: progress.pct,
           });
         }),
-        fetchCached(baseUrl, CHARSET_FILE),
+        fetchCached(modelsBase + CHARSET_FILE),
       ]);
       const allDownloadsDone = downloadProgress.complete(MODEL_FILE, modelRes.fromCache);
       const text = modelRes.fromCache ? "Initializing cached model…" : "Initializing WebAssembly model…";
@@ -279,9 +391,10 @@ async function getModel(baseUrl: string, jobId: number): Promise<LoadedModel> {
 async function getDetector(baseUrl: string, jobId: number): Promise<ort.InferenceSession> {
   configureOrt(baseUrl);
   if (!detectorPromise) {
+    const modelsBase = new URL("models/", baseUrl).href;
     downloadProgress.register(DET_FILE, DET_BYTES);
     detectorPromise = (async () => {
-      const detRes = await fetchCached(baseUrl, DET_FILE, (loaded, total) => {
+      const detRes = await fetchCached(modelsBase + DET_FILE, (loaded, total) => {
         const progress = downloadProgress.update(DET_FILE, loaded, total);
         const mb = (progress.loaded / 1e6).toFixed(1);
         const totMb = (progress.total / 1e6).toFixed(1);
@@ -496,9 +609,24 @@ async function recognizeBox(
   };
 }
 
-async function checkCached(baseUrl: string): Promise<boolean> {
-  const manifest = await getManifest(baseUrl);
-  return areAllModelsCached(baseUrl, manifest);
+export async function checkCached(baseUrl: string): Promise<boolean> {
+  if (typeof caches === "undefined") return false;
+  try {
+    const cache = await caches.open(CACHE_NAME);
+    const modelsBase = new URL("models/", baseUrl).href;
+    const requiredNames = [MODEL_FILE, CHARSET_FILE, DET_FILE];
+    const matches = await Promise.all(
+      requiredNames.map(async (name) => {
+        const asset = manifest.assets.find((entry) => entry.name === name);
+        if (!asset) return false;
+        const hit = await cache.match(modelsBase + name);
+        return hit?.headers.get(SHA256_HEADER) === asset.sha256;
+      })
+    );
+    return matches.every(Boolean);
+  } catch {
+    return false;
+  }
 }
 
 (self as unknown as DedicatedWorkerGlobalScope).onmessage = async (ev: MessageEvent<WorkerIn>) => {
@@ -522,7 +650,7 @@ async function checkCached(baseUrl: string): Promise<boolean> {
     const denoise = options?.denoise ?? true;
     const suppressRed = shouldSuppressRed(mode, options?.suppressRed);
     const enableDeskew = options?.deskew ?? true;
-    const enableBlurBoost = options?.blurBoost ?? false;
+    const enableBlurBoost = options?.blurBoost ?? msg.blurBoost ?? false;
 
     try {
       if (!width || !height || rgba.length !== width * height * 4) {
@@ -547,8 +675,8 @@ async function checkCached(baseUrl: string): Promise<boolean> {
       let appliedDeskew = 0;
       if (enableDeskew && effectiveMode !== "line") {
         const quickLum = suppressRedMarks(rgba, width, height, false);
-        const skew = estimateSkewAngle(quickLum, width, height, 10);
-        if (Math.abs(skew) >= 0.4) {
+        const skew = estimateSkewAngle(quickLum, width, height, 15);
+        if (Math.abs(skew) >= 0.5) {
           appliedDeskew = -skew;
           workRgba = rotateRgba(rgba, width, height, appliedDeskew, 250);
         }

@@ -9,7 +9,9 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
-    "check": "npm run test && npm run build"
+    "check": "npm run test && npm run build",
+    "assets:setup": "node scripts/setup-assets.mjs",
+    "assets:verify": "node scripts/setup-assets.mjs --verify"
   },
   "dependencies": {
     "lucide-react": "^0.475.0",

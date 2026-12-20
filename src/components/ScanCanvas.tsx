@@ -1,30 +1,36 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   ChevronLeft,
   ChevronRight,
   Eye,
   EyeOff,
+  RefreshCw,
   RotateCw,
   Upload,
   Wand2,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import type { LineResult } from "../lib/ocrClient";
+import type { LineResult, TableResult } from "../lib/ocrClient";
 import type { ExtractedField } from "../lib/docParsers";
+import type { PageRotation } from "../lib/preprocess";
 
 interface ScanCanvasProps {
   imageUrl: string | null;
   imageSize: { w: number; h: number } | null;
   lines: LineResult[];
+  tables?: TableResult[];
   fields: ExtractedField[];
   pageCount: number;
   currentPage: number;
+  rotation: PageRotation;
+  deskewAngle?: number;
   isRunning: boolean;
   statusText: string;
   blurBoost: boolean;
   onToggleBlurBoost: () => void;
+  onRotate: () => void;
   notebookMode: boolean;
   onToggleNotebookMode: () => void;
   onFileSelected: (file: File) => void;
@@ -37,13 +43,17 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
   imageUrl,
   imageSize,
   lines,
+  tables = [],
   fields,
   pageCount,
   currentPage,
+  rotation,
+  deskewAngle = 0,
   isRunning,
   statusText,
   blurBoost,
   onToggleBlurBoost,
+  onRotate,
   notebookMode,
   onToggleNotebookMode,
   onFileSelected,
@@ -57,7 +67,11 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [assignKey, setAssignKey] = useState<string>("");
 
-  const selectedLine = selectedIdx !== null ? lines[selectedIdx] : null;
+  useEffect(() => {
+    setSelectedIdx(null);
+  }, [imageUrl, currentPage]);
+
+  const selectedLine = selectedIdx !== null ? lines[selectedIdx] ?? null : null;
 
   return (
     <div className="flex flex-col h-full bg-[#F3EFE8] rounded-2xl border border-[#DFD8CC] overflow-hidden">
@@ -171,10 +185,32 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
             <button
               type="button"
               disabled={isRunning}
+              onClick={onRotate}
+              title={`Rotate page 90° clockwise (current: ${rotation}°)`}
+              className={`m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer border disabled:opacity-40 ${
+                rotation !== 0
+                  ? "bg-[#DCE5F2] border-[#C4D3E8] text-[#1B365D]"
+                  : "bg-[#FAF8F5] border-[#D8D0C5] text-[#1B365D] hover:bg-white"
+              }`}
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+              <span>{rotation !== 0 ? `${rotation}°` : "Rotate"}</span>
+            </button>
+          )}
+
+          {imageUrl && (
+            <button
+              type="button"
+              disabled={isRunning}
               onClick={onRescan}
+              title={
+                Math.abs(deskewAngle) >= 0.5
+                  ? `Rescan page (auto-deskewed ${deskewAngle > 0 ? "-" : "+"}${Math.abs(deskewAngle).toFixed(1)}°)`
+                  : "Rescan page"
+              }
               className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-xs font-medium text-[#1B365D] hover:bg-white disabled:opacity-40 cursor-pointer"
             >
-              <RotateCw className={`w-3.5 h-3.5 ${isRunning ? "animate-spin" : ""}`} />
+              <RefreshCw className={`w-3.5 h-3.5 ${isRunning ? "animate-spin" : ""}`} />
               <span>Rescan</span>
             </button>
           )}
@@ -192,6 +228,11 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
               <Upload className="w-5 h-5" />
             </div>
             <div className="text-sm font-semibold text-[#1B365D]">Open Image or PDF</div>
+            {!isRunning && statusText && (
+              <div className="text-xs font-medium text-[#B84228]" role="alert">
+                {statusText}
+              </div>
+            )}
           </div>
         ) : (
           <div
@@ -202,12 +243,31 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
               src={imageUrl}
               alt="Scan"
               className="block w-full h-auto rounded-lg border border-[#E2DBD0]"
+              style={blurBoost ? { filter: "contrast(1.32) brightness(1.03)" } : undefined}
             />
             {showBoxes && imageSize && imageSize.w > 0 && (
               <svg
                 viewBox={`0 0 ${imageSize.w} ${imageSize.h}`}
                 className="absolute inset-0 w-full h-full"
               >
+                {tables.map((tbl, tidx) => {
+                  const [tx, ty, tw, th] = tbl.box;
+                  return (
+                    <rect
+                      key={`tbl-${tidx}`}
+                      x={tx}
+                      y={ty}
+                      width={tw}
+                      height={th}
+                      rx={4}
+                      fill="rgba(20, 108, 67, 0.05)"
+                      stroke="#146C43"
+                      strokeDasharray="8 4"
+                      strokeWidth={Math.max(2.5, imageSize.w / 600)}
+                      className="pointer-events-none"
+                    />
+                  );
+                })}
                 {lines.map((ln, idx) => {
                   const [x, y, w, h] = ln.box;
                   const active = selectedIdx === idx;
@@ -246,7 +306,9 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
         {isRunning && (
           <div className="absolute bottom-3 left-3 right-3 rounded-xl bg-[#1B365D] text-white px-3 py-2 text-xs font-medium flex items-center justify-between">
             <span>{statusText}</span>
-            <span>{lines.length} lines</span>
+            <span>
+              {lines.length} lines{tables.length ? ` · ${tables.length} ${tables.length === 1 ? "table" : "tables"}` : ""}
+            </span>
           </div>
         )}
       </div>

@@ -31,6 +31,22 @@ interface Segment {
   end: number;
 }
 
+interface VerticalSegment {
+  x: number;
+  start: number;
+  end: number;
+}
+
+interface CachedRowVerticals {
+  x0: number;
+  x1: number;
+  y0: number;
+  y1: number;
+  xs: number[];
+}
+
+const MIN_VERTICAL_RUN = 12;
+
 /** Clusters adjacent 1D coordinates within `tol` pixels into their mean position. */
 function clusterPositions(vals: number[], tol = 6): number[] {
   if (!vals.length) return [];
@@ -53,11 +69,41 @@ function clusterPositions(vals: number[], tol = 6): number[] {
   return out;
 }
 
-/** Detects long horizontal dark line segments (tolerating tiny 3px anti-aliasing gaps). */
+/** Computes an adaptive ink threshold and paper luminance from page luminance percentiles. */
+export function computeAdaptiveInkThreshold(gray: Float32Array): { inkThr: number; paperLum: number } {
+  const n = gray.length;
+  if (n === 0) return { inkThr: 185, paperLum: 250 };
+  const hist = new Int32Array(256);
+  for (let i = 0; i < n; i++) {
+    const v = gray[i] < 0 ? 0 : gray[i] > 255 ? 255 : gray[i] | 0;
+    hist[v]++;
+  }
+  const percentile = (p: number): number => {
+    const target = Math.max(1, Math.floor(n * p));
+    let acc = 0;
+    for (let i = 0; i < 256; i++) {
+      acc += hist[i];
+      if (acc >= target) return i;
+    }
+    return 255;
+  };
+  const p50 = percentile(0.5);
+  const p85 = percentile(0.85);
+  const p90 = percentile(0.9);
+  const spread = Math.max(0, p90 - p50);
+  const margin = Math.max(22, Math.min(60, Math.round(spread * 1.5)));
+  const inkThr = Math.min(230, Math.max(120, p85 - margin));
+  return { inkThr, paperLum: Math.max(200, Math.min(255, p85)) };
+}
+
+/** Detects long horizontal dark line segments (tolerating faded gaps and ±1px sub-degree tilt). */
 function findHorizontalLines(dark: Uint8Array, W: number, H: number, minLen: number): Segment[] {
   const segs: Segment[] = [];
+  const maxGap = 6;
   for (let y = 0; y < H; y++) {
+    const yPrev = y > 0 ? (y - 1) * W : y * W;
     const off = y * W;
+    const yNext = y + 1 < H ? (y + 1) * W : y * W;
     let x = 0;
     while (x < W) {
       while (x < W && !dark[off + x]) x++;
@@ -65,17 +111,20 @@ function findHorizontalLines(dark: Uint8Array, W: number, H: number, minLen: num
       const start = x;
       let gap = 0;
       let lastDark = x;
+      let darkCount = 0;
       while (x < W) {
-        if (dark[off + x]) {
+        if (dark[off + x] || dark[yPrev + x] || dark[yNext + x]) {
           lastDark = x;
+          darkCount++;
           gap = 0;
         } else {
           gap++;
-          if (gap > 3) break;
+          if (gap > maxGap) break;
         }
         x++;
       }
-      if (lastDark - start + 1 >= minLen) {
+      const len = lastDark - start + 1;
+      if (len >= minLen && darkCount / len >= 0.72) {
         segs.push({ pos: y, start, end: lastDark });
       }
     }
@@ -83,10 +132,87 @@ function findHorizontalLines(dark: Uint8Array, W: number, H: number, minLen: num
   return segs;
 }
 
-/** Detects vertical dark lines that bridge from `y0` to `y1` inside [x0..x1]. */
+/** Precomputes all vertical dark runs (>= 12 dark pixels, ±1px band, tolerating <= 5px gaps) in one row-major pass. */
+function precomputeVerticalSegments(dark: Uint8Array, W: number, H: number): VerticalSegment[] {
+  const curRun = new Int32Array(W);
+  const curStart = new Int32Array(W);
+  const gap = new Uint8Array(W);
+  const lastDarkY = new Int32Array(W);
+  const segs: VerticalSegment[] = [];
+  let activeCount = 0;
+
+  for (let y = 0; y < H; y++) {
+    let off = y * W;
+    let xStart = 0;
+    if (activeCount === 0) {
+      const nextDark = dark.indexOf(1, off);
+      if (nextDark === -1) break;
+      y = (nextDark / W) | 0;
+      off = y * W;
+      xStart = Math.max(0, nextDark - off - 1);
+    }
+    for (let x = xStart; x < W; x++) {
+      const hit = dark[off + x] || (x > 0 && dark[off + x - 1]) || (x + 1 < W && dark[off + x + 1]);
+      if (hit) {
+        if (curRun[x] === 0) {
+          curStart[x] = y;
+          activeCount++;
+        }
+        curRun[x]++;
+        lastDarkY[x] = y;
+        gap[x] = 0;
+      } else if (curRun[x] > 0) {
+        const g = gap[x] + 1;
+        if (g > 5) {
+          if (curRun[x] >= MIN_VERTICAL_RUN) {
+            segs.push({ x, start: curStart[x], end: lastDarkY[x] });
+          }
+          curRun[x] = 0;
+          gap[x] = 0;
+          activeCount--;
+        } else {
+          gap[x] = g;
+        }
+      }
+    }
+  }
+
+  if (activeCount > 0) {
+    for (let x = 0; x < W; x++) {
+      if (curRun[x] >= MIN_VERTICAL_RUN) {
+        segs.push({ x, start: curStart[x], end: lastDarkY[x] });
+      }
+    }
+  }
+
+  segs.sort((a, b) => a.x - b.x || a.start - b.start);
+  return segs;
+}
+
+/** Returns the first index in sorted `vSegs` whose `x >= targetX`. */
+function lowerBoundX(vSegs: VerticalSegment[], targetX: number): number {
+  let lo = 0;
+  let hi = vSegs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (vSegs[mid].x < targetX) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Checks whether any precomputed vertical segment falls in `[x0..x1]`. */
+function hasVerticalSegmentInRange(vSegs: VerticalSegment[], x0: number, x1: number): boolean {
+  if (x0 > x1 || !vSegs.length) return false;
+  const idx = lowerBoundX(vSegs, x0);
+  return idx < vSegs.length && vSegs[idx].x <= x1;
+}
+
+/** Detects vertical dark lines that bridge from `y0` to `y1` inside [x0..x1] using precomputed segments. */
 function findVerticalLinesInBand(
   dark: Uint8Array,
   W: number,
+  vSegs: VerticalSegment[],
   x0: number,
   x1: number,
   y0: number,
@@ -94,37 +220,62 @@ function findVerticalLinesInBand(
   requireEndpoints = false
 ): number[] {
   const bandH = y1 - y0 + 1;
-  if (bandH < 14) return [];
-  const minRun = Math.max(12, Math.floor(bandH * (requireEndpoints ? 0.85 : 0.55)));
+  if (bandH < 14 || !vSegs.length) return [];
+  const minRun = Math.max(MIN_VERTICAL_RUN, Math.floor(bandH * (requireEndpoints ? 0.78 : 0.5)));
+  const maxGap = 5;
   const xs: number[] = [];
-  for (let x = x0; x <= x1; x++) {
+  let lastCheckedX = -1;
+
+  for (let i = lowerBoundX(vSegs, x0); i < vSegs.length; i++) {
+    const seg = vSegs[i];
+    const x = seg.x;
+    if (x > x1) break;
+    if (x === lastCheckedX) continue;
+
+    if (requireEndpoints && (seg.start > y0 + 6 || seg.end < y1 - 6)) continue;
+    const overlapStart = seg.start > y0 ? seg.start : y0;
+    const overlapEnd = seg.end < y1 ? seg.end : y1;
+    if (overlapEnd - overlapStart + 1 < minRun) continue;
+
+    lastCheckedX = x;
+    const xL = x > 0 ? x - 1 : x;
+    const xR = x + 1 < W ? x + 1 : x;
     let bestRun = 0;
+    let bestDark = 0;
     let bestStart = y1;
     let bestEnd = y0;
-    let cur = 0;
     let curStart = y0;
+    let curDark = 0;
     let gap = 0;
     let lastDarkY = y0;
+    let active = false;
     for (let y = y0; y <= y1; y++) {
-      if (dark[y * W + x]) {
-        if (cur === 0) curStart = y;
-        cur++;
+      const row = y * W;
+      if (dark[row + x] || dark[row + xL] || dark[row + xR]) {
+        if (!active) {
+          active = true;
+          curStart = y;
+          curDark = 0;
+        }
+        curDark++;
         lastDarkY = y;
         gap = 0;
-        if (cur > bestRun) {
-          bestRun = cur;
+        const span = lastDarkY - curStart + 1;
+        if (span > bestRun) {
+          bestRun = span;
+          bestDark = curDark;
           bestStart = curStart;
           bestEnd = lastDarkY;
         }
-      } else {
+      } else if (active) {
         gap++;
-        if (gap > 2) {
-          cur = 0;
+        if (gap > maxGap) {
+          active = false;
         }
       }
     }
-    if (bestRun >= minRun) {
-      if (!requireEndpoints || (bestStart <= y0 + 4 && bestEnd >= y1 - 4)) {
+    if (bestRun >= minRun && bestDark / Math.max(1, bestRun) >= 0.72) {
+      if (!requireEndpoints || (bestStart <= y0 + 6 && bestEnd >= y1 - 6)) {
         xs.push(x);
       }
     }
@@ -132,57 +283,88 @@ function findVerticalLinesInBand(
   return clusterPositions(xs, 6);
 }
 
-/** Checks whether a continuous dark horizontal border exists along a single row near `y` across [x0..x1]. */
+/** Checks whether a continuous dark horizontal border exists near `y` across [x0..x1]. */
 function hasHorizontalBorder(dark: Uint8Array, W: number, H: number, y: number, x0: number, x1: number): boolean {
   const sx = Math.min(x1, x0 + 3);
   const ex = Math.max(sx, x1 - 3);
   const span = ex - sx + 1;
   if (span < 6) return true;
+  const maxGap = 5;
   let bestRun = 0;
-  for (let dy = -2; dy <= 2; dy++) {
+  let bestDark = 0;
+  for (let dy = -3; dy <= 3; dy++) {
     const yy = y + dy;
     if (yy < 0 || yy >= H) continue;
+    const yPrev = yy > 0 ? (yy - 1) * W : yy * W;
     const off = yy * W;
-    let cur = 0;
+    const yNext = yy + 1 < H ? (yy + 1) * W : yy * W;
+    let active = false;
+    let curStart = sx;
+    let curDark = 0;
     let gap = 0;
     for (let x = sx; x <= ex; x++) {
-      if (dark[off + x]) {
-        cur++;
+      if (dark[off + x] || dark[yPrev + x] || dark[yNext + x]) {
+        if (!active) {
+          active = true;
+          curStart = x;
+          curDark = 0;
+        }
+        curDark++;
         gap = 0;
-        if (cur > bestRun) bestRun = cur;
-      } else {
+        const run = x - curStart + 1;
+        if (run > bestRun) {
+          bestRun = run;
+          bestDark = curDark;
+        }
+      } else if (active) {
         gap++;
-        if (gap > 2) cur = 0;
+        if (gap > maxGap) active = false;
       }
     }
   }
-  return bestRun / span >= 0.8;
+  return bestRun / span >= 0.7 && bestDark / span >= 0.65;
 }
 
-/** Checks whether a continuous dark vertical border exists along a single column near `x` across [y0..y1]. */
+/** Checks whether a continuous dark vertical border exists near `x` across [y0..y1]. */
 function hasVerticalBorder(dark: Uint8Array, W: number, x: number, y0: number, y1: number): boolean {
   const sy = Math.min(y1, y0 + 2);
   const ey = Math.max(sy, y1 - 2);
   const span = ey - sy + 1;
   if (span < 6) return true;
+  const maxGap = 5;
   let bestRun = 0;
-  for (let dx = -2; dx <= 2; dx++) {
+  let bestDark = 0;
+  for (let dx = -3; dx <= 3; dx++) {
     const xx = x + dx;
     if (xx < 0 || xx >= W) continue;
-    let cur = 0;
+    const xL = xx > 0 ? xx - 1 : xx;
+    const xR = xx + 1 < W ? xx + 1 : xx;
+    let active = false;
+    let curStart = sy;
+    let curDark = 0;
     let gap = 0;
     for (let y = sy; y <= ey; y++) {
-      if (dark[y * W + xx]) {
-        cur++;
+      const row = y * W;
+      if (dark[row + xx] || dark[row + xL] || dark[row + xR]) {
+        if (!active) {
+          active = true;
+          curStart = y;
+          curDark = 0;
+        }
+        curDark++;
         gap = 0;
-        if (cur > bestRun) bestRun = cur;
-      } else {
+        const run = y - curStart + 1;
+        if (run > bestRun) {
+          bestRun = run;
+          bestDark = curDark;
+        }
+      } else if (active) {
         gap++;
-        if (gap > 2) cur = 0;
+        if (gap > maxGap) active = false;
       }
     }
   }
-  return bestRun / span >= 0.8;
+  return bestRun / span >= 0.7 && bestDark / span >= 0.65;
 }
 
 /** Extracts 1 or more tight text-line crops inside a cell region on cleanGray. */
@@ -192,7 +374,8 @@ function extractCellLineCrops(
   cx0: number,
   cy0: number,
   cx1: number,
-  cy1: number
+  cy1: number,
+  inkThr = 195
 ): Box[] {
   const cw = cx1 - cx0 + 1;
   const ch = cy1 - cy0 + 1;
@@ -205,7 +388,7 @@ function extractCellLineCrops(
     const off = (cy0 + dy) * W;
     let c = 0;
     for (let x = cx0; x <= cx1; x++) {
-      if (cleanGray[off + x] < 195) c++;
+      if (cleanGray[off + x] < inkThr) c++;
     }
     rowCounts[dy] = c;
     totalInk += c;
@@ -262,7 +445,7 @@ function extractCellLineCrops(
     for (let y = y0; y <= y1; y++) {
       const off = y * W;
       for (let x = cx0; x <= cx1; x++) {
-        if (cleanGray[off + x] < 195) {
+        if (cleanGray[off + x] < inkThr) {
           ink++;
           if (x < ix0) ix0 = x;
           if (x > ix1) ix1 = x;
@@ -288,40 +471,49 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
   cleanGray: Float32Array;
 } {
   const cleanGray = new Float32Array(gray);
+  const { inkThr, paperLum } = computeAdaptiveInkThreshold(gray);
   const dark = new Uint8Array(W * H);
-  // Flattened paper is ~250; black & light-gray gridlines (#B8B8B8) are < 185
-  for (let i = 0; i < W * H; i++) dark[i] = gray[i] < 185 ? 1 : 0;
+  for (let i = 0; i < W * H; i++) dark[i] = gray[i] < inkThr ? 1 : 0;
 
   const minHLine = Math.max(80, Math.floor(W * 0.22));
   const hRaw = findHorizontalLines(dark, W, H, minHLine);
-  if (hRaw.length < 3) return { tables: [], cleanGray };
+  if (hRaw.length < 2) return { tables: [], cleanGray };
 
-  // Merge vertically adjacent or collinear horizontal segments (thick 2-4px borders or slightly broken lines)
-  const hMerged: Segment[] = [];
+  // Merge vertically adjacent or collinear horizontal segments (thick borders, broken lines, or slight tilt)
+  interface MergedSeg extends Segment {
+    minPos: number;
+    maxPos: number;
+  }
+  const hMerged: MergedSeg[] = [];
   const sortedH = [...hRaw].sort((a, b) => a.pos - b.pos || a.start - b.start);
   const maxCollinearGap = Math.max(24, Math.floor(W * 0.08));
   for (const s of sortedH) {
     let merged = false;
     for (let k = hMerged.length - 1; k >= 0; k--) {
       const prev = hMerged[k];
-      if (s.pos - prev.pos > 5) break;
+      if (s.pos - prev.maxPos > 8) break;
       const overlap = Math.min(s.end, prev.end) - Math.max(s.start, prev.start);
       if (overlap >= -maxCollinearGap) {
         prev.start = Math.min(prev.start, s.start);
         prev.end = Math.max(prev.end, s.end);
-        prev.pos = Math.round((prev.pos + s.pos) / 2);
+        prev.minPos = Math.min(prev.minPos, s.pos);
+        prev.maxPos = Math.max(prev.maxPos, s.pos);
+        prev.pos = Math.round((prev.minPos + prev.maxPos) / 2);
         merged = true;
         break;
       }
     }
-    if (!merged) hMerged.push({ ...s });
+    if (!merged) hMerged.push({ ...s, minPos: s.pos, maxPos: s.pos });
   }
 
   // Keep substantial horizontal lines (>= 28% width) after collinear merging
   const hLines = hMerged
     .filter((s) => s.end - s.start + 1 >= Math.max(100, Math.floor(W * 0.28)))
     .sort((a, b) => a.pos - b.pos);
-  if (hLines.length < 3) return { tables: [], cleanGray };
+  if (hLines.length < 2) return { tables: [], cleanGray };
+
+  const vSegs = precomputeVerticalSegments(dark, W, H);
+  if (vSegs.length < 2) return { tables: [], cleanGray };
 
   const used = new Uint8Array(hLines.length);
   const tables: DetectedTable[] = [];
@@ -329,6 +521,7 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
   for (let i = 0; i < hLines.length; i++) {
     if (used[i]) continue;
     const groupIdx: number[] = [i];
+    const groupRowVs: CachedRowVerticals[] = [];
     let gx0 = hLines[i].start;
     let gx1 = hLines[i].end;
 
@@ -341,50 +534,46 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
       const dy = cand.pos - last.pos;
       if (overlap < 0.7 * minSpan || dy < 12 || dy > H * 0.6) continue;
 
-      const vBetween = findVerticalLinesInBand(
-        dark,
-        W,
-        Math.max(0, Math.min(gx0, cand.start) - 4),
-        Math.min(W - 1, Math.max(gx1, cand.end) + 4),
-        last.pos,
-        cand.pos,
-        true
-      );
-      if (vBetween.length >= 3) {
+      const bandX0 = Math.max(0, Math.min(gx0, cand.start) - 4);
+      const bandX1 = Math.min(W - 1, Math.max(gx1, cand.end) + 4);
+      const vBetween = findVerticalLinesInBand(dark, W, vSegs, bandX0, bandX1, last.pos, cand.pos, true);
+      if (vBetween.length >= 2) {
         groupIdx.push(j);
+        groupRowVs.push({ x0: bandX0, x1: bandX1, y0: last.pos, y1: cand.pos, xs: vBetween });
         gx0 = Math.min(gx0, cand.start);
         gx1 = Math.max(gx1, cand.end);
       }
     }
 
-    if (groupIdx.length < 3) continue;
+    if (groupIdx.length < 2) continue;
 
     const rowYs = clusterPositions(
       groupIdx.map((idx) => hLines[idx].pos),
       6
     );
     const nRows = rowYs.length - 1;
+    if (nRows < 1) continue;
     const y0 = rowYs[0];
     const y1 = rowYs[rowYs.length - 1];
 
-    // Collect candidate vertical dividers and require multi-row consensus for 3+ row tables
-    const allVXs: number[] = [
-      ...findVerticalLinesInBand(dark, W, Math.max(0, gx0 - 5), Math.min(W - 1, gx1 + 5), y0, y1, false),
-    ];
+    // Collect candidate vertical dividers and keep partial column dividers (minRowsForCol = 1)
+    const tableX0 = Math.max(0, gx0 - 5);
+    const tableX1 = Math.min(W - 1, gx1 + 5);
+    const allVXs: number[] = [...findVerticalLinesInBand(dark, W, vSegs, tableX0, tableX1, y0, y1, false)];
     for (let r = 0; r < nRows; r++) {
-      const rv = findVerticalLinesInBand(
-        dark,
-        W,
-        Math.max(0, gx0 - 5),
-        Math.min(W - 1, gx1 + 5),
-        rowYs[r],
-        rowYs[r + 1],
-        true
-      );
+      const cached = groupRowVs[r];
+      const rv =
+        cached &&
+        cached.y0 === rowYs[r] &&
+        cached.y1 === rowYs[r + 1] &&
+        !hasVerticalSegmentInRange(vSegs, tableX0, cached.x0 - 1) &&
+        !hasVerticalSegmentInRange(vSegs, cached.x1 + 1, tableX1)
+          ? cached.xs
+          : findVerticalLinesInBand(dark, W, vSegs, tableX0, tableX1, rowYs[r], rowYs[r + 1], true);
       for (const vx of rv) allVXs.push(vx);
     }
     const candXs = clusterPositions(allVXs, 6);
-    const minRowsForCol = nRows >= 3 ? 2 : 1;
+    const minRowsForCol = 1;
     const colXs = candXs.filter((vx) => {
       let count = 0;
       for (let r = 0; r < nRows; r++) {
@@ -392,11 +581,13 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
       }
       return count >= minRowsForCol;
     });
-    if (colXs.length < 3) continue;
-
-    for (const idx of groupIdx) used[idx] = 1;
+    if (colXs.length < 2) continue;
 
     const nCols = colXs.length - 1;
+    // Reject simple 1x1 frames (e.g. page borders or photo boxes) while allowing 1xN and Mx1 schedules
+    if (nRows * nCols < 2) continue;
+
+    for (const idx of groupIdx) used[idx] = 1;
 
     // Determine exact presence of every horizontal & vertical border segment
     const hBorder: boolean[][] = Array.from({ length: nRows + 1 }, (_, r) =>
@@ -418,7 +609,7 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
         if (!hBorder[r][c]) continue;
         for (let yy = Math.max(0, ry - padErase); yy <= Math.min(H - 1, ry + padErase); yy++) {
           for (let xx = Math.max(0, colXs[c] - padErase); xx <= Math.min(W - 1, colXs[c + 1] + padErase); xx++) {
-            cleanGray[yy * W + xx] = 250;
+            cleanGray[yy * W + xx] = paperLum;
           }
         }
       }
@@ -429,7 +620,7 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
         const cx = colXs[c];
         for (let yy = Math.max(0, rowYs[r] - padErase); yy <= Math.min(H - 1, rowYs[r + 1] + padErase); yy++) {
           for (let xx = Math.max(0, cx - padErase); xx <= Math.min(W - 1, cx + padErase); xx++) {
-            cleanGray[yy * W + xx] = 250;
+            cleanGray[yy * W + xx] = paperLum;
           }
         }
       }
@@ -480,7 +671,15 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
         const x1Cell = colXs[c + colSpan];
         const y1Cell = rowYs[r + rowSpan];
         const cellBox: Box = [x0Cell, y0Cell, x1Cell - x0Cell, y1Cell - y0Cell];
-        const cropBoxes = extractCellLineCrops(cleanGray, W, x0Cell + 2, y0Cell + 2, x1Cell - 2, y1Cell - 2);
+        const cropBoxes = extractCellLineCrops(
+          cleanGray,
+          W,
+          x0Cell + 2,
+          y0Cell + 2,
+          x1Cell - 2,
+          y1Cell - 2,
+          Math.min(220, inkThr + 10)
+        );
 
         cells.push({ row: r, col: c, rowSpan, colSpan, cellBox, cropBoxes });
       }
