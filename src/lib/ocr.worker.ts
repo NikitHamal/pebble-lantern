@@ -26,6 +26,7 @@ import {
   makeGroups,
   REVIEW_CONFIDENCE_THRESHOLD,
   scriptDecode,
+  selectRetryResult,
   stitchWideSegments,
   summarizePath,
   type Groups,
@@ -399,8 +400,7 @@ async function recognizeBox(
   if (r.conf < 0.94) {
     const px = h * 0.5, py = h * 0.25;
     const r2 = await runCrop(x - px, y - py, w + 2 * px, h + 2 * py);
-    r2.ms += r.ms;
-    r = r2.text.trim() && (!r.text.trim() || r2.score > r.score) ? r2 : { ...r, ms: r2.ms };
+    r = selectRetryResult(r, r2);
   }
   return {
     box,
