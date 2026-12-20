@@ -15,13 +15,18 @@ import type {
 import { countDatasetExportItems } from "./lib/datasetCounts";
 import type { TranslationProvider } from "./lib/translator";
 import {
-  TRANSLATION_DEBOUNCE_MS,
+  buildTableHeaderMap,
   collectEntitiesFromFields,
   computeEntitySignature,
+  computeTableCellProvenance,
+  computeTablesTranslationFingerprint,
   createFrameLineBatcher,
+  createTableTranslationController,
   createTranslationController,
   isValidHttpUrl,
+  mergeTranslatedTables,
   type OutputTab,
+  type TableTranslationController,
   type TextViewMode,
   type TranslationController,
 } from "./lib/translationGate";
@@ -89,6 +94,7 @@ interface PageCache {
   translationUsedFallback?: boolean;
   translationError?: string;
   translationFingerprint?: string;
+  tablesTranslationFingerprint?: string;
 }
 
 const MAX_CACHED_RAW_CANVASES = 12;
@@ -157,24 +163,24 @@ function hydrateTablesOffline(
   const distField = fields.find((f) => f.key === "district");
   const district = distField?.english?.trim() || distField?.nepali?.trim() || undefined;
   const entities = collectEntitiesFromFields(fields);
+  const entitySignature = computeEntitySignature(entities);
 
   return tables.map((tbl) => {
     const cells = ensureTableCells(tbl);
-    const headerByCol = new Map<number, string>();
-    for (const cell of cells) {
-      if (cell.row === 0 && cell.text.trim()) {
-        const span = Math.max(1, cell.colSpan || 1);
-        for (let c = cell.col; c < cell.col + span; c++) {
-          headerByCol.set(c, cell.text.trim());
-        }
-      }
-    }
+    const headerByCol = buildTableHeaderMap(cells);
     const hydratedCells = cells.map((cell) => {
       if (cell.englishOverridden && cell.english !== undefined) return cell;
       const header = cell.row > 0 ? headerByCol.get(cell.col) : undefined;
       return {
         ...cell,
         english: normalizeCell(cell.text, { district, header, entities }),
+        translationProvenance: computeTableCellProvenance({
+          providerKey: OFFLINE_PROVIDER_ID,
+          district,
+          entitySignature,
+          header,
+          text: cell.text,
+        }),
       };
     });
     return rebuildTableDerived({ ...tbl, cells: hydratedCells });
@@ -429,6 +435,7 @@ export default function App() {
   packetRef.current = packet;
   const activeProviderRef = useRef<TranslationProvider>(activeProvider);
   activeProviderRef.current = activeProvider;
+  const translatorModRef = useRef<typeof import("./lib/translator") | null>(null);
   const batchCancelRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
   const prevBlobUrlsRef = useRef<Set<string>>(new Set());
@@ -787,10 +794,11 @@ export default function App() {
                       resolve();
                       return;
                     }
-                    const [{ parseDocument }, { normalizeTableCellOffline }] = await Promise.all([
+                    const [{ parseDocument }, translatorMod] = await Promise.all([
                       docParsersPromise,
                       translatorPromise,
                     ]);
+                    translatorModRef.current = translatorMod;
                     if (isStale()) {
                       resolve();
                       return;
@@ -805,8 +813,22 @@ export default function App() {
                     const hydratedTables = hydrateTablesOffline(
                       finalTables,
                       parsed.fields,
-                      normalizeTableCellOffline
+                      translatorMod.normalizeTableCellOffline
                     );
+                    const hydratedDistField = parsed.fields.find((f) => f.key === "district");
+                    const hydratedDistrict =
+                      hydratedDistField?.english?.trim() || hydratedDistField?.nepali?.trim() || undefined;
+                    const hydratedEntitySignature = computeEntitySignature(
+                      collectEntitiesFromFields(parsed.fields)
+                    );
+                    const tablesTranslationFingerprint = computeTablesTranslationFingerprint({
+                      docId,
+                      pageNum: clampedPage,
+                      tables: hydratedTables,
+                      providerKey: OFFLINE_PROVIDER_ID,
+                      district: hydratedDistrict,
+                      entitySignature: hydratedEntitySignature,
+                    });
                     const fallbackPlain = plainText || finalLines.map((l) => l.text).join("\n");
                     const derivedProse =
                       proseText !== undefined
@@ -835,6 +857,7 @@ export default function App() {
                       snappedCount: parsed.snappedCount,
                       avgConfidence: parsed.avgConfidence,
                       elapsedMs: totalMs,
+                      ...(tablesTranslationFingerprint ? { tablesTranslationFingerprint } : {}),
                     };
                     finishedPage = pageData;
                     storedInPages = true;
@@ -1186,105 +1209,6 @@ export default function App() {
     });
   };
 
-  const handleChangeTableCell = useCallback(
-    (tableIndex: number, row: number, col: number, patch: TableCellEditPatch) => {
-      if (!activeDoc || !activePageCache) return;
-      const targetDocId = activeDoc.id;
-      const targetPage = activeDoc.currentPage;
-
-      if (patch.text !== undefined) {
-        const nextText = patch.text;
-        const targetTable = activePageCache.tables[tableIndex];
-        const cells = targetTable ? ensureTableCells(targetTable) : [];
-        const headerCell =
-          row > 0
-            ? cells.find(
-                (c) => c.row === 0 && col >= c.col && col < c.col + Math.max(1, c.colSpan || 1)
-              )
-            : undefined;
-        const distField = activePageCache.fields.find((f) => f.key === "district");
-        const district = distField?.english?.trim() || distField?.nepali?.trim() || undefined;
-        const entities = collectEntitiesFromFields(activePageCache.fields);
-
-        updateDoc(targetDocId, (d) => {
-          const pg = d.pages[targetPage];
-          if (!pg || !pg.tables[tableIndex]) return d;
-          const nextTable = updateTableCell(pg.tables[tableIndex], row, col, {
-            text: nextText,
-            englishOverridden: false,
-          });
-          const nextTables = pg.tables.map((t, i) => (i === tableIndex ? nextTable : t));
-          return {
-            ...d,
-            pages: {
-              ...d.pages,
-              [targetPage]: {
-                ...pg,
-                tables: nextTables,
-              },
-            },
-          };
-        });
-
-        void import("./lib/translator").then(({ normalizeTableCellOffline }) => {
-          if (!mountedRef.current) return;
-          const offlineEnglish = normalizeTableCellOffline(nextText, {
-            district,
-            header: headerCell?.text,
-            entities,
-          });
-          updateDoc(targetDocId, (d) => {
-            const pg = d.pages[targetPage];
-            if (!pg || !pg.tables[tableIndex]) return d;
-            const currentCells = ensureTableCells(pg.tables[tableIndex]);
-            const cur = currentCells.find((c) => c.row === row && c.col === col);
-            if (!cur || cur.text !== nextText || cur.englishOverridden) return d;
-            const nextTable = updateTableCell(pg.tables[tableIndex], row, col, {
-              english: offlineEnglish,
-              englishOverridden: false,
-            });
-            const nextTables = pg.tables.map((t, i) => (i === tableIndex ? nextTable : t));
-            return {
-              ...d,
-              pages: {
-                ...d.pages,
-                [targetPage]: {
-                  ...pg,
-                  tables: nextTables,
-                },
-              },
-            };
-          });
-        });
-        return;
-      }
-
-      if (patch.english !== undefined) {
-        const nextEnglish = patch.english;
-        updateDoc(targetDocId, (d) => {
-          const pg = d.pages[targetPage];
-          if (!pg || !pg.tables[tableIndex]) return d;
-          const nextTable = updateTableCell(pg.tables[tableIndex], row, col, {
-            english: nextEnglish,
-            englishOverridden: true,
-          });
-          const nextTables = pg.tables.map((t, i) => (i === tableIndex ? nextTable : t));
-          return {
-            ...d,
-            pages: {
-              ...d.pages,
-              [targetPage]: {
-                ...pg,
-                tables: nextTables,
-              },
-            },
-          };
-        });
-      }
-    },
-    [activeDoc, activePageCache, updateDoc]
-  );
-
   const activeDocId = activeDoc?.id ?? null;
   const activePageNum = activeDoc?.currentPage ?? 1;
   const activePageKey = activeDoc ? `${activeDoc.id}:${activeDoc.currentPage}` : null;
@@ -1314,23 +1238,126 @@ export default function App() {
     return distField?.english?.trim() || distField?.nepali?.trim() || undefined;
   }, [activeFields]);
 
-  const tablesTranslationKey = useMemo(() => {
-    if (!activeDoc || !activePageCache || !activeTables.length) return "";
-    const cellSig = activeTables
-      .map((t, ti) =>
-        ensureTableCells(t)
-          .map((c) => `${ti}:${c.row}:${c.col}:${c.text}:${c.englishOverridden ? 1 : 0}`)
-          .join("|")
-      )
-      .join("||");
-    return `${activeDoc.id}#${activeDoc.currentPage}#${activeProvider.id}#${externalEndpoint}#${activeDistrictContext ?? ""}#${cellSig}`;
-  }, [activeDoc, activePageCache, activeTables, activeProvider.id, externalEndpoint, activeDistrictContext]);
-
   const activeTranslatedText = activePageCache?.translatedText ?? "";
   const lockedEntities = useMemo(() => collectEntitiesFromFields(activeFields), [activeFields]);
   const entitySignature = useMemo(() => computeEntitySignature(lockedEntities), [lockedEntities]);
   const lockedEntitiesRef = useRef(lockedEntities);
   lockedEntitiesRef.current = lockedEntities;
+
+  const handleChangeTableCell = useCallback(
+    (tableIndex: number, row: number, col: number, patch: TableCellEditPatch) => {
+      if (!activeDocId) return;
+      const targetDocId = activeDocId;
+      const targetPage = activePageNum;
+
+      if (patch.text !== undefined) {
+        const nextText = patch.text;
+        const translatorMod = translatorModRef.current;
+        const isOffline = activeProviderRef.current.isOffline;
+        const entities = lockedEntitiesRef.current;
+
+        updateDoc(targetDocId, (d) => {
+          const pg = d.pages[targetPage];
+          if (!pg || !pg.tables[tableIndex]) return d;
+          const targetTable = pg.tables[tableIndex];
+          let offlineEnglish: string | undefined;
+          let cellProvenance = "";
+
+          if (translatorMod) {
+            const cells =
+              targetTable.cells && targetTable.cells.length > 0
+                ? targetTable.cells
+                : ensureTableCells(targetTable);
+            const headerCell =
+              row > 0
+                ? cells.find(
+                    (c) => c.row === 0 && col >= c.col && col < c.col + Math.max(1, c.colSpan || 1)
+                  )
+                : undefined;
+            const headerText = headerCell?.text.trim() || undefined;
+            offlineEnglish = translatorMod.normalizeTableCellOffline(nextText, {
+              district: activeDistrictContext,
+              header: headerText,
+              entities,
+            });
+            if (isOffline) {
+              cellProvenance = computeTableCellProvenance({
+                providerKey: activeProviderKey,
+                district: activeDistrictContext,
+                entitySignature,
+                header: row > 0 ? headerText : undefined,
+                text: nextText,
+              });
+            }
+          }
+
+          const nextTable = updateTableCell(targetTable, row, col, {
+            text: nextText,
+            ...(offlineEnglish !== undefined ? { english: offlineEnglish } : {}),
+            englishOverridden: false,
+            translationProvenance: cellProvenance,
+          });
+          const nextTables = pg.tables.map((t, i) => (i === tableIndex ? nextTable : t));
+          return {
+            ...d,
+            pages: {
+              ...d.pages,
+              [targetPage]: {
+                ...pg,
+                tables: nextTables,
+                tablesTranslationFingerprint: undefined,
+              },
+            },
+          };
+        });
+        return;
+      }
+
+      if (patch.english !== undefined) {
+        const nextEnglish = patch.english;
+        updateDoc(targetDocId, (d) => {
+          const pg = d.pages[targetPage];
+          if (!pg || !pg.tables[tableIndex]) return d;
+          const nextTable = updateTableCell(pg.tables[tableIndex], row, col, {
+            english: nextEnglish,
+            englishOverridden: true,
+          });
+          const nextTables = pg.tables.map((t, i) => (i === tableIndex ? nextTable : t));
+          return {
+            ...d,
+            pages: {
+              ...d.pages,
+              [targetPage]: {
+                ...pg,
+                tables: nextTables,
+              },
+            },
+          };
+        });
+      }
+    },
+    [activeDocId, activePageNum, activeDistrictContext, activeProviderKey, entitySignature, updateDoc]
+  );
+
+  const tablesTranslationKey = useMemo(() => {
+    if (!activeDocId || !activeTables.length) return "";
+    return computeTablesTranslationFingerprint({
+      docId: activeDocId,
+      pageNum: activePageNum,
+      tables: activeTables,
+      providerKey: activeProviderKey,
+      district: activeDistrictContext,
+      entitySignature,
+    });
+  }, [
+    activeDocId,
+    activePageNum,
+    activeTables,
+    activeProviderKey,
+    activeDistrictContext,
+    entitySignature,
+  ]);
+
   const activeTargetRef = useRef<{ docId: string | null; pageNum: number; fingerprint: string | null }>({
     docId: null,
     pageNum: 1,
@@ -1342,6 +1369,7 @@ export default function App() {
   activeTargetRef.current = { docId: activeDocId, pageNum: activePageNum, fingerprint: activePageFingerprint };
 
   const translationControllerRef = useRef<TranslationController | null>(null);
+  const tableTranslationControllerRef = useRef<TableTranslationController | null>(null);
 
   useEffect(() => {
     const controller = createTranslationController({
@@ -1392,77 +1420,75 @@ export default function App() {
   }, [updateDoc]);
 
   useEffect(() => {
-    if (!tablesTranslationKey || !activeDoc || !activePageCache || !activeTables.length) return;
-    let cancelled = false;
-    let timerId: ReturnType<typeof setTimeout> | null = null;
-    const controller = new AbortController();
-    const targetDocId = activeDoc.id;
-    const targetPage = activeDoc.currentPage;
-    const snapshotTables = activeTables;
-    const entities = collectEntitiesFromFields(activeFields);
-
-    const runTableTranslation = () => {
-      if (cancelled) return;
-      void import("./lib/translator").then(({ translateTables }) => {
-        if (cancelled || controller.signal.aborted) return;
-        return translateTables(snapshotTables, activeProvider, {
-          entities,
-          district: activeDistrictContext,
-          signal: controller.signal,
-        }).then((res) => {
-          if (cancelled || controller.signal.aborted) return;
-          updateDoc(targetDocId, (d) => {
-            const pg = d.pages[targetPage];
-            if (!pg || pg.tables.length !== res.tables.length) return d;
-            let changed = false;
-            const mergedTables = pg.tables.map((curTbl, ti) => {
-              const translatedTbl = res.tables[ti];
-              if (!translatedTbl) return curTbl;
-              let tableChanged = false;
-              const curCells = ensureTableCells(curTbl);
-              const nextCells = curCells.map((cell) => {
-                if (cell.englishOverridden) return cell;
-                const match = translatedTbl.cells.find(
-                  (tc) => tc.row === cell.row && tc.col === cell.col && tc.text === cell.text
-                );
-                if (!match || match.english === undefined || match.english === cell.english) {
-                  return cell;
-                }
-                tableChanged = true;
-                changed = true;
-                return { ...cell, english: match.english };
-              });
-              return tableChanged ? rebuildTableDerived({ ...curTbl, cells: nextCells }) : curTbl;
-            });
-            if (!changed) return d;
-            return {
-              ...d,
-              pages: {
-                ...d.pages,
-                [targetPage]: {
-                  ...pg,
-                  tables: mergedTables,
-                },
+    const controller = createTableTranslationController({
+      translateTables: async (tables, provider, opts) => {
+        const mod = translatorModRef.current ?? (await import("./lib/translator"));
+        translatorModRef.current = mod;
+        return mod.translateTables(tables, provider, opts);
+      },
+      onResult: (res, meta) => {
+        const { docId, pageNum } = activeTargetRef.current;
+        if (!docId || meta.pageKey !== `${docId}:${pageNum}`) return;
+        const mergeProvenance = res.usedFallback
+          ? { ...meta.provenanceContext, providerKey: OFFLINE_PROVIDER_ID }
+          : meta.provenanceContext;
+        updateDoc(docId, (d) => {
+          const pg = d.pages[pageNum];
+          if (!pg || pg.tables.length !== res.tables.length) return d;
+          const { tables: mergedTables, changed } = mergeTranslatedTables(
+            pg.tables,
+            res.tables,
+            mergeProvenance
+          );
+          const nextFingerprint = !res.usedFallback ? meta.tablesKey : pg.tablesTranslationFingerprint;
+          if (!changed && nextFingerprint === pg.tablesTranslationFingerprint) return d;
+          return {
+            ...d,
+            pages: {
+              ...d.pages,
+              [pageNum]: {
+                ...pg,
+                tables: changed ? mergedTables : pg.tables,
+                tablesTranslationFingerprint: nextFingerprint,
               },
-            };
-          });
+            },
+          };
         });
-      });
-    };
-
-    if (activeProvider.isOffline) {
-      runTableTranslation();
-    } else {
-      timerId = setTimeout(runTableTranslation, TRANSLATION_DEBOUNCE_MS);
-    }
-
+      },
+    });
+    tableTranslationControllerRef.current = controller;
     return () => {
-      cancelled = true;
-      if (timerId !== null) clearTimeout(timerId);
-      controller.abort();
+      controller.dispose();
+      tableTranslationControllerRef.current = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tablesTranslationKey, activeProvider]);
+  }, [updateDoc]);
+
+  useEffect(() => {
+    tableTranslationControllerRef.current?.sync({
+      pageKey: activePageKey,
+      tables: activePageCache ? activeTables : [],
+      tablesKey: activePageCache ? tablesTranslationKey : "",
+      cachedFingerprint: activePageCache?.tablesTranslationFingerprint ?? null,
+      tab,
+      isScanning,
+      district: activeDistrictContext,
+      entities: lockedEntitiesRef.current,
+      entitySignature,
+      provider: activeProvider,
+      providerKey: activeProviderKey,
+    });
+  }, [
+    activePageKey,
+    activePageCache,
+    activeTables,
+    tablesTranslationKey,
+    tab,
+    isScanning,
+    activeDistrictContext,
+    entitySignature,
+    activeProvider,
+    activeProviderKey,
+  ]);
 
   useEffect(() => {
     if (
