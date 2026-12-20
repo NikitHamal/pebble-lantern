@@ -144,4 +144,33 @@ describe("detectTables adaptive & relaxed border detection", () => {
 
     expect(detectTables(frameOnly, W, H).tables).toHaveLength(0);
   });
+
+  it("records cropClampedY for tight table cells and leaves unclamped cells false", () => {
+    const W = 400,
+      H = 220;
+    const gray = new Float32Array(W * H).fill(250);
+    // Row 0: y=20..90 (tall cell, 70px), Row 1: y=90..116 (tight cell, 26px)
+    const ys = [20, 90, 116];
+    const xs = [40, 200, 360];
+    for (const y of ys) drawHLine(gray, W, y, xs[0], xs[2], 30);
+    for (const x of xs) drawVLine(gray, W, x, ys[0], ys[2], 30);
+
+    // Unclamped ink centered in Row 0, Col 0 (y=48..60, inkH=13, py=3 -> 45..63 inside 21..89)
+    for (let y = 48; y <= 60; y++) {
+      for (let x = 80; x <= 140; x++) gray[y * W + x] = 30;
+    }
+    // Tight ink in Row 1, Col 0 touching cell bounds (y=93..113, inkH=21, py=5 -> 88..118 clamped to 91..115)
+    for (let y = 93; y <= 113; y++) {
+      for (let x = 80; x <= 140; x++) gray[y * W + x] = 30;
+    }
+
+    const { tables } = detectTables(gray, W, H);
+    expect(tables).toHaveLength(1);
+    const unclampedCell = tables[0].cells.find((c) => c.row === 0 && c.col === 0);
+    const clampedCell = tables[0].cells.find((c) => c.row === 1 && c.col === 0);
+    expect(unclampedCell?.cropBoxes).toHaveLength(1);
+    expect(unclampedCell?.cropClampedY).toEqual([false]);
+    expect(clampedCell?.cropBoxes).toHaveLength(1);
+    expect(clampedCell?.cropClampedY).toEqual([true]);
+  });
 });
