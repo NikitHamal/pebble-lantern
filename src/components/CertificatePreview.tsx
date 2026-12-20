@@ -325,9 +325,20 @@ export function buildMultiPageCertificateDocHtml(
   fallbackDocType: DocType,
   fallbackFields: ExtractedField[],
   scope: ExportScope = "all",
-  fallbackTables: TableResult[] = []
+  fallbackTables: TableResult[] = [],
+  currentPage?: number
 ): string {
-  if (scope === "current" || pages.length <= 1) {
+  if (scope === "current") {
+    const active =
+      currentPage !== undefined ? pages.find((pg) => pg.page === currentPage) : undefined;
+    return buildCertificateDocHtml(
+      active?.docType ?? fallbackDocType,
+      active?.fields ?? fallbackFields,
+      active?.tables ?? fallbackTables
+    );
+  }
+
+  if (pages.length <= 1) {
     const single = pages[0];
     return buildCertificateDocHtml(
       single?.docType ?? fallbackDocType,
@@ -385,23 +396,39 @@ export function buildCertificatePlainText(
   fields: ExtractedField[],
   pages?: readonly CertificatePageInput[],
   scope?: ExportScope,
-  tables?: readonly TableResult[]
+  tables?: readonly TableResult[],
+  currentPage?: number
 ): string;
 export function buildCertificatePlainText(
   docType: DocType,
   fields: ExtractedField[],
   pagesOrTables?: readonly CertificatePageInput[] | readonly TableResult[],
   scope: ExportScope = "all",
-  fallbackTables: readonly TableResult[] = []
+  fallbackTables: readonly TableResult[] = [],
+  currentPage?: number
 ): string {
   if (isTableResultArray(pagesOrTables)) {
     return formatSingleCertificatePlainText(docType, fields, pagesOrTables);
   }
 
   const pages = pagesOrTables as readonly CertificatePageInput[] | undefined;
-  if (scope === "current" || !pages || pages.length <= 1) {
-    const singleTables = pages?.[0]?.tables ?? fallbackTables;
-    return formatSingleCertificatePlainText(docType, fields, singleTables);
+  if (scope === "current") {
+    const active =
+      currentPage !== undefined ? pages?.find((pg) => pg.page === currentPage) : undefined;
+    return formatSingleCertificatePlainText(
+      active?.docType ?? docType,
+      active?.fields ?? fields,
+      active?.tables ?? fallbackTables
+    );
+  }
+
+  if (!pages || pages.length <= 1) {
+    const single = pages?.[0];
+    return formatSingleCertificatePlainText(
+      single?.docType ?? docType,
+      single?.fields ?? fields,
+      single?.tables ?? fallbackTables
+    );
   }
 
   const sorted = [...pages].sort((a, b) => a.page - b.page);
@@ -427,6 +454,71 @@ export function buildCertificatePlainText(
     )
     .join("\n\n");
 }
+
+interface CertificateScheduleTablesProps {
+  docType: DocType;
+  tables: readonly TableResult[];
+  compact?: boolean;
+}
+
+const CertificateScheduleTables: React.FC<CertificateScheduleTablesProps> = ({
+  docType,
+  tables,
+  compact = false,
+}) => {
+  const nonEmpty = tables.filter(tableHasContent);
+  if (nonEmpty.length === 0) return null;
+
+  return (
+    <div className="mt-4 space-y-3">
+      {nonEmpty.map((tbl, idx) => {
+        const cells = ensureTableCells(tbl);
+        const rowCount = Math.max(tbl.rows || 0, tbl.grid.length);
+        return (
+          <div key={idx}>
+            <div className={compact ? "font-bold text-[12.5px] mb-1" : "font-bold text-[13px] mb-1.5"}>
+              {getScheduleHeading(docType, idx, nonEmpty.length)}
+            </div>
+            <table
+              className={`w-full border-collapse border border-black ${
+                compact ? "text-[11.5px]" : "text-[12px]"
+              }`}
+            >
+              <tbody>
+                {Array.from({ length: rowCount }, (_, r) => {
+                  const isHeader = r === 0;
+                  const rowCells = cells
+                    .filter((c) => c.row === r)
+                    .sort((a, b) => a.col - b.col);
+                  if (!rowCells.length) return null;
+                  return (
+                    <tr key={r} className={isHeader ? "bg-[#F3EFE8] font-bold" : undefined}>
+                      {rowCells.map((cell) => {
+                        const Tag = isHeader ? "th" : "td";
+                        return (
+                          <Tag
+                            key={`${cell.row}-${cell.col}`}
+                            rowSpan={cell.rowSpan > 1 ? cell.rowSpan : undefined}
+                            colSpan={cell.colSpan > 1 ? cell.colSpan : undefined}
+                            className={`${
+                              compact ? "py-1" : "py-1.5"
+                            } px-2 border border-black text-left align-top`}
+                          >
+                            {getTranslatedCellText(cell) || "—"}
+                          </Tag>
+                        );
+                      })}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        );
+      })}
+    </div>
+  );
+};
 
 export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
   docType,
@@ -502,7 +594,8 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
       fields,
       readyPages.length > 0 ? readyPages : undefined,
       isAllPagesActive ? "all" : "current",
-      tables
+      tables,
+      currentPage
     );
     try {
       await navigator.clipboard.writeText(text);
@@ -521,7 +614,8 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
       docType,
       fields,
       isAllPagesActive ? "all" : "current",
-      tables
+      tables,
+      currentPage
     );
 
     const blob = new Blob([html], { type: "application/msword" });
@@ -784,49 +878,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
               If found in lost condition, please handover this certificate to the District Administration Office or Police
               Office nearby you.
             </div>
-            {nonEmptyTables.length > 0 && (
-              <div className="mt-4 space-y-3">
-                {nonEmptyTables.map((tbl, idx) => {
-                  const cells = ensureTableCells(tbl);
-                  const rowCount = Math.max(tbl.rows || 0, tbl.grid.length);
-                  return (
-                    <div key={idx}>
-                      <div className="font-bold text-[12.5px] mb-1">
-                        {getScheduleHeading(docType, idx, nonEmptyTables.length)}
-                      </div>
-                      <table className="w-full border-collapse border border-black text-[11.5px]">
-                        <tbody>
-                          {Array.from({ length: rowCount }, (_, r) => {
-                            const isHeader = r === 0;
-                            const rowCells = cells
-                              .filter((c) => c.row === r)
-                              .sort((a, b) => a.col - b.col);
-                            if (!rowCells.length) return null;
-                            return (
-                              <tr key={r} className={isHeader ? "bg-[#F3EFE8] font-bold" : undefined}>
-                                {rowCells.map((cell) => {
-                                  const Tag = isHeader ? "th" : "td";
-                                  return (
-                                    <Tag
-                                      key={`${cell.row}-${cell.col}`}
-                                      rowSpan={cell.rowSpan > 1 ? cell.rowSpan : undefined}
-                                      colSpan={cell.colSpan > 1 ? cell.colSpan : undefined}
-                                      className="py-1 px-2 border border-black text-left align-top"
-                                    >
-                                      {getTranslatedCellText(cell) || "—"}
-                                    </Tag>
-                                  );
-                                })}
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+            <CertificateScheduleTables docType={resolvedDocType} tables={nonEmptyTables} compact />
           </div>
         ) : isMultiPageGeneric ? (
           <div className="space-y-4">
@@ -864,6 +916,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
                         ))}
                     </tbody>
                   </table>
+                  <CertificateScheduleTables docType={pg.docType} tables={pg.tables ?? []} />
                 </div>
               );
             })}
@@ -892,49 +945,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
                   ))}
               </tbody>
             </table>
-            {nonEmptyTables.length > 0 && (
-              <div className="mt-4 space-y-3">
-                {nonEmptyTables.map((tbl, idx) => {
-                  const cells = ensureTableCells(tbl);
-                  const rowCount = Math.max(tbl.rows || 0, tbl.grid.length);
-                  return (
-                    <div key={idx}>
-                      <div className="font-bold text-[13px] mb-1.5">
-                        {getScheduleHeading(docType, idx, nonEmptyTables.length)}
-                      </div>
-                      <table className="w-full border-collapse border border-black text-[12px]">
-                        <tbody>
-                          {Array.from({ length: rowCount }, (_, r) => {
-                            const isHeader = r === 0;
-                            const rowCells = cells
-                              .filter((c) => c.row === r)
-                              .sort((a, b) => a.col - b.col);
-                            if (!rowCells.length) return null;
-                            return (
-                              <tr key={r} className={isHeader ? "bg-[#F3EFE8] font-bold" : undefined}>
-                                {rowCells.map((cell) => {
-                                  const Tag = isHeader ? "th" : "td";
-                                  return (
-                                    <Tag
-                                      key={`${cell.row}-${cell.col}`}
-                                      rowSpan={cell.rowSpan > 1 ? cell.rowSpan : undefined}
-                                      colSpan={cell.colSpan > 1 ? cell.colSpan : undefined}
-                                      className="py-1.5 px-2 border border-black text-left align-top"
-                                    >
-                                      {getTranslatedCellText(cell) || "—"}
-                                    </Tag>
-                                  );
-                                })}
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+            <CertificateScheduleTables docType={resolvedDocType} tables={nonEmptyTables} />
           </div>
         )}
       </div>

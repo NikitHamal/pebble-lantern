@@ -125,6 +125,7 @@ function buildDocCertificatePages(doc: PacketDoc): CertificatePageInput[] {
       page: Number(pageKey),
       docType: pg.docType,
       fields: pg.fields,
+      tables: pg.tables,
     }))
     .sort((a, b) => a.page - b.page);
 }
