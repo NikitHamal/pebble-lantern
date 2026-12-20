@@ -1,6 +1,8 @@
 /* Pure typed-array page analysis for on-device OCR: shadow flattening, red-margin suppression,
    tall-box splitting, notebook row merging, DB-detector post-processing, and crop resampling. */
 
+import { orderRegions } from "./layout";
+
 export type Box = [number, number, number, number]; // x, y, w, h
 
 function boxMean(
@@ -835,103 +837,9 @@ export function mergeRows(boxes: Box[], gapH = 2.2, ov = 0.4, dcy = 0.6, maxHeig
   return out;
 }
 
-function rowReadingOrder(boxes: Box[]): Box[] {
-  const bx = [...boxes].sort((a, b) => a[1] + a[3] / 2 - (b[1] + b[3] / 2));
-  const rows: { cy: number; h: number; items: Box[] }[] = [];
-  for (const b of bx) {
-    const cy = b[1] + b[3] / 2,
-      last = rows[rows.length - 1];
-    if (last && Math.abs(cy - last.cy) < 0.5 * Math.max(b[3], last.h)) {
-      last.items.push(b);
-    } else {
-      rows.push({ cy, h: b[3], items: [b] });
-    }
-  }
-  return rows.flatMap((r) => r.items.sort((a, b) => a[0] - b[0]));
-}
-
-function countDistinctRows(boxes: Box[]): number {
-  if (!boxes.length) return 0;
-  const sorted = [...boxes].sort((a, b) => a[1] + a[3] / 2 - (b[1] + b[3] / 2));
-  let count = 1;
-  let lastCy = sorted[0][1] + sorted[0][3] / 2;
-  let lastH = sorted[0][3];
-  for (let i = 1; i < sorted.length; i++) {
-    const cy = sorted[i][1] + sorted[i][3] / 2;
-    if (Math.abs(cy - lastCy) >= 0.5 * Math.max(sorted[i][3], lastH)) {
-      count++;
-      lastCy = cy;
-      lastH = sorted[i][3];
-    }
-  }
-  return count;
-}
-
-/** Recursive XY-cut / column-aware reading order:
- *  1. Splits left-to-right across a clear full-height vertical column gutter ONLY when both sides
- *     have >= 2 stacked rows (so single-row `Label   Value` pairs remain ordered left-to-right
- *     while true multi-column blocks read column-by-column).
- *  2. If no full-height vertical gutter exists (e.g. a full-width header/footer spans across columns),
- *     splits top-to-bottom across the largest horizontal whitespace gap and recurses. */
+/** Form-aware recursive XY-cut reading order delegated to the unified layout engine. */
 export function readingOrder(boxes: Box[]): Box[] {
-  if (boxes.length <= 2) return rowReadingOrder(boxes);
-  const hs = boxes.map((b) => b[3]).sort((a, b) => a - b);
-  const medH = hs[hs.length >> 1] || 16;
-
-  const xyCut = (region: Box[], depth: number): Box[] => {
-    if (region.length <= 2 || depth >= 6) return rowReadingOrder(region);
-
-    // 1. Try vertical column cut first (only if both sides have >= 2 rows and a clear column gutter)
-    const byX = [...region].sort((a, b) => a[0] - b[0]);
-    let maxRight = byX[0][0] + byX[0][2];
-    let bestXGap = 0;
-    let bestXIdx = -1;
-    const minGutter = Math.max(28, medH * 2.0);
-    for (let i = 1; i < byX.length; i++) {
-      const gap = byX[i][0] - maxRight;
-      if (gap > bestXGap && gap >= minGutter) {
-        const leftPart = byX.slice(0, i);
-        const rightPart = byX.slice(i);
-        if (countDistinctRows(leftPart) >= 2 && countDistinctRows(rightPart) >= 2) {
-          bestXGap = gap;
-          bestXIdx = i;
-        }
-      }
-      const right = byX[i][0] + byX[i][2];
-      if (right > maxRight) maxRight = right;
-    }
-    if (bestXIdx > 0) {
-      return [
-        ...xyCut(byX.slice(0, bestXIdx), depth + 1),
-        ...xyCut(byX.slice(bestXIdx), depth + 1),
-      ];
-    }
-
-    // 2. Try horizontal band cut (separates full-width headers/footers from multi-column bodies)
-    const byY = [...region].sort((a, b) => a[1] - b[1]);
-    let maxBottom = byY[0][1] + byY[0][3];
-    let bestYGap = 0;
-    let bestYIdx = -1;
-    for (let i = 1; i < byY.length; i++) {
-      const gap = byY[i][1] - maxBottom;
-      if (gap > bestYGap) {
-        bestYGap = gap;
-        bestYIdx = i;
-      }
-      const bot = byY[i][1] + byY[i][3];
-      if (bot > maxBottom) maxBottom = bot;
-    }
-    if (bestYIdx > 0 && bestYGap >= Math.max(6, medH * 0.4)) {
-      return [
-        ...xyCut(byY.slice(0, bestYIdx), depth + 1),
-        ...xyCut(byY.slice(bestYIdx), depth + 1),
-      ];
-    }
-
-    return rowReadingOrder(region);
-  };
-
-  return xyCut(boxes, 0);
+  return orderRegions(boxes.map((box) => ({ box }))).map((region) => region.box);
 }
 
 /** Splits a wide text line so Devanagari matras & conjuncts are not horizontally squashed into `wmax`.

@@ -412,3 +412,117 @@ describe("pebble-lantern ocr.worker overlapped model loading", () => {
     }
   });
 });
+
+describe("finalizeDocumentOrder under worker deskew", () => {
+  it("keeps orderedLines and plainText in identical row-by-row order while unrotating returned boxes", async () => {
+    const { finalizeDocumentOrder } = await import("../ocr.worker");
+    const { unrotateBox } = await import("../detect");
+    const width = 800;
+    const height = 600;
+    const appliedDeskew = 8; // non-zero deskew angle where unrotating tilts right column upward
+
+    const mapBox = (box: [number, number, number, number]) =>
+      unrotateBox(box, width, height, appliedDeskew);
+    const mapLine = <T extends { box: [number, number, number, number]; recognitionBox?: [number, number, number, number] }>(
+      rawLine: T
+    ): T => ({
+      ...rawLine,
+      box: mapBox(rawLine.box),
+      recognitionBox: rawLine.recognitionBox ? mapBox(rawLine.recognitionBox) : undefined,
+    });
+
+    const mkLine = (text: string, box: [number, number, number, number]) => ({
+      box,
+      recognitionBox: box,
+      text,
+      confidence: 0.95,
+      ms: 5,
+    });
+
+    // Deskewed coordinates of a 3-row two-column Nepali form
+    const rawLines = [
+      mkLine("काठमाडौँ", [420, 152, 200, 34]),
+      mkLine("नाम :", [60, 100, 110, 20]),
+      mkLine("२०५०-०५-१२", [420, 212, 180, 34]),
+      mkLine("ठेगाना :", [60, 160, 110, 20]),
+      mkLine("राम बहादुर", [420, 92, 220, 34]),
+      mkLine("जन्म मिति :", [60, 220, 120, 20]),
+    ];
+    const docBlocks = rawLines.map((l) => ({ box: l.box, text: l.text }));
+
+    const { orderedLines, plainText } = finalizeDocumentOrder(rawLines, docBlocks, false, mapLine);
+
+    const expectedTexts = [
+      "नाम :",
+      "राम बहादुर",
+      "ठेगाना :",
+      "काठमाडौँ",
+      "जन्म मिति :",
+      "२०५०-०५-१२",
+    ];
+    expect(orderedLines.map((l) => l.text)).toEqual(expectedTexts);
+    expect(plainText).toBe(expectedTexts.join("\n\n"));
+
+    // Returned boxes must be mapped back to original image space via unrotateBox
+    const nameLine = orderedLines[0];
+    const rawNameBox: [number, number, number, number] = [60, 100, 110, 20];
+    expect(nameLine.box).toEqual(unrotateBox(rawNameBox, width, height, appliedDeskew));
+    expect(nameLine.box).not.toEqual(rawNameBox);
+    expect(nameLine.recognitionBox).toEqual(unrotateBox(rawNameBox, width, height, appliedDeskew));
+  });
+
+  it("preserves mixed non-table lines and table block ordering in deskewed coordinates", async () => {
+    const { finalizeDocumentOrder } = await import("../ocr.worker");
+    const { unrotateBox } = await import("../detect");
+    const width = 800;
+    const height = 600;
+    const appliedDeskew = -6;
+
+    const mapBox = (box: [number, number, number, number]) =>
+      unrotateBox(box, width, height, appliedDeskew);
+    const mapLine = <T extends { box: [number, number, number, number]; recognitionBox?: [number, number, number, number] }>(
+      rawLine: T
+    ): T => ({
+      ...rawLine,
+      box: mapBox(rawLine.box),
+      recognitionBox: rawLine.recognitionBox ? mapBox(rawLine.recognitionBox) : undefined,
+    });
+
+    const mkLine = (text: string, box: [number, number, number, number], isTableCell = false) => ({
+      box,
+      recognitionBox: box,
+      text,
+      confidence: 0.95,
+      ms: 5,
+      isTableCell,
+    });
+
+    const left1 = mkLine("Left 1", [20, 50, 200, 20]);
+    const left2 = mkLine("Left 2", [20, 110, 200, 20]);
+    const left3 = mkLine("Left 3", [20, 150, 200, 20]);
+    const rightHeading = mkLine("Right Heading", [340, 50, 200, 22]);
+    const tableCell = mkLine("Cell A", [350, 110, 80, 20], true);
+    const tableBox: [number, number, number, number] = [340, 100, 200, 80];
+
+    const rawLines = [tableCell, left2, rightHeading, left1, left3];
+    const docBlocks = [
+      { box: tableBox, text: "| Cell A |" },
+      { box: left2.box, text: left2.text },
+      { box: rightHeading.box, text: rightHeading.text },
+      { box: left1.box, text: left1.text },
+      { box: left3.box, text: left3.text },
+    ];
+
+    const { orderedLines, plainText } = finalizeDocumentOrder(rawLines, docBlocks, true, mapLine);
+
+    expect(orderedLines.map((l) => l.text)).toEqual([
+      "Left 1",
+      "Left 2",
+      "Left 3",
+      "Right Heading",
+      "Cell A",
+    ]);
+    expect(plainText).toBe(["Left 1", "Left 2", "Left 3", "Right Heading", "| Cell A |"].join("\n\n"));
+    expect(orderedLines[0].box).toEqual(unrotateBox(left1.box, width, height, appliedDeskew));
+  });
+});
