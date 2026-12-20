@@ -3,6 +3,7 @@ import {
   applySoftBlurBoost,
   estimateSkewAngle,
   flatten,
+  mergeBoxes,
   mergeRows,
   readingOrder,
   rotateGray,
@@ -379,5 +380,189 @@ describe("multi-column mergeRows & XY-cut readingOrder", () => {
 
     const ordered = readingOrder([right2, left2, right1, header, left1]);
     expect(ordered).toEqual([header, left1, left2, right1, right2]);
+  });
+});
+
+function referenceMergeBoxes(input: Box[]): Box[] {
+  const bx = input.map((b) => [...b] as Box);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    outer: for (let i = 0; i < bx.length; i++) {
+      for (let j = i + 1; j < bx.length; j++) {
+        const a = bx[i],
+          b = bx[j];
+        const oy = Math.min(a[1] + a[3], b[1] + b[3]) - Math.max(a[1], b[1]);
+        const gap = Math.max(a[0], b[0]) - Math.min(a[0] + a[2], b[0] + b[2]);
+        if (
+          oy > 0.6 * Math.min(a[3], b[3]) &&
+          gap < 0.9 * Math.max(a[3], b[3]) &&
+          Math.min(a[3], b[3]) > 0.55 * Math.max(a[3], b[3])
+        ) {
+          const x0 = Math.min(a[0], b[0]),
+            y0 = Math.min(a[1], b[1]);
+          const x1 = Math.max(a[0] + a[2], b[0] + b[2]),
+            y1 = Math.max(a[1] + a[3], b[1] + b[3]);
+          bx[i] = [x0, y0, x1 - x0, y1 - y0];
+          bx.splice(j, 1);
+          changed = true;
+          break outer;
+        }
+      }
+    }
+  }
+  return bx;
+}
+
+function referenceMergeRows(boxes: Box[], gapH = 2.2, ov = 0.4, dcy = 0.6, maxHeightRatio = 1.8): Box[] {
+  const rows: Box[][] = [];
+  for (const b of [...boxes].sort((a, c) => a[0] - c[0])) {
+    let placed = false;
+    const sorted = [...rows].sort((r1, r2) => {
+      const l1 = r1[r1.length - 1],
+        l2 = r2[r2.length - 1];
+      return (
+        Math.abs(l1[1] + l1[3] / 2 - (b[1] + b[3] / 2)) - Math.abs(l2[1] + l2[3] / 2 - (b[1] + b[3] / 2))
+      );
+    });
+    for (const r of sorted) {
+      const l = r[r.length - 1];
+      const minH = Math.min(l[3], b[3]);
+      const maxH = Math.max(l[3], b[3]);
+      const oy = Math.min(l[1] + l[3], b[1] + b[3]) - Math.max(l[1], b[1]);
+      const same =
+        minH > 0 &&
+        maxH / minH <= maxHeightRatio &&
+        oy > ov * minH &&
+        Math.abs(l[1] + l[3] / 2 - (b[1] + b[3] / 2)) < dcy * maxH &&
+        b[0] - (l[0] + l[2]) < gapH * maxH;
+      if (same) {
+        r.push([...b] as Box);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) rows.push([[...b] as Box]);
+  }
+  const out: Box[] = rows.map((r) => {
+    const x0 = Math.min(...r.map((b) => b[0])),
+      y0 = Math.min(...r.map((b) => b[1]));
+    const x1 = Math.max(...r.map((b) => b[0] + b[2])),
+      y1 = Math.max(...r.map((b) => b[1] + b[3]));
+    return [x0, y0, x1 - x0, y1 - y0];
+  });
+  out.sort((a, b) => a[1] + a[3] / 2 - (b[1] + b[3] / 2));
+  return out;
+}
+
+function canonicalSort(boxes: Box[]): Box[] {
+  return [...boxes].sort((a, b) => a[1] - b[1] || a[0] - b[0] || a[2] - b[2] || a[3] - b[3]);
+}
+
+function buildDensePage(lines: number, wordsPerLine: number): Box[] {
+  const boxes: Box[] = [];
+  for (let r = 0; r < lines; r++) {
+    const baseY = 20 + r * 36;
+    let x = 24;
+    for (let c = 0; c < wordsPerLine; c++) {
+      const w = 36 + ((r * 7 + c * 13) % 28);
+      const h = 20 + ((r + c) % 4);
+      const dy = ((r * 3 + c) % 3) - 1;
+      boxes.push([x, baseY + dy, w, h]);
+      x += w + 8 + ((r + c) % 6);
+    }
+  }
+  return boxes;
+}
+
+function buildTwoColumnForm(lines: number): Box[] {
+  const boxes: Box[] = [];
+  for (let r = 0; r < lines; r++) {
+    const y = 30 + r * 34;
+    boxes.push([20, y, 50, 20], [80, y + 1, 60, 20], [150, y, 45, 20]);
+    boxes.push([315, y, 55, 20], [380, y - 1, 65, 20], [455, y, 40, 20]);
+  }
+  return boxes;
+}
+
+describe("mergeBoxes & mergeRows equivalence and scaling", () => {
+  it("handles empty, single-box, and zero-height inputs without mutating caller data", () => {
+    expect(mergeBoxes([])).toEqual([]);
+    expect(mergeRows([])).toEqual([]);
+
+    const single: Box[] = [[10, 20, 30, 15]];
+    const mbOut = mergeBoxes(single);
+    const mrOut = mergeRows(single);
+    expect(mbOut).toEqual([[10, 20, 30, 15]]);
+    expect(mrOut).toEqual([[10, 20, 30, 15]]);
+    expect(mbOut[0]).not.toBe(single[0]);
+    expect(mrOut[0]).not.toBe(single[0]);
+
+    const zeroHeight: Box[] = [
+      [10, 20, 30, 0],
+      [42, 20, 30, 0],
+      [74, 20, 30, 18],
+      [100, 20, 30, 18],
+    ];
+    const snapshot = zeroHeight.map((b) => [...b]);
+    expect(canonicalSort(mergeBoxes(zeroHeight))).toEqual(canonicalSort(referenceMergeBoxes(zeroHeight)));
+    expect(mergeRows(zeroHeight)).toEqual(referenceMergeRows(zeroHeight));
+    expect(zeroHeight).toEqual(snapshot);
+  });
+
+  it("matches reference outputs on dense pages, two-column forms, transitive merges, and ties", () => {
+    const dense = buildDensePage(18, 10);
+    const denseSnapshot = dense.map((b) => [...b]);
+    expect(canonicalSort(mergeBoxes(dense))).toEqual(canonicalSort(referenceMergeBoxes(dense)));
+    expect(mergeRows(dense)).toEqual(referenceMergeRows(dense));
+    expect(dense).toEqual(denseSnapshot);
+
+    const twoCol = buildTwoColumnForm(16);
+    expect(canonicalSort(mergeBoxes(twoCol))).toEqual(canonicalSort(referenceMergeBoxes(twoCol)));
+    expect(mergeRows(twoCol)).toEqual(referenceMergeRows(twoCol));
+
+    const bridge: Box[] = [
+      [100, 10, 40, 20],
+      [0, 10, 40, 20],
+      [50, 10, 40, 20],
+    ];
+    expect(canonicalSort(mergeBoxes(bridge))).toEqual([[0, 10, 140, 20]]);
+
+    const multiPass: Box[] = [
+      [0, 10, 30, 20],
+      [100, 12, 30, 20],
+      [40, 14, 50, 20],
+      [140, 13, 35, 20],
+    ];
+    expect(canonicalSort(mergeBoxes(multiPass))).toEqual(canonicalSort(referenceMergeBoxes(multiPass)));
+
+    const tieBoxes: Box[] = [
+      [10, 95, 40, 20],
+      [15, 105, 40, 20],
+      [60, 100, 40, 20],
+    ];
+    expect(mergeRows(tieBoxes)).toEqual(referenceMergeRows(tieBoxes));
+  });
+
+  it("scales well below cubic baseline on 1,080 word boxes for mergeBoxes and mergeRows", () => {
+    const boxes = buildDensePage(60, 18); // 1,080 word boxes
+    expect(boxes).toHaveLength(1080);
+
+    // Warm up JIT before measuring
+    mergeBoxes(boxes);
+    mergeRows(boxes);
+
+    const t0 = performance.now();
+    const mergedBoxes = mergeBoxes(boxes);
+    const elapsedMergeBoxes = performance.now() - t0;
+
+    const t1 = performance.now();
+    const mergedRows = mergeRows(boxes);
+    const elapsedMergeRows = performance.now() - t1;
+
+    expect(mergedBoxes).toHaveLength(60);
+    expect(mergedRows).toHaveLength(60);
+    expect(elapsedMergeBoxes).toBeLessThan(80);
+    expect(elapsedMergeRows).toBeLessThan(80);
   });
 });

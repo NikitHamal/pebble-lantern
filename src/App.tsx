@@ -17,6 +17,7 @@ import {
   collectEntitiesFromFields,
   createHttpTranslationProvider,
   defaultOfflineTranslator,
+  isValidHttpUrl,
   normalizeTableCellOffline,
   translateTables,
   translateTextWithProtection,
@@ -212,6 +213,29 @@ async function renderPageToCanvas(
   }
 }
 
+const TRANSLATOR_ENABLED_STORAGE_KEY = "pebble-lantern:externalTranslatorEnabled";
+const TRANSLATOR_ENDPOINT_STORAGE_KEY = "pebble-lantern:externalTranslatorEndpoint";
+const TRANSLATOR_API_KEY_SESSION_KEY = "pebble-lantern:externalTranslatorApiKey";
+const EXTERNAL_TRANSLATION_DEBOUNCE_MS = 400;
+
+function readStorageItem(storage: Storage | undefined, key: string): string {
+  try {
+    return storage?.getItem(key) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeStorageItem(storage: Storage | undefined, key: string, value: string): void {
+  try {
+    if (!storage) return;
+    if (value) storage.setItem(key, value);
+    else storage.removeItem(key);
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
 export default function App() {
   const [packet, setPacket] = useState<PacketDoc[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -225,9 +249,16 @@ export default function App() {
 
   // Optional external translator configuration (disabled by default -> 100% offline, zero PII leaves browser).
   const [showTranslatorConfig, setShowTranslatorConfig] = useState(false);
-  const [externalEnabled, setExternalEnabled] = useState(false);
-  const [externalEndpoint, setExternalEndpoint] = useState("");
-  const [externalApiKey, setExternalApiKey] = useState("");
+  const [externalEnabled, setExternalEnabled] = useState<boolean>(() =>
+    readStorageItem(typeof window !== "undefined" ? window.localStorage : undefined, TRANSLATOR_ENABLED_STORAGE_KEY) ===
+    "true"
+  );
+  const [externalEndpoint, setExternalEndpoint] = useState<string>(() =>
+    readStorageItem(typeof window !== "undefined" ? window.localStorage : undefined, TRANSLATOR_ENDPOINT_STORAGE_KEY)
+  );
+  const [externalApiKey, setExternalApiKey] = useState<string>(() =>
+    readStorageItem(typeof window !== "undefined" ? window.sessionStorage : undefined, TRANSLATOR_API_KEY_SESSION_KEY)
+  );
   const [translatedText, setTranslatedText] = useState("");
   const [translationStatus, setTranslationStatus] = useState<{
     providerId: string;
@@ -237,15 +268,41 @@ export default function App() {
   }>({ providerId: defaultOfflineTranslator.id, usedFallback: false, loading: false });
   const [textViewMode, setTextViewMode] = useState<"translated" | "raw">("translated");
 
+  useEffect(() => {
+    writeStorageItem(
+      typeof window !== "undefined" ? window.localStorage : undefined,
+      TRANSLATOR_ENABLED_STORAGE_KEY,
+      externalEnabled ? "true" : ""
+    );
+  }, [externalEnabled]);
+
+  useEffect(() => {
+    writeStorageItem(
+      typeof window !== "undefined" ? window.localStorage : undefined,
+      TRANSLATOR_ENDPOINT_STORAGE_KEY,
+      externalEndpoint
+    );
+  }, [externalEndpoint]);
+
+  useEffect(() => {
+    writeStorageItem(
+      typeof window !== "undefined" ? window.sessionStorage : undefined,
+      TRANSLATOR_API_KEY_SESSION_KEY,
+      externalApiKey
+    );
+  }, [externalApiKey]);
+
+  const hasValidExternalEndpoint = isValidHttpUrl(externalEndpoint);
+
   const activeProvider: TranslationProvider = useMemo(() => {
-    if (externalEnabled && externalEndpoint.trim()) {
+    if (externalEnabled && hasValidExternalEndpoint) {
       return createHttpTranslationProvider({
         endpointUrl: externalEndpoint.trim(),
         apiKey: externalApiKey.trim() || undefined,
       });
     }
     return defaultOfflineTranslator;
-  }, [externalEnabled, externalEndpoint, externalApiKey]);
+  }, [externalEnabled, hasValidExternalEndpoint, externalEndpoint, externalApiKey]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const rawCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
@@ -710,6 +767,7 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
     const controller = new AbortController();
     if (!proseTextOut.trim()) {
       setTranslatedText("");
@@ -720,24 +778,35 @@ export default function App() {
       };
     }
 
-    setTranslationStatus((prev) => ({ ...prev, loading: true }));
-    const entities = collectEntitiesFromFields(activeFields);
-    translateTextWithProtection(proseTextOut, activeProvider, {
-      entities,
-      signal: controller.signal,
-    }).then((res) => {
+    const runTranslation = () => {
       if (cancelled) return;
-      setTranslatedText(res.text);
-      setTranslationStatus({
-        providerId: res.providerId,
-        usedFallback: res.usedFallback,
-        error: res.error,
-        loading: false,
+      setTranslationStatus((prev) => ({ ...prev, loading: true }));
+      const entities = collectEntitiesFromFields(activeFields);
+      translateTextWithProtection(proseTextOut, activeProvider, {
+        entities,
+        signal: controller.signal,
+      }).then((res) => {
+        if (cancelled || controller.signal.aborted) return;
+        setTranslatedText(res.text);
+        setTranslationStatus({
+          providerId: res.providerId,
+          usedFallback: res.usedFallback,
+          error: res.error,
+          loading: false,
+        });
       });
-    });
+    };
+
+    if (activeProvider.isOffline) {
+      runTranslation();
+    } else {
+      setTranslationStatus((prev) => ({ ...prev, loading: true }));
+      timerId = setTimeout(runTranslation, EXTERNAL_TRANSLATION_DEBOUNCE_MS);
+    }
 
     return () => {
       cancelled = true;
+      if (timerId !== null) clearTimeout(timerId);
       controller.abort();
     };
   }, [proseTextOut, activeFields, activeProvider]);
@@ -745,57 +814,68 @@ export default function App() {
   useEffect(() => {
     if (!tablesTranslationKey || !activeDoc || !activePageCache || !activeTables.length) return;
     let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
     const controller = new AbortController();
     const targetDocId = activeDoc.id;
     const targetPage = activeDoc.currentPage;
     const snapshotTables = activeTables;
     const entities = collectEntitiesFromFields(activeFields);
 
-    translateTables(snapshotTables, activeProvider, {
-      entities,
-      district: activeDistrictContext,
-      signal: controller.signal,
-    }).then((res) => {
+    const runTableTranslation = () => {
       if (cancelled) return;
-      updateDoc(targetDocId, (d) => {
-        const pg = d.pages[targetPage];
-        if (!pg || pg.tables.length !== res.tables.length) return d;
-        let changed = false;
-        const mergedTables = pg.tables.map((curTbl, ti) => {
-          const translatedTbl = res.tables[ti];
-          if (!translatedTbl) return curTbl;
-          let tableChanged = false;
-          const curCells = ensureTableCells(curTbl);
-          const nextCells = curCells.map((cell) => {
-            if (cell.englishOverridden) return cell;
-            const match = translatedTbl.cells.find(
-              (tc) => tc.row === cell.row && tc.col === cell.col && tc.text === cell.text
-            );
-            if (!match || match.english === undefined || match.english === cell.english) {
-              return cell;
-            }
-            tableChanged = true;
-            changed = true;
-            return { ...cell, english: match.english };
+      translateTables(snapshotTables, activeProvider, {
+        entities,
+        district: activeDistrictContext,
+        signal: controller.signal,
+      }).then((res) => {
+        if (cancelled || controller.signal.aborted) return;
+        updateDoc(targetDocId, (d) => {
+          const pg = d.pages[targetPage];
+          if (!pg || pg.tables.length !== res.tables.length) return d;
+          let changed = false;
+          const mergedTables = pg.tables.map((curTbl, ti) => {
+            const translatedTbl = res.tables[ti];
+            if (!translatedTbl) return curTbl;
+            let tableChanged = false;
+            const curCells = ensureTableCells(curTbl);
+            const nextCells = curCells.map((cell) => {
+              if (cell.englishOverridden) return cell;
+              const match = translatedTbl.cells.find(
+                (tc) => tc.row === cell.row && tc.col === cell.col && tc.text === cell.text
+              );
+              if (!match || match.english === undefined || match.english === cell.english) {
+                return cell;
+              }
+              tableChanged = true;
+              changed = true;
+              return { ...cell, english: match.english };
+            });
+            return tableChanged ? rebuildTableDerived({ ...curTbl, cells: nextCells }) : curTbl;
           });
-          return tableChanged ? rebuildTableDerived({ ...curTbl, cells: nextCells }) : curTbl;
-        });
-        if (!changed) return d;
-        return {
-          ...d,
-          pages: {
-            ...d.pages,
-            [targetPage]: {
-              ...pg,
-              tables: mergedTables,
+          if (!changed) return d;
+          return {
+            ...d,
+            pages: {
+              ...d.pages,
+              [targetPage]: {
+                ...pg,
+                tables: mergedTables,
+              },
             },
-          },
-        };
+          };
+        });
       });
-    });
+    };
+
+    if (activeProvider.isOffline) {
+      runTableTranslation();
+    } else {
+      timerId = setTimeout(runTableTranslation, EXTERNAL_TRANSLATION_DEBOUNCE_MS);
+    }
 
     return () => {
       cancelled = true;
+      if (timerId !== null) clearTimeout(timerId);
       controller.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1141,10 +1221,12 @@ export default function App() {
                   <span>Enable optional external prose translator (entity-locked)</span>
                 </label>
                 <span className="text-[11px] text-[#5C6370]">
-                  {externalEnabled && externalEndpoint.trim()
+                  {externalEnabled && hasValidExternalEndpoint
                     ? translationStatus.usedFallback
                       ? `Fallback to offline glossary (${translationStatus.error || "provider error"})`
                       : "Snapped places, names, B.S. dates & NPR amounts are locked before sending"
+                    : externalEnabled && externalEndpoint.trim()
+                    ? "Enter a complete http:// or https:// URL (offline glossary active)"
                     : "100% offline · No document text leaves your browser"}
                 </span>
               </div>

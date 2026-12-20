@@ -10,6 +10,7 @@ import {
   bsToAd,
   convertNepalArea,
   formatBsDateWithAd,
+  isLikelyBsDate,
   neDigitsToAscii,
   parseBsDate,
 } from "./nepaliGazetteer";
@@ -50,6 +51,66 @@ interface LockedSpan {
   replacement: string;
 }
 
+const DEVA_CHAR_START = /^[\u0900-\u0963\u0966-\u097F]/;
+const DEVA_CHAR_END = /[\u0900-\u0963\u0966-\u097F]$/;
+const ASCII_WORD_START = /^[A-Za-z0-9_]/;
+const ASCII_WORD_END = /[A-Za-z0-9_]$/;
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildEntityBoundaryRegex(src: string): RegExp {
+  const prefix = DEVA_CHAR_START.test(src)
+    ? "(?<![\\u0900-\\u0963\\u0966-\\u097F])"
+    : ASCII_WORD_START.test(src)
+    ? "(?<![A-Za-z0-9_])"
+    : "";
+  const suffix = DEVA_CHAR_END.test(src)
+    ? "(?![\\u0900-\\u0963\\u0966-\\u097F])"
+    : ASCII_WORD_END.test(src)
+    ? "(?![A-Za-z0-9_])"
+    : "";
+  return new RegExp(`${prefix}${escapeRegExp(src)}${suffix}`, "g");
+}
+
+/** Extracts the local clause around a date match on the same line for calendar disambiguation. */
+function getDateLocalContext(text: string, matchIndex: number, matchLength: number): string {
+  const lineStart = text.lastIndexOf("\n", matchIndex - 1) + 1;
+  const rawLineEnd = text.indexOf("\n", matchIndex + matchLength);
+  const lineEnd = rawLineEnd === -1 ? text.length : rawLineEnd;
+
+  const before = text.slice(lineStart, matchIndex);
+  const lastClauseBreak = Math.max(
+    before.lastIndexOf(","),
+    before.lastIndexOf(";"),
+    before.lastIndexOf("/"),
+    before.lastIndexOf("|")
+  );
+  const prefix = lastClauseBreak >= 0 ? before.slice(lastClauseBreak + 1) : before.slice(-40);
+
+  const after = text.slice(matchIndex + matchLength, lineEnd);
+  const nextClauseBreak = after.search(/[,;/|]/);
+  const suffix = (nextClauseBreak >= 0 ? after.slice(0, nextClauseBreak) : after).slice(0, 20);
+
+  return `${prefix} ${suffix}`.trim();
+}
+
+/** Validates that a user-configured external translation endpoint is a complete http(s) URL. */
+export function isValidHttpUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    const host = url.hostname;
+    if (!host || host.endsWith(".")) return false;
+    return host === "localhost" || host.includes(".") || url.port.length > 0 || host.startsWith("[");
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Automatically detects B.S. dates and NPR amounts in free-form text and combines them
  * with caller-supplied snapped entities, replacing each occurrence with a stable placeholder token.
@@ -75,14 +136,21 @@ export function protectEntities(
   for (const ent of sortedEntities) {
     const src = ent.source.trim();
     if (!maskedText.includes(src)) continue;
+    const pattern = buildEntityBoundaryRegex(src);
+    if (!pattern.test(maskedText)) continue;
+    pattern.lastIndex = 0;
     const token = lockValue(ent.replacement.trim());
-    maskedText = maskedText.split(src).join(token);
+    maskedText = maskedText.replace(pattern, () => token);
   }
 
-  // 2. Lock inline B.S. dates (e.g. "२०८१-०९-१५" or "2081/09/15") if not already locked.
+  // 2. Lock inline B.S. dates (e.g. "२०८१-०९-१५" or "2081/09/15") while preserving Gregorian A.D. dates.
   maskedText = maskedText.replace(
     /(?:२०|१९|20|19)[०-९0-9]{2}[-/.][०-९0-9]{1,2}[-/.][०-९0-9]{1,2}/g,
-    (match) => {
+    (match, offset: number, fullStr: string) => {
+      const localContext = getDateLocalContext(fullStr, offset, match.length);
+      if (!isLikelyBsDate(match, localContext)) {
+        return match;
+      }
       const ad = bsToAd(match);
       const formatted = ad ? `${neDigitsToAscii(match)} B.S. (${ad})` : neDigitsToAscii(match);
       return lockValue(formatted);
@@ -196,7 +264,9 @@ export function createHttpTranslationProvider(config: HttpTranslatorConfig): Tra
     name: config.name?.trim() || "Custom Translation Endpoint",
     isOffline: false,
     async translate(text: string, options?: TranslationOptions): Promise<string> {
-      if (!endpoint) throw new Error("Translation endpoint URL is empty.");
+      if (!isValidHttpUrl(endpoint)) {
+        throw new Error("Translation endpoint URL must be a valid http(s) URL.");
+      }
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (config.apiKey?.trim()) {
         headers.Authorization = `Bearer ${config.apiKey.trim()}`;
@@ -263,6 +333,14 @@ export async function translateTextWithProtection(
       usedFallback: false,
     };
   } catch (err: unknown) {
+    if (options?.signal?.aborted) {
+      return {
+        text: "",
+        providerId: provider.id,
+        usedFallback: false,
+        error: "Aborted",
+      };
+    }
     const fallbackText = await defaultOfflineTranslator.translate(text, options);
     return {
       text: fallbackText,
@@ -310,7 +388,7 @@ function tryNormalizeDeterministicCell(
   if (!trimmed) return "";
 
   // 1. Standalone B.S. date -> B.S. (A.D.)
-  if (BS_DATE_CELL_RE.test(trimmed)) {
+  if (BS_DATE_CELL_RE.test(trimmed) && isLikelyBsDate(trimmed, context?.header)) {
     const parsed = parseBsDate(trimmed);
     const ad = parsed ? bsToAd(trimmed) : "";
     return formatBsDateWithAd(trimmed, ad);
@@ -426,6 +504,14 @@ export async function translateTable(
     } else {
       const batchedInput = pendingTexts.join(TABLE_CELL_BATCH_DELIMITER);
       const res = await translateTextWithProtection(batchedInput, provider, options);
+      if (options?.signal?.aborted) {
+        return {
+          table,
+          providerId: res.providerId,
+          usedFallback: false,
+          error: "Aborted",
+        };
+      }
       providerId = res.providerId;
       usedFallback = res.usedFallback;
       error = res.error;
