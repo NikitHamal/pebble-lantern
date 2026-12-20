@@ -13,6 +13,7 @@ import {
   dbInputSize,
   estimateRgbaSkew,
   flatten,
+  mergeBoxes,
   mergeRows,
   readingOrder,
   resizeRegion,
@@ -500,11 +501,50 @@ async function getDetector(baseUrl: string, jobId: number): Promise<ort.Inferenc
 const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
 
-function rgbaToDbTensor(rgba: Uint8ClampedArray, W: number, H: number, nw: number, nh: number): Float32Array {
+export function rgbaToDbTensor(rgba: Uint8ClampedArray, W: number, H: number, nw: number, nh: number): Float32Array {
   const out = new Float32Array(3 * nh * nw);
   const sx = W / nw;
   const sy = H / nh;
   const plane = nh * nw;
+  if (W > nw || H > nh) {
+    for (let y = 0; y < nh; y++) {
+      const ya = y * sy;
+      const yb = ya + sy;
+      const iy0 = Math.max(0, Math.min(H - 1, Math.floor(ya)));
+      const iy1 = Math.min(H, Math.max(iy0 + 1, Math.ceil(yb)));
+      for (let x = 0; x < nw; x++) {
+        const xa = x * sx;
+        const xb = xa + sx;
+        const ix0 = Math.max(0, Math.min(W - 1, Math.floor(xa)));
+        const ix1 = Math.min(W, Math.max(ix0 + 1, Math.ceil(xb)));
+        let sr = 0;
+        let sg = 0;
+        let sb = 0;
+        let wsum = 0;
+        for (let yy = iy0; yy < iy1; yy++) {
+          const wy = (yb < yy + 1 ? yb : yy + 1) - (ya > yy ? ya : yy);
+          if (wy <= 0) continue;
+          const row = yy * W;
+          for (let xx = ix0; xx < ix1; xx++) {
+            const wx = (xb < xx + 1 ? xb : xx + 1) - (xa > xx ? xa : xx);
+            if (wx <= 0) continue;
+            const w = wx * wy;
+            const off = (row + xx) * 4;
+            sr += rgba[off] * w;
+            sg += rgba[off + 1] * w;
+            sb += rgba[off + 2] * w;
+            wsum += w;
+          }
+        }
+        const inv = wsum > 0 ? 1 / (wsum * 255) : 0;
+        const idx = y * nw + x;
+        out[idx] = (sb * inv - MEAN[0]) / STD[0];
+        out[plane + idx] = (sg * inv - MEAN[1]) / STD[1];
+        out[2 * plane + idx] = (sr * inv - MEAN[2]) / STD[2];
+      }
+    }
+    return out;
+  }
   for (let y = 0; y < nh; y++) {
     const fy = Math.min(H - 1, Math.max(0, (y + 0.5) * sy - 0.5));
     const y0 = fy | 0;
@@ -544,6 +584,40 @@ export function grayToDbTensor(gray: ArrayLike<number>, W: number, H: number, nw
   const sx = W / nw;
   const sy = H / nh;
   const plane = nh * nw;
+  if (W > nw || H > nh) {
+    for (let y = 0; y < nh; y++) {
+      const ya = y * sy;
+      const yb = ya + sy;
+      const iy0 = Math.max(0, Math.min(H - 1, Math.floor(ya)));
+      const iy1 = Math.min(H, Math.max(iy0 + 1, Math.ceil(yb)));
+      for (let x = 0; x < nw; x++) {
+        const xa = x * sx;
+        const xb = xa + sx;
+        const ix0 = Math.max(0, Math.min(W - 1, Math.floor(xa)));
+        const ix1 = Math.min(W, Math.max(ix0 + 1, Math.ceil(xb)));
+        let s = 0;
+        let wsum = 0;
+        for (let yy = iy0; yy < iy1; yy++) {
+          const wy = (yb < yy + 1 ? yb : yy + 1) - (ya > yy ? ya : yy);
+          if (wy <= 0) continue;
+          const row = yy * W;
+          for (let xx = ix0; xx < ix1; xx++) {
+            const wx = (xb < xx + 1 ? xb : xx + 1) - (xa > xx ? xa : xx);
+            if (wx <= 0) continue;
+            const w = wx * wy;
+            s += gray[row + xx] * w;
+            wsum += w;
+          }
+        }
+        const v = wsum > 0 ? s / (wsum * 255) : 0;
+        const idx = y * nw + x;
+        out[idx] = (v - MEAN[0]) / STD[0];
+        out[plane + idx] = (v - MEAN[1]) / STD[1];
+        out[2 * plane + idx] = (v - MEAN[2]) / STD[2];
+      }
+    }
+    return out;
+  }
   for (let y = 0; y < nh; y++) {
     const fy = Math.min(H - 1, Math.max(0, (y + 0.5) * sy - 0.5));
     const y0 = fy | 0;
@@ -576,6 +650,37 @@ export function grayToDbTensor(gray: ArrayLike<number>, W: number, H: number, nw
     }
   }
   return out;
+}
+
+/** Clips overlapping DBNet boxes to a table cell's interior as fallback crops when cell ink extraction returns empty. */
+export function collectCellFallbackCrops(cellBox: Box, tableDbBoxes: readonly Box[]): Box[] {
+  const [cx, cy, cw, ch] = cellBox;
+  const ix0 = cx + 1;
+  const iy0 = cy + 1;
+  const ix1 = cx + cw - 1;
+  const iy1 = cy + ch - 1;
+  if (ix1 - ix0 < 6 || iy1 - iy0 < 6) return [];
+
+  const matched: Box[] = [];
+  for (const box of tableDbBoxes) {
+    const [bx, by, bw, bh] = box;
+    if (bw <= 0 || bh <= 0) continue;
+    const ox0 = Math.max(ix0, bx);
+    const oy0 = Math.max(iy0, by);
+    const ox1 = Math.min(ix1, bx + bw);
+    const oy1 = Math.min(iy1, by + bh);
+    const ow = ox1 - ox0;
+    const oh = oy1 - oy0;
+    if (ow < 6 || oh < 6) continue;
+    const bcx = bx + bw / 2;
+    const bcy = by + bh / 2;
+    const centerInside = bcx >= cx && bcx <= cx + cw && bcy >= cy && bcy <= cy + ch;
+    const overlapRatio = (ow * oh) / (bw * bh);
+    if (!centerInside && overlapRatio < 0.4) continue;
+    matched.push([ox0, oy0, ow, oh]);
+  }
+  if (matched.length <= 1) return matched;
+  return readingOrder(mergeBoxes(matched));
 }
 
 export async function detectBoxes(
@@ -1212,8 +1317,17 @@ if (typeof self !== "undefined") {
         let boxes = await detectBoxes(det, cleanGray, workW, workH);
         if (latestJobId !== jobId) return;
 
+        let tableDbBoxes: Box[] = [];
         if (detectedTables.length) {
-          boxes = boxes.filter((b) => !boxInsideTables(b, detectedTables));
+          const proseBoxes: Box[] = [];
+          for (const b of boxes) {
+            if (boxInsideTables(b, detectedTables)) {
+              tableDbBoxes.push(b);
+            } else {
+              proseBoxes.push(b);
+            }
+          }
+          boxes = proseBoxes;
         }
 
         let linePadding: CropPadding = UNPADDED_CROP;
@@ -1281,15 +1395,27 @@ if (typeof self !== "undefined") {
 
           for (const cell of tbl.cells) {
             const startIdx = cellCropInputs.length;
-            for (let ci = 0; ci < cell.cropBoxes.length; ci++) {
-              const crop = cell.cropBoxes[ci];
-              const clampedY = Boolean(cell.cropClampedY[ci]);
-              cellCropInputs.push({
-                box: crop,
-                isTableCell: true,
-                padding: { prePaddedX: true, prePaddedY: !clampedY },
-                bounds: cell.cellBox,
-              });
+            if (cell.cropBoxes.length > 0) {
+              for (let ci = 0; ci < cell.cropBoxes.length; ci++) {
+                const crop = cell.cropBoxes[ci];
+                const clampedY = Boolean(cell.cropClampedY[ci]);
+                cellCropInputs.push({
+                  box: crop,
+                  isTableCell: true,
+                  padding: { prePaddedX: true, prePaddedY: !clampedY },
+                  bounds: cell.cellBox,
+                });
+              }
+            } else if (tableDbBoxes.length > 0) {
+              const fallbackCrops = collectCellFallbackCrops(cell.cellBox, tableDbBoxes);
+              for (const crop of fallbackCrops) {
+                cellCropInputs.push({
+                  box: crop,
+                  isTableCell: true,
+                  padding: UNPADDED_CROP,
+                  bounds: cell.cellBox,
+                });
+              }
             }
             cellCropRanges.push([startIdx, cellCropInputs.length]);
           }

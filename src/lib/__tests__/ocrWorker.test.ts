@@ -881,6 +881,201 @@ describe("DBNet grayscale input (grayToDbTensor, detectBoxes, and cleanGray work
     expect(gridPx.c0).toBeCloseTo(gridPx.c1, 4);
     expect(gridPx.c0).toBeCloseTo(gridPx.c2, 4);
   });
+
+  it("preserves a 1px dark stroke across a ~1.88x downscale in grayToDbTensor and rgbaToDbTensor without dropping it between bilinear sample points", async () => {
+    const { grayToDbTensor, rgbaToDbTensor } = await import("../ocr.worker");
+    // Exact A4 horizontal downscale ratio: 1681 -> 896 (~1.876x)
+    const W = 1681;
+    const H = 64;
+    const nw = 896;
+    const nh = 34;
+
+    // Test multiple 1px stroke column positions, including x=7 where 2x2 bilinear sample centers (6.066 and 7.942)
+    // almost completely miss pixel 7 (<7% contrast), whereas area-averaging integrates the full stroke width.
+    for (const strokeX of [7, 15, 42, 840]) {
+      const gray = new Uint8Array(W * H).fill(255);
+      const rgba = new Uint8ClampedArray(W * H * 4).fill(255);
+      for (let y = 0; y < H; y++) {
+        gray[y * W + strokeX] = 0;
+        const off = (y * W + strokeX) * 4;
+        rgba[off] = 0;
+        rgba[off + 1] = 0;
+        rgba[off + 2] = 0;
+      }
+
+      const grayTensor = grayToDbTensor(gray, W, H, nw, nh);
+      const rgbaTensor = rgbaToDbTensor(rgba, W, H, nw, nh);
+      const midY = Math.floor(nh / 2);
+
+      let minGrayVal = 1;
+      let minRgbaVal = 1;
+      let integratedDarkness = 0;
+      const expectedOutX = Math.floor((strokeX / W) * nw);
+      const scanX0 = Math.max(0, expectedOutX - 2);
+      const scanX1 = Math.min(nw - 1, expectedOutX + 2);
+      for (let x = scanX0; x <= scanX1; x++) {
+        const gDecoded = decodeChannelGray(grayTensor, nh, nw, x, midY);
+        const rDecoded = decodeChannelGray(rgbaTensor, nh, nw, x, midY);
+        minGrayVal = Math.min(minGrayVal, gDecoded.c0);
+        minRgbaVal = Math.min(minRgbaVal, rDecoded.c0);
+        integratedDarkness += 1 - gDecoded.c0;
+        expect(gDecoded.c0).toBeCloseTo(rDecoded.c0, 5);
+        expect(gDecoded.c0).toBeCloseTo(gDecoded.c1, 5);
+        expect(gDecoded.c0).toBeCloseTo(gDecoded.c2, 5);
+      }
+
+      // Peak darkness must stay strong (>= 0.25, i.e. decoded <= 0.75, vs <0.07 under bilinear at x=7)
+      expect(minGrayVal).toBeLessThan(0.75);
+      expect(minRgbaVal).toBeLessThan(0.75);
+      // Total integrated darkness across output columns equals 1 / (W / nw) = nw / W ≈ 0.533
+      expect(integratedDarkness).toBeCloseTo(nw / W, 2);
+    }
+  });
+});
+
+describe("pebble-lantern ocr.worker table empty-cell DBNet fallback routing", () => {
+  it("clips overlapping DBNet boxes to cell interior and rejects adjacent-cell border slivers", async () => {
+    const { collectCellFallbackCrops } = await import("../ocr.worker");
+    const cellBox: [number, number, number, number] = [100, 100, 120, 40];
+
+    // Box overhanging left and top borders slightly, center inside cell -> clipped to interior [101..219, 101..139]
+    const overhanging: [number, number, number, number] = [96, 98, 60, 22];
+    // Adjacent cell box whose unclipped bottom touches 4px into this cell -> rejected
+    const adjacentSliver: [number, number, number, number] = [110, 82, 50, 22];
+    // Completely outside box -> rejected
+    const outside: [number, number, number, number] = [300, 110, 40, 18];
+
+    const fallback = collectCellFallbackCrops(cellBox, [overhanging, adjacentSliver, outside]);
+    expect(fallback).toEqual([[101, 101, 55, 19]]);
+  });
+
+  it("attaches clipped DBNet fallback box to an empty table cell and does not emit it as duplicate prose", async () => {
+    const { cachesApi } = makeFakeCaches();
+    vi.stubGlobal("caches", cachesApi);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("det.onnx")) return new Response(DEFAULT_DET_BYTES);
+        if (url.endsWith("glyph-core.int8.onnx")) return new Response(DEFAULT_MODEL_BYTES);
+        return new Response(CHARSET_JSON);
+      })
+    );
+
+    const W = 360;
+    const H = 260;
+    const rgba = new Uint8ClampedArray(W * H * 4).fill(255);
+    const paintRect = (x0: number, y0: number, x1: number, y1: number, val = 25) => {
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const idx = (y * W + x) * 4;
+          rgba[idx] = val;
+          rgba[idx + 1] = val;
+          rgba[idx + 2] = val;
+        }
+      }
+    };
+
+    // Prose line above the table: y=18..34, x=40..180
+    paintRect(40, 18, 180, 34, 25);
+
+    // 2x2 bordered table: x=[40, 200, 320], y=[80, 150, 220]
+    // All cells intentionally left blank in pixel luminance so extractCellLineCrops returns empty cropBoxes for Row 0 Col 1,
+    // while Row 0 Col 0 has normal dark ink.
+    const ys = [80, 150, 220];
+    const xs = [40, 200, 320];
+    for (const y of ys) paintRect(xs[0], y, xs[2], y, 25);
+    for (const x of xs) paintRect(x, ys[0], x, ys[2], 25);
+    // Row 0, Col 0: normal dark ink
+    paintRect(70, 105, 150, 122, 25);
+
+    // DBNet detector returns two boxes:
+    // 1. Prose box above table: x=40..180, y=18..34
+    // 2. Fallback box inside empty table cell (Row 0, Col 1: x=200..320, y=80..150), slightly overhanging x=196..290, y=104..124
+    const detSession = {
+      inputNames: ["x"],
+      outputNames: ["prob"],
+      run: vi.fn(async (feeds: Record<string, { dims: number[] }>) => {
+        const [, , nh, nw] = feeds.x.dims;
+        const prob = new Float32Array(nh * nw);
+        const paintProb = (ox0: number, oy0: number, ox1: number, oy1: number) => {
+          const x0 = Math.floor((ox0 / W) * nw);
+          const x1 = Math.ceil((ox1 / W) * nw);
+          const y0 = Math.floor((oy0 / H) * nh);
+          const y1 = Math.ceil((oy1 / H) * nh);
+          for (let y = y0; y < y1; y++) {
+            for (let x = x0; x < x1; x++) prob[y * nw + x] = 0.92;
+          }
+        };
+        paintProb(50, 22, 170, 30);
+        paintProb(204, 108, 286, 120);
+        return { prob: { dims: [1, 1, nh, nw], data: prob } };
+      }),
+    };
+
+    // Recognition session returns distinct classes: first call (prose) -> 'a', second call (table cells: R0C0 + fallback R0C1) -> 'b'
+    let recPass = 0;
+    const recSession = {
+      inputNames: ["input"],
+      outputNames: ["output"],
+      run: vi.fn(async (feeds: Record<string, { dims: number[] }>) => {
+        recPass++;
+        const B = feeds.input.dims[0];
+        const data = new Float32Array(B * 2 * 4);
+        const cls = recPass === 1 ? 1 : 2; // 1='a' for prose, 2='b' for table cells
+        for (let b = 0; b < B; b++) {
+          const t0 = [-5, -5, -5, -5];
+          t0[cls] = 5;
+          data.set([...t0, 5, -5, -5, -5], b * 8);
+        }
+        return { output: { dims: [B, 2, 4], data } };
+      }),
+    };
+
+    createSessionImpl = async (buffer) =>
+      new Uint8Array(buffer)[0] === 2 ? detSession : recSession;
+
+    const { posted, dispatch } = await loadWorker();
+    await dispatch({
+      type: "run",
+      jobId: 1,
+      baseUrl: "https://example.test/",
+      rgba: rgba.buffer,
+      width: W,
+      height: H,
+      mode: "notebook",
+      options: { deskew: false, denoise: false },
+    });
+
+    const done = posted.find((m) => m.type === "done") as {
+      lines: Array<{ box: [number, number, number, number]; text: string; isTableCell?: boolean }>;
+      tables: Array<{ grid: string[][]; cells: Array<{ row: number; col: number; text: string }> }>;
+      proseText?: string;
+    };
+    expect(done).toBeDefined();
+    expect(done.tables).toHaveLength(1);
+
+    // Row 0 Col 0 (ink crop) and Row 0 Col 1 (empty cropBoxes -> DBNet fallback) both recognized in table grid
+    expect(done.tables[0].grid[0][0]).toBe("b");
+    expect(done.tables[0].grid[0][1]).toBe("b");
+    // Truly empty Row 1 cells stay empty
+    expect(done.tables[0].grid[1][0]).toBe("");
+    expect(done.tables[0].grid[1][1]).toBe("");
+
+    // Prose lines must contain ONLY the non-table prose line ('a'), never the table-interior DBNet box
+    const proseLines = done.lines.filter((l) => !l.isTableCell);
+    const tableLines = done.lines.filter((l) => l.isTableCell);
+    expect(proseLines).toHaveLength(1);
+    expect(proseLines[0].text).toBe("a");
+    expect(tableLines).toHaveLength(2);
+
+    // Fallback crop in Row 0 Col 1 must be clipped strictly within its cell interior [200..320, 80..150]
+    const fallbackLine = tableLines.find((l) => l.box[0] >= 200);
+    expect(fallbackLine).toBeDefined();
+    expect(fallbackLine!.box[0]).toBeGreaterThanOrEqual(201);
+    expect(fallbackLine!.box[1]).toBeGreaterThanOrEqual(81);
+    expect(fallbackLine!.box[0] + fallbackLine!.box[2]).toBeLessThanOrEqual(319);
+    expect(fallbackLine!.box[1] + fallbackLine!.box[3]).toBeLessThanOrEqual(149);
+  });
 });
 
 describe("pebble-lantern ocr.worker vertical-margin retry gating", () => {
