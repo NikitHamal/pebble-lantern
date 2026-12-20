@@ -1,18 +1,8 @@
 import React from "react";
 import { RotateCcw } from "lucide-react";
 import type { ExtractedField } from "../lib/docParsers";
-import {
-  bsToAd,
-  convertNepalArea,
-  neDigitsToAscii,
-  NEPAL_DISTRICTS,
-  nprToWords,
-  parseBsDate,
-  snapDistrict,
-  snapMunicipality,
-  snapPersonName,
-  transliterateDeva,
-} from "../lib/nepaliGazetteer";
+import { NEPAL_DISTRICTS } from "../lib/nepaliGazetteer";
+import { getDistrictContextForField, normalizeFieldValue } from "../lib/fieldNormalizer";
 
 interface FieldEditorProps {
   fields: ExtractedField[];
@@ -28,72 +18,28 @@ const GROUP_LABELS: Record<ExtractedField["group"], string> = {
   office: "Authority",
 };
 
-function toCleanEnglish(val: string): string {
-  const ascii = neDigitsToAscii(val)
-    .replace(/उ\.?\s*म\.?\s*न\.?\s*पा\.?/g, "Sub-Metropolitan")
-    .replace(/म\.?\s*न\.?\s*पा\.?/g, "Metropolitan")
-    .replace(/न\.?\s*पा\.?/g, "Municipality")
-    .replace(/गा\.?\s*[बव]ि\.?\s*स\.?/g, "V.D.C.")
-    .replace(/गा\.?\s*पा\.?/g, "Rural Municipality")
-    .replace(/[बव]डा\s*नं?\.?/g, "Ward No.")
-    .replace(/जिल्ला/g, "District");
-  return /[\u0900-\u097F]/.test(ascii) ? transliterateDeva(ascii) : ascii;
-}
-
 export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField }) => {
   const groups = Array.from(new Set(fields.map((f) => f.group)));
 
-  const handleNepaliEdit = (f: ExtractedField, val: string) => {
+  const handleNepaliEdit = (f: ExtractedField, val: string, isRevert = false) => {
     const initialRawOcr = f.initialRawOcr ?? f.rawOcr ?? f.nepali;
-    const patch: Partial<ExtractedField> = {
-      nepali: val,
-      snapped: false,
-      userEdited: true,
-      ...(initialRawOcr ? { initialRawOcr } : {}),
-    };
-    if (f.key === "district" || f.key === "birthDistrict") {
-      const s = snapDistrict(val);
-      patch.english = s.english || toCleanEnglish(val);
-      patch.badge = s.meta;
-    } else if (f.key === "municipality" || f.key === "birthMunicipality") {
-      const distKey = f.key === "birthMunicipality" ? "birthDistrict" : "district";
-      const distField = fields.find((x) => x.key === distKey);
-      const s = snapMunicipality(val, distField?.english || distField?.nepali);
-      patch.english = s.english || toCleanEnglish(val);
-    } else if (
-      ["fullName", "fatherName", "motherName", "spouseName", "issuingOfficer", "ownerName", "taxpayerName", "applicantName"].includes(f.key)
-    ) {
-      const s = snapPersonName(val);
-      patch.english = s.english || toCleanEnglish(val);
-    } else if (["dateOfBirth", "issueDate", "paymentDate"].includes(f.key)) {
-      const parsed = parseBsDate(val);
-      const ad = parsed ? bsToAd(val) : "";
-      patch.english = parsed && ad
-        ? `${parsed.formatted} (${ad})`
-        : parsed
-        ? parsed.formatted
-        : toCleanEnglish(val);
-      patch.badge = ad ? "B.S. → A.D." : undefined;
-    } else if (f.key === "area") {
-      const distField = fields.find((x) => x.key === "district");
-      const conv = convertNepalArea(val, distField ? { district: distField.english || distField.nepali } : undefined);
-      patch.english = conv ? `${neDigitsToAscii(val)} (${conv})` : toCleanEnglish(val);
-    } else if (f.key === "totalPaid") {
-      patch.english = val ? `NPR ${neDigitsToAscii(val)}` : "";
-      const w = nprToWords(val);
-      if (w) onChangeField("amountWords", { english: w });
-    } else if (
-      ["citizenshipNo", "fatherCitizenshipNo", "wardNo", "birthWardNo", "sheetNo", "kittaNo", "receiptNo", "fiscalYear", "refNo", "dispatchNo", "panNo"].includes(f.key)
-    ) {
-      patch.english = neDigitsToAscii(val);
-    } else {
-      patch.english = toCleanEnglish(val);
+    const ctx = getDistrictContextForField(fields, f.key);
+    const { patch, derivedPatches } = normalizeFieldValue(f.key, val, ctx);
+    onChangeField(
+      f.key,
+      isRevert
+        ? { ...patch, nepali: val, snapped: false, userEdited: true, ...(initialRawOcr ? { initialRawOcr } : {}) }
+        : { ...patch, userEdited: true, ...(initialRawOcr ? { initialRawOcr } : {}) }
+    );
+    if (derivedPatches) {
+      for (const [derivedKey, derivedPatch] of Object.entries(derivedPatches)) {
+        onChangeField(derivedKey, derivedPatch);
+      }
     }
-    onChangeField(f.key, patch);
   };
 
   return (
-    <div className="h-full overflow-y-auto px-3 py-2.5 space-y-3">
+    <div className="px-3 py-2.5 space-y-3">
       <datalist id="nepal-districts-list">
         {NEPAL_DISTRICTS.map((d) => (
           <option key={d.ne} value={d.ne}>
@@ -138,7 +84,7 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField 
                     {f.snapped && f.rawOcr && (
                       <button
                         type="button"
-                        onClick={() => handleNepaliEdit(f, f.rawOcr || "")}
+                        onClick={() => handleNepaliEdit(f, f.rawOcr || "", true)}
                         title={`Revert auto-fix (${f.rawOcr})`}
                         className="shrink-0 p-0.5 rounded text-[#146C43] hover:bg-[#DCE5F2] cursor-pointer"
                       >

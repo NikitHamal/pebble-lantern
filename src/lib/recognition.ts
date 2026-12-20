@@ -28,6 +28,88 @@ export type Groups = {
 };
 
 export const REVIEW_CONFIDENCE_THRESHOLD = 0.85;
+export const PAD_PIXEL_VALUE = 250 / 255;
+export const BATCH_MAX_SIZE = 8;
+export const BATCH_MAX_WIDTH_RATIO = 1.25;
+export const MODEL_STRIDE_W = 4;
+
+export type WidthBucket<T extends { outW: number }> = {
+  width: number;
+  items: T[];
+};
+
+/** Groups crops into tight width buckets (each item within `maxWidthRatio` of bucket width)
+ *  of up to `maxBatchSize` items. Wide outliers naturally form single-item (`batch=1`) buckets. */
+export function groupWidthBuckets<T extends { outW: number }>(
+  items: readonly T[],
+  maxBatchSize = BATCH_MAX_SIZE,
+  maxWidthRatio = BATCH_MAX_WIDTH_RATIO
+): WidthBucket<T>[] {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, maxBatchSize);
+  const ratio = Math.max(1, maxWidthRatio);
+  const sorted = [...items].sort((a, b) => a.outW - b.outW);
+  const buckets: WidthBucket<T>[] = [];
+  let cur: T[] = [sorted[0]];
+  let minW = sorted[0].outW;
+
+  for (let i = 1; i < sorted.length; i++) {
+    const item = sorted[i];
+    if (cur.length < limit && item.outW <= minW * ratio) {
+      cur.push(item);
+    } else {
+      buckets.push({ width: cur[cur.length - 1].outW, items: cur });
+      cur = [item];
+      minW = item.outW;
+    }
+  }
+  buckets.push({ width: cur[cur.length - 1].outW, items: cur });
+  return buckets;
+}
+
+/** Computes the valid output timestep count for a crop of width `outW` inside a padded batch. */
+export function validTimesteps(totalSteps: number, outW: number, strideW = MODEL_STRIDE_W): number {
+  if (totalSteps <= 0) return 0;
+  return Math.max(1, Math.min(totalSteps, Math.ceil(outW / strideW)));
+}
+
+/** Packs crops into a contiguous [B, 1, height, bucketW] Float32Array with right-padding. */
+export function packBatchTensor(
+  crops: readonly { data: Float32Array; outW: number }[],
+  height: number,
+  bucketW: number,
+  padValue = PAD_PIXEL_VALUE
+): Float32Array {
+  const B = crops.length;
+  if (B === 1 && crops[0].outW === bucketW) {
+    return crops[0].data;
+  }
+  const planeSize = height * bucketW;
+  const packed = new Float32Array(B * planeSize);
+  packed.fill(padValue);
+  for (let b = 0; b < B; b++) {
+    const { data, outW } = crops[b];
+    const batchOffset = b * planeSize;
+    if (outW === bucketW) {
+      packed.set(data, batchOffset);
+    } else {
+      for (let y = 0; y < height; y++) {
+        const srcOff = y * outW;
+        const dstOff = batchOffset + y * bucketW;
+        packed.set(data.subarray(srcOff, srcOff + outW), dstOff);
+      }
+    }
+  }
+  return packed;
+}
+
+/** Returns whether a crop should undergo a padded retry pass.
+ *  Pre-padded crops (notebook rows and table cells) skip redundant re-padding when non-empty. */
+export function shouldRetryPadded(text: string, conf: number, prePadded: boolean): boolean {
+  if (conf >= REVIEW_CONFIDENCE_THRESHOLD) return false;
+  if (prePadded && text.trim().length > 0) return false;
+  return true;
+}
 
 export function makeGroups(chars: string): Groups {
   const vocabulary = Array.from(chars);
@@ -56,28 +138,36 @@ export function makeGroups(chars: string): Groups {
   return g;
 }
 
-export function scriptDecode(
+function decodeWithProbs(
   d: Float32Array,
   T: number,
   K: number,
   g: Groups,
   relaxOrtho = false
-): Int32Array {
+): { ids: Int32Array; P: Float32Array; logNorm: Float64Array } {
   const P = new Float32Array(T * K);
   const ids = new Int32Array(T);
+  const logNorm = new Float64Array(T);
   for (let t = 0; t < T; t++) {
+    const base = t * K;
     let bv = -Infinity,
       b = 0;
     for (let k = 0; k < K; k++) {
-      const v = d[t * K + k];
+      const v = d[base + k];
       if (v > bv) {
         bv = v;
         b = k;
       }
     }
     let z = 0;
-    for (let k = 0; k < K; k++) z += Math.exp(d[t * K + k] - bv);
-    for (let k = 0; k < K; k++) P[t * K + k] = Math.exp(d[t * K + k] - bv) / z;
+    for (let k = 0; k < K; k++) {
+      const e = Math.exp(d[base + k] - bv);
+      P[base + k] = e;
+      z += e;
+    }
+    const invZ = 1 / z;
+    for (let k = 0; k < K; k++) P[base + k] *= invZ;
+    logNorm[t] = bv + Math.log(z);
     ids[t] = b;
   }
   const mass = (a: number, b: number, set: Set<number>) => {
@@ -132,7 +222,7 @@ export function scriptDecode(
       rearg(a, b, (k) => (keepAscii ? g.ddig.has(k) : g.adig.has(k)));
     }
   }
-  if (relaxOrtho) return ids;
+  if (relaxOrtho) return { ids, P, logNorm };
 
   const illegal = (prev: number, cur: number) => {
     if (cur === 0) return false;
@@ -203,7 +293,51 @@ export function scriptDecode(
     }
     if (!fixed) break;
   }
-  return ids;
+  return { ids, P, logNorm };
+}
+
+export function scriptDecode(
+  d: Float32Array,
+  T: number,
+  K: number,
+  g: Groups,
+  relaxOrtho = false
+): Int32Array {
+  return decodeWithProbs(d, T, K, g, relaxOrtho).ids;
+}
+
+/** Single-pass CTC decode and path scoring reusing softmax probabilities from `scriptDecode`. */
+export function decodeAndSummarize(
+  d: Float32Array,
+  T: number,
+  K: number,
+  g: Groups,
+  chars: string,
+  relaxOrtho = false
+): { text: string; conf: number; score: number } {
+  const { ids, P, logNorm } = decodeWithProbs(d, T, K, g, relaxOrtho);
+  const vocabulary = Array.from(chars);
+  let prev = 0,
+    text = "",
+    conf = 0,
+    n = 0,
+    nonBlank = 0,
+    logp = 0;
+  for (let t = 0; t < T; t++) {
+    const best = ids[t];
+    const base = t * K;
+    logp += d[base + best] - logNorm[t];
+    if (best !== 0) {
+      nonBlank++;
+      if (best !== prev) {
+        text += vocabulary[best - 1] ?? "";
+        conf += P[base + best];
+        n++;
+      }
+    }
+    prev = best;
+  }
+  return { text, conf: n ? conf / n : 0, score: nonBlank ? logp / nonBlank : -Infinity };
 }
 
 /** Score the selected CTC path using true selected-token log-probability normalized by

@@ -1,0 +1,27 @@
+Pebble Lantern
+Copyright 2026 Pebble Lantern Contributors
+
+This product includes software and model artifacts developed by third parties:
+
+1. PaddleOCR PP-OCRv3 Multilingual DBNet Text Detector (`dist/models/det.onnx`)
+   Copyright (c) 2020-2024 PaddlePaddle Authors. All Rights Reserved.
+   Source: https://github.com/PaddlePaddle/PaddleOCR
+   License: Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+
+   The redistributed `det.onnx` text detector is derived from PaddleOCR's
+   PP-OCRv3 multilingual DBNet model and is redistributed under the terms of
+   the Apache License, Version 2.0.
+
+2. PDF.js (`pdfjs-dist`)
+   Copyright (c) Mozilla and individual contributors.
+   Source: https://github.com/mozilla/pdf.js
+   License: Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+
+3. ONNX Runtime Web (`onnxruntime-web`)
+   Copyright (c) Microsoft Corporation.
+   Source: https://github.com/microsoft/onnxruntime
+   License: MIT License
+
+4. Glyph OCR Models (`glyph-core.int8.onnx`, `charset.json`)
+   Copyright 2026 Glyph OCR Contributors
+   License: Apache License, Version 2.0
