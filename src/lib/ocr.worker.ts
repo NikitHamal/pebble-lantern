@@ -483,15 +483,31 @@ function rgbaToDbTensor(rgba: Uint8ClampedArray, W: number, H: number, nw: numbe
   return out;
 }
 
-async function detectBoxes(det: ort.InferenceSession, rgba: Uint8ClampedArray, W: number, H: number): Promise<Box[]> {
+export async function detectBoxes(
+  det: ort.InferenceSession,
+  rgba: Uint8ClampedArray,
+  W: number,
+  H: number
+): Promise<Box[]> {
   const { nh, nw } = dbInputSize(W, H);
   const input = rgbaToDbTensor(rgba, W, H, nw, nh);
-  const out = await det.run({ [det.inputNames[0]]: new ort.Tensor("float32", input, [1, 3, nh, nw]) });
-  const pm = out[det.outputNames[0]].data as Float32Array;
-  return dbBoxes(pm, nh, nw, W, H);
+  const inputTensor = new ort.Tensor("float32", input, [1, 3, nh, nw]);
+  let out: Record<string, ort.Tensor> | null = null;
+  try {
+    out = await det.run({ [det.inputNames[0]]: inputTensor });
+    const pm = out[det.outputNames[0]].data as Float32Array;
+    return dbBoxes(pm, nh, nw, W, H);
+  } finally {
+    inputTensor.dispose?.();
+    if (out) {
+      for (const tensor of Object.values(out)) {
+        tensor?.dispose?.();
+      }
+    }
+  }
 }
 
-function otsu(gray: Float32Array): number {
+function otsu(gray: ArrayLike<number>): number {
   const h = new Int32Array(256);
   for (let i = 0; i < gray.length; i++) h[Math.max(0, Math.min(255, gray[i] | 0))]++;
   let sum = 0;
@@ -510,7 +526,7 @@ function otsu(gray: Float32Array): number {
   return thr;
 }
 
-function segmentLinesFallback(gray: Float32Array, w: number, h: number): Box[] {
+function segmentLinesFallback(gray: ArrayLike<number>, w: number, h: number): Box[] {
   const thr = otsu(gray);
   const ink = new Uint8Array(w * h);
   let dark = 0;
@@ -553,15 +569,26 @@ function computeOutWidth(bw: number, bh: number, geo: Geometry): number {
   return Math.max(16, Math.min(geo.wmax, Math.round(((bw * geo.height) / Math.max(1, bh)) * geo.wstretch)));
 }
 
-async function infer(m: LoadedModel, inp: Float32Array, W: number, relaxOrtho = false): Promise<InferResult> {
+export async function infer(m: LoadedModel, inp: Float32Array, W: number, relaxOrtho = false): Promise<InferResult> {
   const H = m.geo.height;
-  const t0 = performance.now();
-  const out = await m.session.run({ [m.session.inputNames[0]]: new ort.Tensor("float32", inp, [1, 1, H, W]) });
-  const ms = performance.now() - t0;
-  const lg = out[m.session.outputNames[0]];
-  const [, T, K] = lg.dims;
-  const data = lg.data as Float32Array;
-  return { ...decodeAndSummarize(data, T, K, m.groups, m.chars, relaxOrtho), ms };
+  const inputTensor = new ort.Tensor("float32", inp, [1, 1, H, W]);
+  let out: Record<string, ort.Tensor> | null = null;
+  try {
+    const t0 = performance.now();
+    out = await m.session.run({ [m.session.inputNames[0]]: inputTensor });
+    const ms = performance.now() - t0;
+    const lg = out[m.session.outputNames[0]];
+    const [, T, K] = lg.dims;
+    const data = lg.data as Float32Array;
+    return { ...decodeAndSummarize(data, T, K, m.groups, m.chars, relaxOrtho), ms };
+  } finally {
+    inputTensor.dispose?.();
+    if (out) {
+      for (const tensor of Object.values(out)) {
+        tensor?.dispose?.();
+      }
+    }
+  }
 }
 
 async function inferBatch(
@@ -573,29 +600,40 @@ async function inferBatch(
   const H = m.geo.height;
   const B = crops.length;
   const packed = packBatchTensor(crops, H, bucketW);
-  const t0 = performance.now();
-  const out = await m.session.run({
-    [m.session.inputNames[0]]: new ort.Tensor("float32", packed, [B, 1, H, bucketW]),
-  });
-  const batchMs = performance.now() - t0;
-  const lg = out[m.session.outputNames[0]];
-  const [, T, K] = lg.dims;
-  const data = lg.data as Float32Array;
-  const itemStride = T * K;
-  const perItemMs = batchMs / B;
-  const results: InferResult[] = new Array(B);
-  for (let b = 0; b < B; b++) {
-    const steps = validTimesteps(T, crops[b].outW);
-    const slice = data.subarray(b * itemStride, b * itemStride + steps * K);
-    const decoded = decodeAndSummarize(slice, steps, K, m.groups, m.chars, crops[b].relaxOrtho);
-    results[b] = { ...decoded, ms: perItemMs };
+  const inputTensor = new ort.Tensor("float32", packed, [B, 1, H, bucketW]);
+  let out: Record<string, ort.Tensor> | null = null;
+  try {
+    const t0 = performance.now();
+    out = await m.session.run({
+      [m.session.inputNames[0]]: inputTensor,
+    });
+    const batchMs = performance.now() - t0;
+    const lg = out[m.session.outputNames[0]];
+    const [, T, K] = lg.dims;
+    const data = lg.data as Float32Array;
+    const itemStride = T * K;
+    const perItemMs = batchMs / B;
+    const results: InferResult[] = new Array(B);
+    for (let b = 0; b < B; b++) {
+      const steps = validTimesteps(T, crops[b].outW);
+      const slice = data.subarray(b * itemStride, b * itemStride + steps * K);
+      const decoded = decodeAndSummarize(slice, steps, K, m.groups, m.chars, crops[b].relaxOrtho);
+      results[b] = { ...decoded, ms: perItemMs };
+    }
+    return results;
+  } finally {
+    inputTensor.dispose?.();
+    if (out) {
+      for (const tensor of Object.values(out)) {
+        tensor?.dispose?.();
+      }
+    }
   }
-  return results;
 }
 
 async function recognizeBox(
   m: LoadedModel,
-  gray: Float32Array,
+  gray: ArrayLike<number>,
   W: number,
   H: number,
   box: Box,
@@ -672,7 +710,7 @@ type ParentMeta = {
 
 async function recognizeBoxes(
   m: LoadedModel,
-  gray: Float32Array,
+  gray: ArrayLike<number>,
   W: number,
   H: number,
   inputs: readonly BatchBoxInput[],
@@ -829,6 +867,7 @@ export async function checkCached(baseUrl: string): Promise<boolean> {
   }
 }
 
+if (typeof self !== "undefined") {
 (self as unknown as DedicatedWorkerGlobalScope).onmessage = async (ev: MessageEvent<WorkerIn>) => {
   const msg = ev.data;
 
@@ -1091,3 +1130,4 @@ export async function checkCached(baseUrl: string): Promise<boolean> {
     }
   }
 };
+}

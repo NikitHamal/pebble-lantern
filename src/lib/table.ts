@@ -70,7 +70,7 @@ function clusterPositions(vals: number[], tol = 6): number[] {
 }
 
 /** Computes an adaptive ink threshold and paper luminance from page luminance percentiles. */
-export function computeAdaptiveInkThreshold(gray: Float32Array): { inkThr: number; paperLum: number } {
+export function computeAdaptiveInkThreshold(gray: ArrayLike<number>): { inkThr: number; paperLum: number } {
   const n = gray.length;
   if (n === 0) return { inkThr: 185, paperLum: 250 };
   const hist = new Int32Array(256);
@@ -369,7 +369,7 @@ function hasVerticalBorder(dark: Uint8Array, W: number, x: number, y0: number, y
 
 /** Extracts 1 or more tight text-line crops inside a cell region on cleanGray. */
 function extractCellLineCrops(
-  cleanGray: Float32Array,
+  cleanGray: ArrayLike<number>,
   W: number,
   cx0: number,
   cy0: number,
@@ -466,11 +466,15 @@ function extractCellLineCrops(
 }
 
 /** Groups horizontal segments into contiguous table bands and resolves merged cells (colspan/rowspan). */
-export function detectTables(gray: Float32Array, W: number, H: number): {
+export function detectTables<T extends Uint8Array | Float32Array>(
+  gray: T,
+  W: number,
+  H: number
+): {
   tables: DetectedTable[];
-  cleanGray: Float32Array;
+  cleanGray: T;
 } {
-  const cleanGray = new Float32Array(gray);
+  const cleanGray = gray;
   const { inkThr, paperLum } = computeAdaptiveInkThreshold(gray);
   const dark = new Uint8Array(W * H);
   for (let i = 0; i < W * H; i++) dark[i] = gray[i] < inkThr ? 1 : 0;

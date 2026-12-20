@@ -130,11 +130,56 @@ describe("multi-scale flatten", () => {
     }
 
     const { fl } = flatten(gray, w, h, true);
+    expect(fl).toBeInstanceOf(Uint8Array);
     // Paper on shaded left and bright right should both be normalized near ~245-255
     expect(fl[10 * w + 15]).toBeGreaterThan(235);
     expect(fl[10 * w + 105]).toBeGreaterThan(235);
     // Faint ballpoint stroke remains clearly dark (< 180)
     expect(fl[39 * w + 60]).toBeLessThan(180);
+  });
+
+  it("downsamples illumination on large pages (> 512 px), removes 1px speckles in place, and preserves thin strokes", () => {
+    const w = 800,
+      h = 600;
+    const gray = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const bg = 165 + Math.round((75 * x) / w);
+        const watermark = (x + y) % 8 === 0 ? -10 : 0;
+        gray[y * w + x] = Math.max(0, Math.min(255, bg + watermark));
+      }
+    }
+    // Faint ballpoint stroke across center
+    for (let x = 200; x < 600; x++) {
+      for (let y = 298; y <= 300; y++) {
+        gray[y * w + x] = Math.max(0, gray[y * w + x] - 75);
+      }
+    }
+    // Isolated 1px dark dust speckle surrounded by paper
+    gray[100 * w + 100] = 30;
+    // 2px thin Devanagari matra dot (two adjacent dark pixels) must NOT be erased
+    gray[120 * w + 100] = 40;
+    gray[120 * w + 101] = 40;
+
+    const res = flatten(gray, w, h, true);
+    expect(res.fl).toBeInstanceOf(Uint8Array);
+    expect("bg" in res).toBe(false);
+    // Uneven lighting normalized on both shaded left and bright right
+    expect(res.fl[40 * w + 60]).toBeGreaterThan(235);
+    expect(res.fl[40 * w + 740]).toBeGreaterThan(235);
+    // Faint ballpoint ink preserved
+    expect(res.fl[299 * w + 400]).toBeLessThan(180);
+    // Isolated 1px speckle removed
+    expect(res.fl[100 * w + 100]).toBeGreaterThan(235);
+    // 2px thin matra stroke preserved
+    expect(res.fl[120 * w + 100]).toBeLessThan(180);
+    expect(res.fl[120 * w + 101]).toBeLessThan(180);
+
+    // Non-enhanced mode also returns Uint8Array and normalizes lighting
+    const plain = flatten(gray, w, h, false);
+    expect(plain.fl).toBeInstanceOf(Uint8Array);
+    expect(plain.fl[40 * w + 60]).toBeGreaterThan(235);
+    expect(plain.fl[299 * w + 400]).toBeLessThan(180);
   });
 
   it("produces a flatter pink security background than single-scale flatten while keeping red headers dark", () => {
@@ -168,7 +213,7 @@ describe("multi-scale flatten", () => {
     const multi = flatten(lum, w, h, true).fl;
 
     // Measure background std dev in the bottom region (y=60..90, x=20..140) away from header
-    const bgStats = (buf: Float32Array) => {
+    const bgStats = (buf: ArrayLike<number>) => {
       const vals: number[] = [];
       for (let y = 60; y < 90; y++) {
         for (let x = 20; x < 140; x++) vals.push(buf[y * w + x]);
