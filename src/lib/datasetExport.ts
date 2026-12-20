@@ -6,6 +6,7 @@
    - metadata.jsonl     : full provenance & preprocessing metadata (nested crop/document paths so
                           nepali_real.py discover() always selects table:labels.csv) */
 
+import manifest from "../../models.lock.json";
 import type { Box } from "./detect";
 import type { DocType, ExtractedField } from "./docParsers";
 import type { LineResult } from "./ocrClient";
@@ -25,9 +26,18 @@ export interface FieldEditDiff {
 }
 
 export type SplitHint = "train" | "val" | "test";
+export type ConsentStatus = "user_consented" | "internal_only" | "unverified" | "commercial_approved";
+
+export interface ExportBundleOptions {
+  modelVersion?: string;
+  modelAssetsSha256?: Record<string, string>;
+  consentStatus?: ConsentStatus;
+  licenseStatus?: string;
+  trainOnly?: boolean;
+}
 
 export interface DatasetMetadataEntry {
-  kind: "verified_field" | "dropped_line";
+  kind: "verified_field" | "dropped_line" | "ambiguous_field";
   fieldKey?: string;
   crop: {
     path: string;
@@ -43,7 +53,11 @@ export interface DatasetMetadataEntry {
   box: Box;
   recognitionBox: Box;
   rawOcr: string;
+  sourceLineText?: string;
   correctedText: string | null;
+  partialEdit?: string;
+  labelReconstructed?: boolean;
+  ambiguityReason?: string;
   confidence: number | null;
   rawConfidence: number | null;
   usedPadTta: boolean;
@@ -51,6 +65,73 @@ export interface DatasetMetadataEntry {
   suppressRedMarks: boolean;
   docType: DocType;
   splitHint: SplitHint;
+  modelVersion: string;
+  modelAssetsSha256: Record<string, string>;
+  consentStatus: ConsentStatus;
+  licenseStatus: string;
+  train_only: boolean;
+}
+
+function defaultModelAssetsSha256(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const asset of manifest.assets) {
+    out[asset.name] = asset.sha256;
+  }
+  return out;
+}
+
+export type ResolvedExportLabel =
+  | { status: "verified"; label: string; reconstructed: boolean }
+  | { status: "ambiguous"; reason: string };
+
+/**
+ * Resolve the CTC-safe full-line label for an edited ExtractedField.
+ * - Full-line matches export directly as verified.
+ * - Inline prefix-stripped matches substitute only the matched value span when unambiguous.
+ * - Suffix-stripped splits or ambiguous partial-line edits route to hard_crops/ instead of labels.csv.
+ */
+export function resolveExportLabel(field: ExtractedField): ResolvedExportLabel {
+  const correctedValue = field.nepali.trim();
+  const fullLine = (field.sourceLineText ?? "").trim();
+  const rawValue = (field.initialRawOcr ?? field.rawOcr ?? "").trim();
+  const prefixStripped = Boolean(field.sourcePrefixStripped);
+  const suffixStripped = Boolean(field.sourceSuffixStripped);
+
+  if (suffixStripped) {
+    return { status: "ambiguous", reason: "suffix_stripped_split" };
+  }
+
+  const isPartialLine =
+    prefixStripped || (fullLine.length > 0 && rawValue.length > 0 && fullLine !== rawValue);
+
+  if (!isPartialLine) {
+    return { status: "verified", label: correctedValue, reconstructed: false };
+  }
+
+  if (!fullLine || !rawValue) {
+    return { status: "ambiguous", reason: "missing_full_line_or_raw_value" };
+  }
+
+  const firstIdx = fullLine.indexOf(rawValue);
+  if (firstIdx === -1) {
+    return { status: "ambiguous", reason: "raw_value_not_found_in_line" };
+  }
+
+  const lastIdx = fullLine.lastIndexOf(rawValue);
+  if (firstIdx !== lastIdx) {
+    return { status: "ambiguous", reason: "multiple_value_occurrences_in_line" };
+  }
+
+  const prefix = fullLine.slice(0, firstIdx);
+  const suffix = fullLine.slice(firstIdx + rawValue.length);
+  const trimmedPrefix = prefix.trim();
+  if (trimmedPrefix && correctedValue.startsWith(trimmedPrefix)) {
+    const label = `${correctedValue}${suffix}`.trim();
+    return { status: "verified", label, reconstructed: true };
+  }
+
+  const reconstructed = `${prefix}${correctedValue}${suffix}`.trim();
+  return { status: "verified", label: reconstructed, reconstructed: true };
 }
 
 export interface ExportPageInput {
@@ -143,12 +224,19 @@ function sanitizeSlug(s: string): string {
 
 export async function buildActiveLearningBundle(
   pages: ExportPageInput[],
-  encodeCrop: CropPngEncoder = encodeCanvasCropPng
+  encodeCrop: CropPngEncoder = encodeCanvasCropPng,
+  options: ExportBundleOptions = {}
 ): Promise<ExportBundleResult> {
   const encoder = new TextEncoder();
   const entries: ZipEntry[] = [];
   const labelRows: string[] = ["image,label"];
   const metadataLines: string[] = [];
+
+  const modelVersion = options.modelVersion ?? manifest.release;
+  const modelAssetsSha256 = options.modelAssetsSha256 ?? defaultModelAssetsSha256();
+  const consentStatus: ConsentStatus = options.consentStatus ?? "unverified";
+  const licenseStatus = options.licenseStatus ?? "unspecified";
+  const trainOnly = options.trainOnly ?? true;
 
   let verifiedIdx = 0;
   let hardIdx = 0;
@@ -157,21 +245,68 @@ export async function buildActiveLearningBundle(
     const splitHint = computeSplitHint(`${page.docId}:${page.docName}`);
     const docSlug = sanitizeSlug(page.docName);
 
-    // 1. Verified human-edited fields -> crops/*.png + labels.csv + metadata.jsonl
+    // 1. Verified human-edited fields -> crops/*.png + labels.csv (or hard_crops/*.png if partial-line edit is ambiguous)
     for (const field of page.fields) {
       if (!field.userEdited) continue;
-      const correctedText = field.nepali.trim();
-      if (!correctedText || !field.sourceBox || !page.rawCanvas) continue;
+      const correctedValue = field.nepali.trim();
+      if (!correctedValue || !field.sourceBox || !page.rawCanvas) continue;
 
       const cropBox = field.sourceRecognitionBox ?? field.sourceBox;
       const cropped = await encodeCrop(page.rawCanvas, cropBox);
       if (!cropped) continue;
 
+      const resolved = resolveExportLabel(field);
+
+      if (resolved.status === "ambiguous") {
+        hardIdx++;
+        const seq = String(hardIdx).padStart(4, "0");
+        const cropPath = `hard_crops/${docSlug}_p${page.pageNumber}_${sanitizeSlug(field.key)}_ambig_${seq}.png`;
+        entries.push({ name: cropPath, data: cropped.png });
+
+        const meta: DatasetMetadataEntry = {
+          kind: "ambiguous_field",
+          fieldKey: field.key,
+          crop: {
+            path: cropPath,
+            folder: "hard_crops",
+            width: cropped.width,
+            height: cropped.height,
+          },
+          document: {
+            id: page.docId,
+            name: page.docName,
+            page: page.pageNumber,
+          },
+          box: field.sourceBox,
+          recognitionBox: cropBox,
+          rawOcr: field.initialRawOcr ?? field.rawOcr ?? "",
+          ...(field.sourceLineText ? { sourceLineText: field.sourceLineText } : {}),
+          correctedText: null,
+          partialEdit: correctedValue,
+          ambiguityReason: resolved.reason,
+          confidence: field.sourceConfidence ?? null,
+          rawConfidence: field.sourceRawConfidence ?? field.sourceConfidence ?? null,
+          usedPadTta: Boolean(field.sourceUsedPadTta),
+          blurBoost: page.blurBoost,
+          suppressRedMarks: page.suppressRedMarks,
+          docType: page.docType,
+          splitHint,
+          modelVersion,
+          modelAssetsSha256,
+          consentStatus,
+          licenseStatus,
+          train_only: trainOnly,
+        };
+        metadataLines.push(JSON.stringify(meta));
+        continue;
+      }
+
+      const finalLabel = resolved.label;
       verifiedIdx++;
       const seq = String(verifiedIdx).padStart(4, "0");
       const cropPath = `crops/${docSlug}_p${page.pageNumber}_${sanitizeSlug(field.key)}_${seq}.png`;
       entries.push({ name: cropPath, data: cropped.png });
-      labelRows.push(`${escapeCsvCell(cropPath)},${escapeCsvCell(correctedText)}`);
+      labelRows.push(`${escapeCsvCell(cropPath)},${escapeCsvCell(finalLabel)}`);
 
       const meta: DatasetMetadataEntry = {
         kind: "verified_field",
@@ -190,7 +325,9 @@ export async function buildActiveLearningBundle(
         box: field.sourceBox,
         recognitionBox: cropBox,
         rawOcr: field.initialRawOcr ?? field.rawOcr ?? "",
-        correctedText,
+        ...(field.sourceLineText ? { sourceLineText: field.sourceLineText } : {}),
+        correctedText: finalLabel,
+        labelReconstructed: resolved.reconstructed,
         confidence: field.sourceConfidence ?? null,
         rawConfidence: field.sourceRawConfidence ?? field.sourceConfidence ?? null,
         usedPadTta: Boolean(field.sourceUsedPadTta),
@@ -198,6 +335,11 @@ export async function buildActiveLearningBundle(
         suppressRedMarks: page.suppressRedMarks,
         docType: page.docType,
         splitHint,
+        modelVersion,
+        modelAssetsSha256,
+        consentStatus,
+        licenseStatus,
+        train_only: trainOnly,
       };
       metadataLines.push(JSON.stringify(meta));
     }
@@ -230,6 +372,7 @@ export async function buildActiveLearningBundle(
         box: line.box,
         recognitionBox: recBox,
         rawOcr: line.text,
+        sourceLineText: line.text,
         correctedText: null,
         confidence: line.confidence,
         rawConfidence: line.rawConfidence ?? line.confidence,
@@ -238,6 +381,11 @@ export async function buildActiveLearningBundle(
         suppressRedMarks: page.suppressRedMarks,
         docType: page.docType,
         splitHint,
+        modelVersion,
+        modelAssetsSha256,
+        consentStatus,
+        licenseStatus,
+        train_only: trainOnly,
       };
       metadataLines.push(JSON.stringify(meta));
     }
