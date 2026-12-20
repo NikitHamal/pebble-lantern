@@ -43,7 +43,13 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField 
   const groups = Array.from(new Set(fields.map((f) => f.group)));
 
   const handleNepaliEdit = (f: ExtractedField, val: string) => {
-    const patch: Partial<ExtractedField> = { nepali: val, snapped: false };
+    const initialRawOcr = f.initialRawOcr ?? f.rawOcr ?? f.nepali;
+    const patch: Partial<ExtractedField> = {
+      nepali: val,
+      snapped: false,
+      userEdited: true,
+      ...(initialRawOcr ? { initialRawOcr } : {}),
+    };
     if (f.key === "district" || f.key === "birthDistrict") {
       const s = snapDistrict(val);
       patch.english = s.english || toCleanEnglish(val);

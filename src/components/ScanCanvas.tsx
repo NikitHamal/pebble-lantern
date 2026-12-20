@@ -26,7 +26,7 @@ interface ScanCanvasProps {
   onToggleBlurBoost: () => void;
   onFileSelected: (file: File) => void;
   onPageChange: (page: number) => void;
-  onAssignLineToField: (fieldKey: string, text: string) => void;
+  onAssignLineToField: (fieldKey: string, line: LineResult) => void;
   onRescan: () => void;
 }
 
@@ -256,7 +256,7 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
             type="button"
             onClick={() => {
               if (assignKey) {
-                onAssignLineToField(assignKey, selectedLine.text);
+                onAssignLineToField(assignKey, selectedLine);
                 setSelectedIdx(null);
               }
             }}

@@ -84,7 +84,7 @@ type WorkerOut =
   | { type: "status"; jobId: number; text: string; downloadPct?: number | null; cached?: boolean }
   | { type: "line"; jobId: number; line: LineResult }
   | { type: "table"; jobId: number; table: TableResult }
-  | { type: "done"; jobId: number; lines: LineResult[]; tables: TableResult[]; plainText: string; totalMs: number; cached: boolean }
+  | { type: "done"; jobId: number; lines: LineResult[]; droppedLines: LineResult[]; tables: TableResult[]; plainText: string; totalMs: number; cached: boolean }
   | { type: "error"; jobId: number; message: string };
 
 const CACHE_NAME = "glyph-ocr-v1-preview-assets";
@@ -377,13 +377,26 @@ async function recognizeBox(
     const weightedConf =
       parts.reduce((n, part) => n + part.confidence * Array.from(part.text).length, 0) /
       Math.max(1, characters);
+    const weightedRawConf =
+      parts.reduce((n, part) => n + (part.rawConfidence ?? part.confidence) * Array.from(part.text).length, 0) /
+      Math.max(1, characters);
+    const usedPadTta = parts.some((part) => Boolean(part.usedPadTta));
+    const recBoxes = parts.map((part) => part.recognitionBox ?? part.box);
+    const rx0 = Math.min(...recBoxes.map((b) => b[0]));
+    const ry0 = Math.min(...recBoxes.map((b) => b[1]));
+    const rx1 = Math.max(...recBoxes.map((b) => b[0] + b[2]));
+    const ry1 = Math.max(...recBoxes.map((b) => b[1] + b[3]));
+    const recognitionBox: Box = [rx0, ry0, Math.max(0, rx1 - rx0), Math.max(0, ry1 - ry0)];
     return {
       box,
+      recognitionBox,
       text: stitchWideSegments(
         parts.map((part) => part.text),
         overlaps
       ),
       confidence: weightedConf,
+      rawConfidence: weightedRawConf,
+      usedPadTta,
       ms: parts.reduce((n, part) => n + part.ms, 0),
       isTableCell,
       review: parts.some((part) => part.review) || weightedConf < REVIEW_CONFIDENCE_THRESHOLD,
@@ -395,17 +408,35 @@ async function recognizeBox(
     return infer(m, resizeRegion(gray, W, H, bx, by, bw, bh, outW, geoH, 250), outW, isTableCell);
   };
   const [x, y, w, h] = box;
-  let r = await runCrop(x, y, w, h);
-  if (r.conf < 0.94) {
+  const r1 = await runCrop(x, y, w, h);
+  const rawConfidence = r1.conf;
+  let r = r1;
+  let recognitionBox: Box = box;
+  let usedPadTta = false;
+  if (r1.conf < 0.94) {
     const px = h * 0.5, py = h * 0.25;
+    const px0 = Math.max(0, Math.round(x - px));
+    const py0 = Math.max(0, Math.round(y - py));
+    const px1 = Math.min(W, Math.round(x + w + px));
+    const py1 = Math.min(H, Math.round(y + h + py));
+    const paddedBox: Box = [px0, py0, Math.max(0, px1 - px0), Math.max(0, py1 - py0)];
     const r2 = await runCrop(x - px, y - py, w + 2 * px, h + 2 * py);
-    r2.ms += r.ms;
-    r = r2.text.trim() && (!r.text.trim() || r2.score > r.score) ? r2 : { ...r, ms: r2.ms };
+    r2.ms += r1.ms;
+    if (r2.text.trim() && (!r1.text.trim() || r2.score > r1.score)) {
+      r = r2;
+      recognitionBox = paddedBox;
+      usedPadTta = true;
+    } else {
+      r = { ...r1, ms: r2.ms };
+    }
   }
   return {
     box,
+    recognitionBox,
     text: r.text.trim(),
     confidence: r.conf,
+    rawConfidence,
+    usedPadTta,
     ms: r.ms,
     isTableCell,
     review: r.conf < REVIEW_CONFIDENCE_THRESHOLD,
@@ -477,17 +508,26 @@ async function checkCached(baseUrl: string): Promise<boolean> {
       if (latestJobId !== jobId) return;
 
       const results: LineResult[] = [];
+      const droppedLines: LineResult[] = [];
       const tableResults: TableResult[] = [];
       const docBlocks: { y: number; text: string }[] = [];
+
+      const mapLine = (rawLine: LineResult): LineResult => ({
+        ...rawLine,
+        box: mapBox(rawLine.box),
+        recognitionBox: rawLine.recognitionBox ? mapBox(rawLine.recognitionBox) : undefined,
+      });
 
       if (effectiveMode === "line") {
         post({ type: "status", jobId, text: "Recognizing line…" });
         const line = await recognizeBox(model, rawGray, width, height, [0, 0, width, height], false);
         if (latestJobId !== jobId) return;
-        if (line.text) {
+        if (keepLine(line)) {
           results.push(line);
           docBlocks.push({ y: 0, text: line.text });
           post({ type: "line", jobId, line });
+        } else {
+          droppedLines.push(line);
         }
       } else {
         // 1. Detect bordered tables and erase their gridlines cleanly before recognition
@@ -541,11 +581,13 @@ async function checkCached(baseUrl: string): Promise<boolean> {
           post({ type: "status", jobId, text: `Reading text line ${i + 1} of ${boxes.length}…` });
           const rawLine = await recognizeBox(model, cleanGray, width, height, boxes[i], false);
           if (latestJobId !== jobId) return;
+          const line = mapLine(rawLine);
           if (keepLine(rawLine)) {
-            const line: LineResult = { ...rawLine, box: mapBox(rawLine.box) };
             results.push(line);
             docBlocks.push({ y: rawLine.box[1], text: line.text });
             post({ type: "line", jobId, line });
+          } else {
+            droppedLines.push(line);
           }
         }
 
@@ -571,11 +613,13 @@ async function checkCached(baseUrl: string): Promise<boolean> {
                 if (latestJobId !== jobId) return;
                 const rawLine = await recognizeBox(model, cleanGray, width, height, crop, true);
                 if (latestJobId !== jobId) return;
+                const line = mapLine(rawLine);
                 if (keepLine(rawLine)) {
-                  const line: LineResult = { ...rawLine, box: mapBox(rawLine.box) };
                   parts.push(line.text);
                   results.push(line);
                   post({ type: "line", jobId, line });
+                } else {
+                  droppedLines.push(line);
                 }
               }
             }
@@ -614,6 +658,7 @@ async function checkCached(baseUrl: string): Promise<boolean> {
         type: "done",
         jobId,
         lines: results,
+        droppedLines,
         tables: tableResults,
         plainText,
         totalMs: performance.now() - tStart,

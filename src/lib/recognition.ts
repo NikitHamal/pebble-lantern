@@ -5,8 +5,11 @@ import type { Box } from "./detect";
 
 export type LineResult = {
   box: Box;
+  recognitionBox?: Box;
   text: string;
   confidence: number;
+  rawConfidence?: number;
+  usedPadTta?: boolean;
   ms: number;
   isTableCell?: boolean;
   review?: boolean;
