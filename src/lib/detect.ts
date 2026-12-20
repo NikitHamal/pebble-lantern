@@ -24,6 +24,53 @@ function boxMean(a: ArrayLike<number>, w: number, h: number, r: number): Float32
   return out;
 }
 
+/** Applies the RGB contrast boost `(v - 128) * 1.32 + 132` clamped to `[0, 255]`
+ *  in-place on an RGBA buffer while leaving the alpha channel untouched. */
+export function applyContrastBoost(rgba: Uint8ClampedArray): Uint8ClampedArray {
+  for (let i = 0; i < rgba.length; i += 4) {
+    for (let c = 0; c < 3; c++) {
+      const v = (rgba[i + c] - 128) * 1.32 + 132;
+      rgba[i + c] = v < 0 ? 0 : v > 255 ? 255 : v;
+    }
+  }
+  return rgba;
+}
+
+/** Determines whether red-margin suppression should run for a given layout mode.
+ *  Never activates on "auto" mode; requires explicit "notebook" mode (and not explicitly disabled). */
+export function shouldSuppressRed(
+  mode: "auto" | "notebook" | "line" | "scene",
+  suppressRed?: boolean
+): boolean {
+  return mode === "notebook" && (suppressRed ?? true);
+}
+
+/** Precomputed smooth, strictly monotonic S-curve LUT (k=0.36, max midtone gain 1.18x,
+ *  endpoint slope 0.64) for opt-in low-contrast blurry scans without clipping faint strokes. */
+const SOFT_BOOST_LUT = (() => {
+  const lut = new Uint8Array(256);
+  const k = 0.36;
+  for (let v = 0; v < 256; v++) {
+    const t = v / 255;
+    const s = t + k * (t * (1 - t) * (2 * t - 1));
+    lut[v] = Math.max(0, Math.min(255, Math.round(s * 255)));
+  }
+  return lut;
+})();
+
+/** Opt-in soft tone-curve contrast enhancement for genuinely low-contrast blurry scans.
+ *  Applies a bounded-gain S-curve to RGB channels while preserving alpha and avoiding hard clipping. */
+export function applySoftBlurBoost(rgba: Uint8ClampedArray): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(rgba.length);
+  for (let i = 0; i < rgba.length; i += 4) {
+    out[i] = SOFT_BOOST_LUT[rgba[i]];
+    out[i + 1] = SOFT_BOOST_LUT[rgba[i + 1]];
+    out[i + 2] = SOFT_BOOST_LUT[rgba[i + 2]];
+    out[i + 3] = rgba[i + 3];
+  }
+  return out;
+}
+
 /** Converts RGBA to luminance. Red/pink margin suppression is opt-in (off by default) so
  *  Nepali citizenship crimson headers, emblems, stamps, and security patterns are preserved. */
 export function suppressRedMarks(

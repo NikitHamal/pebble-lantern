@@ -6,12 +6,13 @@
 */
 
 import type { LineResult, TableResult } from "./ocrClient";
-import { toMarkdownTable } from "./table";
 import {
   bsToAd,
   convertNepalArea,
+  formatBsDateWithAd,
   neDigitsToAscii,
   nprToWords,
+  parseAdDate,
   snapDistrict,
   snapMunicipality,
   snapPersonName,
@@ -375,7 +376,30 @@ export function parseDocument(
     const distSnap = snapDistrict(rawDist || rawOffice.replace(/जिल्ला\s*प्रशासन\s*का(?:र्?या?|या?र्?)लय/, ""));
     const birthMunSnap = snapMunicipality(rawBirthMun, birthDistSnap.english || distSnap.english);
     const munSnap = snapMunicipality(rawMun, distSnap.english);
-    const dobAd = bsToAd(rawDob) || backDobAd;
+    const convertedDobAd = bsToAd(rawDob);
+    const dobAd = backDobAd || convertedDobAd;
+    let dobMismatch = false;
+    if (backDobAd && convertedDobAd) {
+      const parsedBack = parseAdDate(backDobAd);
+      const parsedConverted = parseAdDate(convertedDobAd);
+      if (parsedBack && parsedConverted) {
+        dobMismatch =
+          parsedBack.year !== parsedConverted.year ||
+          parsedBack.month !== parsedConverted.month ||
+          parsedBack.day !== parsedConverted.day;
+      } else {
+        dobMismatch = backDobAd.trim().toLowerCase() !== convertedDobAd.trim().toLowerCase();
+      }
+    }
+    const dobBadge = dobMismatch
+      ? "B.S./A.D. Mismatch"
+      : backDobAd && convertedDobAd
+      ? "Front+Back"
+      : backDobAd
+      ? "Back A.D."
+      : convertedDobAd
+      ? "B.S. → A.D."
+      : undefined;
     const issueAd = bsToAd(rawIssue);
     const sexEn = /महिला|female/i.test(rawSex) ? "Female" : /पुरुष|पुरूष|पष|male/i.test(rawSex) ? "Male" : rawSex ? transliterateDeva(rawSex) : "";
     const ctzTypeEn = /[बव]ं?शज|तशज/.test(rawType) ? "Descent" : /अंगीकृत/.test(rawType) ? "Naturalized" : rawType ? transliterateDeva(rawType) : "Descent";
@@ -395,7 +419,7 @@ export function parseDocument(
       { key: "citizenshipNo", label: "Citizenship Certificate No.", labelNe: "ना.प्र.नं.", nepali: rawNo, english: neDigitsToAscii(rawNo), group: "identity" },
       { key: "fullName", label: "Full Name", labelNe: "नाम थर", nepali: nameSnap.nepali, english: finalNameEn, snapped: nameSnap.snapped || !!rawNameEn, rawOcr: rawNameNe || rawNameEn, badge: rawNameEn ? "Front+Back" : undefined, group: "identity" },
       { key: "sex", label: "Sex", labelNe: "लिङ्ग", nepali: rawSex || (sexEn === "Female" ? "महिला" : sexEn === "Male" ? "पुरुष" : ""), english: sexEn, group: "identity" },
-      { key: "dateOfBirth", label: "Date of Birth", labelNe: "जन्म मिति", nepali: rawDob, english: dobAd ? (rawDob ? `${neDigitsToAscii(rawDob).replace(/[\u0900-\u097F]+/g, " ").replace(/\s+/g, " ").trim()} B.S. (${dobAd})` : dobAd) : transliterateDeva(neDigitsToAscii(rawDob)), badge: dobAd ? "B.S. → A.D." : undefined, group: "identity" },
+      { key: "dateOfBirth", label: "Date of Birth", labelNe: "जन्म मिति", nepali: rawDob, english: formatBsDateWithAd(rawDob, dobAd), badge: dobBadge, group: "identity" },
       { key: "citizenshipType", label: "Citizenship Type", labelNe: "नागरिकताको किसिम", nepali: rawType || "वंशज", english: ctzTypeEn, group: "identity" },
       { key: "birthDistrict", label: "Birth Place (District)", labelNe: "जन्म स्थान (जिल्ला)", nepali: birthDistSnap.nepali || distSnap.nepali, english: birthDistSnap.english || distSnap.english, snapped: birthDistSnap.snapped, rawOcr: rawBirthDist, badge: birthDistSnap.meta || distSnap.meta, group: "address" },
       { key: "birthMunicipality", label: "Birth Place (VDC / Municipality)", labelNe: "जन्म स्थान (गा.वि.स. / न.पा.)", nepali: birthMunSnap.nepali || rawBirthMun, english: birthMunSnap.english || transliterateDeva(neDigitsToAscii(rawBirthMun)), snapped: birthMunSnap.snapped, rawOcr: rawBirthMun, group: "address" },
@@ -410,7 +434,7 @@ export function parseDocument(
       { key: "issuingOffice", label: "Issuing Authority", labelNe: "जारी गर्ने कार्यालय", nepali: rawOffice || (distSnap.nepali ? `जिल्ला प्रशासन कार्यालय, ${distSnap.nepali}` : ""), english: distSnap.english ? `District Administration Office, ${distSnap.english}` : "District Administration Office", group: "office" },
       { key: "issuingOfficer", label: "Issuing Officer", labelNe: "जारी गर्ने अधिकारी", nepali: officerSnap.nepali, english: officerSnap.english, snapped: officerSnap.snapped, rawOcr: rawOfficer, group: "office" },
       { key: "issuingDesignation", label: "Officer Designation", labelNe: "दर्जा", nepali: rawDesig, english: desigEn, group: "office" },
-      { key: "issueDate", label: "Issued Date", labelNe: "जारी मिति", nepali: rawIssue, english: issueAd ? `${neDigitsToAscii(rawIssue)} B.S. (${issueAd})` : neDigitsToAscii(rawIssue), badge: issueAd ? "B.S. → A.D." : undefined, group: "office" },
+      { key: "issueDate", label: "Issued Date", labelNe: "जारी मिति", nepali: rawIssue, english: formatBsDateWithAd(rawIssue, issueAd), badge: issueAd ? "B.S. → A.D." : undefined, group: "office" },
     ];
   } else if (docType === "lalpurja") {
     const rawOwner =
@@ -511,7 +535,7 @@ export function parseDocument(
     fields = [
       { key: "receiptNo", label: "Receipt Number", labelNe: "रसिद नं.", nepali: rawReceipt, english: neDigitsToAscii(rawReceipt), group: "office" },
       { key: "fiscalYear", label: "Fiscal Year", labelNe: "आर्थिक वर्ष", nepali: rawFy, english: neDigitsToAscii(rawFy), group: "financial" },
-      { key: "paymentDate", label: "Payment Date", labelNe: "मिति", nepali: rawDate, english: dateAd ? `${neDigitsToAscii(rawDate)} B.S. (${dateAd})` : neDigitsToAscii(rawDate), badge: dateAd ? "B.S. → A.D." : undefined, group: "office" },
+      { key: "paymentDate", label: "Payment Date", labelNe: "मिति", nepali: rawDate, english: formatBsDateWithAd(rawDate, dateAd), badge: dateAd ? "B.S. → A.D." : undefined, group: "office" },
       { key: "taxpayerName", label: "Taxpayer Full Name", labelNe: "करदाताको नाम", nepali: nameSnap.nepali, english: nameSnap.english, snapped: nameSnap.snapped, rawOcr: rawTaxpayer, group: "identity" },
       { key: "municipality", label: "Issuing Municipality / Ward", labelNe: "नगरपालिका / वडा", nepali: munSnap.nepali, english: munSnap.english || transliterateDeva(neDigitsToAscii(rawMun)), snapped: munSnap.snapped, rawOcr: rawMun, group: "address" },
       { key: "district", label: "District", labelNe: "जिल्ला", nepali: distSnap.nepali, english: distSnap.english, snapped: distSnap.snapped, rawOcr: rawDist, badge: distSnap.meta, group: "address" },
@@ -664,7 +688,7 @@ export function parseDocument(
     fields = [
       { key: "refNo", label: "Reference / Cert. No.", labelNe: "च.नं. / नं.", nepali: rawRef, english: neDigitsToAscii(rawRef), group: "office" },
       { key: "dispatchNo", label: "Dispatch / Patra Sankhya", labelNe: "प.सं.", nepali: rawDispatch, english: neDigitsToAscii(rawDispatch), group: "office" },
-      { key: "issueDate", label: "Certificate Date", labelNe: "मिति", nepali: rawDate, english: dateAd ? `${neDigitsToAscii(rawDate)} B.S. (${dateAd})` : neDigitsToAscii(rawDate), badge: dateAd ? "B.S. → A.D." : undefined, group: "office" },
+      { key: "issueDate", label: "Certificate Date", labelNe: "मिति", nepali: rawDate, english: formatBsDateWithAd(rawDate, dateAd), badge: dateAd ? "B.S. → A.D." : undefined, group: "office" },
       { key: "applicantName", label: "Applicant / Entity Name", labelNe: "निवेदक / करदाताको नाम", nepali: nameSnap.nepali, english: nameSnap.english, snapped: nameSnap.snapped, rawOcr: rawApplicant, group: "identity" },
       { key: "panNo", label: "PAN Number", labelNe: "स्थायी लेखा नं.", nepali: rawPan, english: neDigitsToAscii(rawPan).replace(/[^\d]/g, ""), group: "financial" },
       { key: "fiscalYear", label: "Cleared Fiscal Year(s)", labelNe: "आर्थिक वर्ष", nepali: rawFy, english: fyEn, group: "financial" },
@@ -679,39 +703,7 @@ export function parseDocument(
   return { docType, detectedAuto: !forcedType, fields, snappedCount, avgConfidence };
 }
 
-/** Formats extracted fields, detected tables, and raw OCR lines into clean GitHub-Flavored Markdown. */
-export function buildMarkdown(
-  docName: string,
-  pageNum: number,
-  docType: DocType,
-  fields: ExtractedField[],
-  lines: LineResult[],
-  tables: TableResult[] = []
-): string {
-  const filled = fields.filter((f) => f.english.trim() || f.nepali.trim());
-  const tableRows = filled.map((f) => `| ${f.label} | ${f.nepali || "—"} | ${f.english || "—"} |`).join("\n");
-  const rawLines = lines
-    .map((l) => `- ${l.text}${l.review ? " _(review)_" : ""}`)
-    .join("\n");
-
-  const sections: string[] = [
-    `# ${DOC_META[docType].title} — ${docName} (Page ${pageNum})`,
-    "",
-    "| Field | Nepali | English |",
-    "| :--- | :--- | :--- |",
-    tableRows || "| — | — | — |",
-  ];
-
-  const renderedTables = tables
-    .map((t) => (t.markdown && t.markdown.trim() ? t.markdown.trim() : toMarkdownTable(t.grid)))
-    .filter(Boolean);
-  if (renderedTables.length > 0) {
-    sections.push("", "## Detected Tables", "", renderedTables.join("\n\n"));
-  }
-
-  sections.push("", "## Raw OCR Lines", rawLines || "_No text detected._");
-  return sections.join("\n");
-}
+export { buildJsonExport, buildMarkdown } from "./export";
 
 /** Realistic instant demo samples for all 4 document types (shows intentional blurry OCR typos getting auto-snapped!). */
 export function getDemoSample(docType: DocType): ParsedDocument {

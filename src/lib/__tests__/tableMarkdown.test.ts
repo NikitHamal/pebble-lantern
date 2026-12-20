@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { buildMarkdown, parseDocument } from "../docParsers";
-import { toMarkdownTable } from "../table";
+import { buildJsonExport, buildMarkdown, parseDocument, type ExtractedField } from "../docParsers";
+import { escapeMarkdownCell, toMarkdownTable } from "../table";
 import type { LineResult, TableResult } from "../ocrClient";
 
 describe("table Markdown rendering and output surfacing", () => {
@@ -19,6 +19,28 @@ describe("table Markdown rendering and output surfacing", () => {
         "| Note \\| A Line 2 | 0.00 | 0.00 |",
       ].join("\n")
     );
+  });
+
+  it("handles merged/empty cells and skips empty tables cleanly in toMarkdownTable", () => {
+    expect(toMarkdownTable([])).toBe("");
+    expect(toMarkdownTable([[]])).toBe("");
+    expect(toMarkdownTable([["", "  "], ["\n", ""]])).toBe("");
+
+    const ragged = toMarkdownTable([
+      ["Header | 1", "Header 2", "Header 3"],
+      ["Spanning\r\nCell"],
+    ]);
+    expect(ragged).toBe(
+      [
+        "| Header \\| 1 | Header 2 | Header 3 |",
+        "| --- | --- | --- |",
+        "| Spanning Cell |  |  |",
+      ].join("\n")
+    );
+  });
+
+  it("escapes pipes and collapses newlines in escapeMarkdownCell", () => {
+    expect(escapeMarkdownCell("  A | B\r\nC\n\nD  ")).toBe("A \\| B C D");
   });
 
   it("includes detected tables and review annotations in buildMarkdown", () => {
@@ -126,5 +148,147 @@ describe("table Markdown rendering and output surfacing", () => {
     expect(parsedClearance.fields.find((f) => f.key === "fiscalYear")?.english).toBe("2080/81");
     expect(parsedClearance.fields.find((f) => f.key === "taxableIncome")?.nepali).toBe("८,५०,०००.००");
     expect(parsedClearance.fields.find((f) => f.key === "taxPaid")?.nepali).toBe("२५,५००.००");
+  });
+
+  it("escapes pipes and newlines in field cells and filters table cell lines from Raw OCR Lines", () => {
+    const fields: ExtractedField[] = [
+      {
+        key: "applicantName",
+        label: "Name | Alias",
+        labelNe: "नाम",
+        nepali: "राम | बहादुर\nथापा",
+        english: "Ram | Bahadur\r\nThapa",
+        group: "identity",
+      },
+    ];
+    const lines: LineResult[] = [
+      { box: [10, 10, 200, 20], text: "Header line", confidence: 0.95, ms: 5, isTableCell: false },
+      { box: [10, 100, 100, 20], text: "Cell value 1", confidence: 0.91, ms: 5, isTableCell: true },
+      { box: [120, 100, 100, 20], text: "Cell value 2", confidence: 0.92, ms: 5, isTableCell: true },
+    ];
+    const table: TableResult = {
+      box: [10, 90, 220, 50],
+      rows: 2,
+      cols: 2,
+      grid: [
+        ["Col A", "Col B"],
+        ["Cell value 1", "Cell value 2"],
+      ],
+      cells: [
+        { row: 0, col: 0, rowSpan: 1, colSpan: 1, text: "Col A" },
+        { row: 0, col: 1, rowSpan: 1, colSpan: 1, text: "Col B" },
+        { row: 1, col: 0, rowSpan: 1, colSpan: 1, text: "Cell value 1" },
+        { row: 1, col: 1, rowSpan: 1, colSpan: 1, text: "Cell value 2" },
+      ],
+      markdown: "",
+    };
+
+    const md = buildMarkdown("receipt.png", 1, "tax_receipt", fields, lines, [table]);
+    expect(md).toContain("| Name \\| Alias | राम \\| बहादुर थापा | Ram \\| Bahadur Thapa |");
+    expect(md).toContain("## Detected Tables");
+    expect(md).toContain("| Col A | Col B |");
+    expect(md).toContain("| Cell value 1 | Cell value 2 |");
+
+    const rawSection = md.split("## Raw OCR Lines")[1] ?? "";
+    expect(rawSection).toContain("- Header line");
+    expect(rawSection).not.toContain("- Cell value 1");
+    expect(rawSection).not.toContain("- Cell value 2");
+  });
+
+  it("omits Detected Tables when zero or only empty tables exist", () => {
+    const lines: LineResult[] = [{ box: [0, 0, 100, 20], text: "Plain line", confidence: 0.9, ms: 5 }];
+    const emptyTable: TableResult = {
+      box: [0, 40, 100, 40],
+      rows: 1,
+      cols: 2,
+      grid: [["", "  "]],
+      cells: [],
+      markdown: "",
+    };
+
+    const mdNone = buildMarkdown("doc.png", 1, "citizenship", [], lines, []);
+    expect(mdNone).not.toContain("## Detected Tables");
+
+    const mdEmpty = buildMarkdown("doc.png", 1, "citizenship", [], lines, [emptyTable]);
+    expect(mdEmpty).not.toContain("## Detected Tables");
+  });
+
+  it("exports tables with span metadata and isTableCell on lines in buildJsonExport", () => {
+    const fields: ExtractedField[] = [
+      { key: "panNo", label: "PAN", labelNe: "प्यान", nepali: "६०९८२१४५३", english: "609821453", group: "financial" },
+    ];
+    const lines: LineResult[] = [
+      { box: [10, 10, 120, 20], text: "Top line", confidence: 0.9512, ms: 6 },
+      { box: [10, 80, 90, 20], text: "Merged cell", confidence: 0.8123, ms: 6, isTableCell: true, review: true },
+    ];
+    const table: TableResult = {
+      box: [10, 70, 300, 80],
+      rows: 2,
+      cols: 2,
+      grid: [
+        ["Merged cell", ""],
+        ["Row 2 A", "Row 2 B"],
+      ],
+      cells: [
+        { row: 0, col: 0, rowSpan: 1, colSpan: 2, text: "Merged cell" },
+        { row: 1, col: 0, rowSpan: 1, colSpan: 1, text: "Row 2 A" },
+        { row: 1, col: 1, rowSpan: 1, colSpan: 1, text: "Row 2 B" },
+      ],
+      markdown: toMarkdownTable([
+        ["Merged cell", ""],
+        ["Row 2 A", "Row 2 B"],
+      ]),
+    };
+
+    const parsed = JSON.parse(
+      buildJsonExport({
+        file: "tax.pdf",
+        page: 2,
+        pageCount: 3,
+        documentType: "tax_clearance",
+        fields,
+        tables: [table],
+        lines,
+      })
+    );
+
+    expect(parsed.file).toBe("tax.pdf");
+    expect(parsed.page).toBe(2);
+    expect(parsed.pageCount).toBe(3);
+    expect(parsed.documentType).toBe("tax_clearance");
+    expect(parsed.fields).toEqual({ panNo: { nepali: "६०९८२१४५३", english: "609821453" } });
+    expect(parsed.tables).toHaveLength(1);
+    expect(parsed.tables[0]).toMatchObject({
+      box: [10, 70, 300, 80],
+      rows: 2,
+      cols: 2,
+      grid: [
+        ["Merged cell", ""],
+        ["Row 2 A", "Row 2 B"],
+      ],
+      cells: [
+        { row: 0, col: 0, rowSpan: 1, colSpan: 2, text: "Merged cell" },
+        { row: 1, col: 0, rowSpan: 1, colSpan: 1, text: "Row 2 A" },
+        { row: 1, col: 1, rowSpan: 1, colSpan: 1, text: "Row 2 B" },
+      ],
+    });
+    expect(parsed.lines).toEqual([
+      { text: "Top line", confidence: 0.951, box: [10, 10, 120, 20], isTableCell: false },
+      { text: "Merged cell", confidence: 0.812, box: [10, 80, 90, 20], isTableCell: true, review: true },
+    ]);
+
+    const emptyParsed = JSON.parse(
+      buildJsonExport({
+        file: null,
+        page: 1,
+        pageCount: 1,
+        documentType: "citizenship",
+        fields: [],
+        tables: [],
+        lines: [],
+      })
+    );
+    expect(emptyParsed.tables).toEqual([]);
+    expect(emptyParsed.lines).toEqual([]);
   });
 });

@@ -31,6 +31,22 @@ interface Segment {
   end: number;
 }
 
+interface VerticalSegment {
+  x: number;
+  start: number;
+  end: number;
+}
+
+interface CachedRowVerticals {
+  x0: number;
+  x1: number;
+  y0: number;
+  y1: number;
+  xs: number[];
+}
+
+const MIN_VERTICAL_RUN = 12;
+
 /** Clusters adjacent 1D coordinates within `tol` pixels into their mean position. */
 function clusterPositions(vals: number[], tol = 6): number[] {
   if (!vals.length) return [];
@@ -116,10 +132,87 @@ function findHorizontalLines(dark: Uint8Array, W: number, H: number, minLen: num
   return segs;
 }
 
-/** Detects vertical dark lines that bridge from `y0` to `y1` inside [x0..x1]. */
+/** Precomputes all vertical dark runs (>= 12 dark pixels, ±1px band, tolerating <= 5px gaps) in one row-major pass. */
+function precomputeVerticalSegments(dark: Uint8Array, W: number, H: number): VerticalSegment[] {
+  const curRun = new Int32Array(W);
+  const curStart = new Int32Array(W);
+  const gap = new Uint8Array(W);
+  const lastDarkY = new Int32Array(W);
+  const segs: VerticalSegment[] = [];
+  let activeCount = 0;
+
+  for (let y = 0; y < H; y++) {
+    let off = y * W;
+    let xStart = 0;
+    if (activeCount === 0) {
+      const nextDark = dark.indexOf(1, off);
+      if (nextDark === -1) break;
+      y = (nextDark / W) | 0;
+      off = y * W;
+      xStart = Math.max(0, nextDark - off - 1);
+    }
+    for (let x = xStart; x < W; x++) {
+      const hit = dark[off + x] || (x > 0 && dark[off + x - 1]) || (x + 1 < W && dark[off + x + 1]);
+      if (hit) {
+        if (curRun[x] === 0) {
+          curStart[x] = y;
+          activeCount++;
+        }
+        curRun[x]++;
+        lastDarkY[x] = y;
+        gap[x] = 0;
+      } else if (curRun[x] > 0) {
+        const g = gap[x] + 1;
+        if (g > 5) {
+          if (curRun[x] >= MIN_VERTICAL_RUN) {
+            segs.push({ x, start: curStart[x], end: lastDarkY[x] });
+          }
+          curRun[x] = 0;
+          gap[x] = 0;
+          activeCount--;
+        } else {
+          gap[x] = g;
+        }
+      }
+    }
+  }
+
+  if (activeCount > 0) {
+    for (let x = 0; x < W; x++) {
+      if (curRun[x] >= MIN_VERTICAL_RUN) {
+        segs.push({ x, start: curStart[x], end: lastDarkY[x] });
+      }
+    }
+  }
+
+  segs.sort((a, b) => a.x - b.x || a.start - b.start);
+  return segs;
+}
+
+/** Returns the first index in sorted `vSegs` whose `x >= targetX`. */
+function lowerBoundX(vSegs: VerticalSegment[], targetX: number): number {
+  let lo = 0;
+  let hi = vSegs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (vSegs[mid].x < targetX) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Checks whether any precomputed vertical segment falls in `[x0..x1]`. */
+function hasVerticalSegmentInRange(vSegs: VerticalSegment[], x0: number, x1: number): boolean {
+  if (x0 > x1 || !vSegs.length) return false;
+  const idx = lowerBoundX(vSegs, x0);
+  return idx < vSegs.length && vSegs[idx].x <= x1;
+}
+
+/** Detects vertical dark lines that bridge from `y0` to `y1` inside [x0..x1] using precomputed segments. */
 function findVerticalLinesInBand(
   dark: Uint8Array,
   W: number,
+  vSegs: VerticalSegment[],
   x0: number,
   x1: number,
   y0: number,
@@ -127,11 +220,24 @@ function findVerticalLinesInBand(
   requireEndpoints = false
 ): number[] {
   const bandH = y1 - y0 + 1;
-  if (bandH < 14) return [];
-  const minRun = Math.max(12, Math.floor(bandH * (requireEndpoints ? 0.78 : 0.5)));
+  if (bandH < 14 || !vSegs.length) return [];
+  const minRun = Math.max(MIN_VERTICAL_RUN, Math.floor(bandH * (requireEndpoints ? 0.78 : 0.5)));
   const maxGap = 5;
   const xs: number[] = [];
-  for (let x = x0; x <= x1; x++) {
+  let lastCheckedX = -1;
+
+  for (let i = lowerBoundX(vSegs, x0); i < vSegs.length; i++) {
+    const seg = vSegs[i];
+    const x = seg.x;
+    if (x > x1) break;
+    if (x === lastCheckedX) continue;
+
+    if (requireEndpoints && (seg.start > y0 + 6 || seg.end < y1 - 6)) continue;
+    const overlapStart = seg.start > y0 ? seg.start : y0;
+    const overlapEnd = seg.end < y1 ? seg.end : y1;
+    if (overlapEnd - overlapStart + 1 < minRun) continue;
+
+    lastCheckedX = x;
     const xL = x > 0 ? x - 1 : x;
     const xR = x + 1 < W ? x + 1 : x;
     let bestRun = 0;
@@ -406,12 +512,16 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
     .sort((a, b) => a.pos - b.pos);
   if (hLines.length < 2) return { tables: [], cleanGray };
 
+  const vSegs = precomputeVerticalSegments(dark, W, H);
+  if (vSegs.length < 2) return { tables: [], cleanGray };
+
   const used = new Uint8Array(hLines.length);
   const tables: DetectedTable[] = [];
 
   for (let i = 0; i < hLines.length; i++) {
     if (used[i]) continue;
     const groupIdx: number[] = [i];
+    const groupRowVs: CachedRowVerticals[] = [];
     let gx0 = hLines[i].start;
     let gx1 = hLines[i].end;
 
@@ -424,17 +534,12 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
       const dy = cand.pos - last.pos;
       if (overlap < 0.7 * minSpan || dy < 12 || dy > H * 0.6) continue;
 
-      const vBetween = findVerticalLinesInBand(
-        dark,
-        W,
-        Math.max(0, Math.min(gx0, cand.start) - 4),
-        Math.min(W - 1, Math.max(gx1, cand.end) + 4),
-        last.pos,
-        cand.pos,
-        true
-      );
+      const bandX0 = Math.max(0, Math.min(gx0, cand.start) - 4);
+      const bandX1 = Math.min(W - 1, Math.max(gx1, cand.end) + 4);
+      const vBetween = findVerticalLinesInBand(dark, W, vSegs, bandX0, bandX1, last.pos, cand.pos, true);
       if (vBetween.length >= 2) {
         groupIdx.push(j);
+        groupRowVs.push({ x0: bandX0, x1: bandX1, y0: last.pos, y1: cand.pos, xs: vBetween });
         gx0 = Math.min(gx0, cand.start);
         gx1 = Math.max(gx1, cand.end);
       }
@@ -452,19 +557,19 @@ export function detectTables(gray: Float32Array, W: number, H: number): {
     const y1 = rowYs[rowYs.length - 1];
 
     // Collect candidate vertical dividers and keep partial column dividers (minRowsForCol = 1)
-    const allVXs: number[] = [
-      ...findVerticalLinesInBand(dark, W, Math.max(0, gx0 - 5), Math.min(W - 1, gx1 + 5), y0, y1, false),
-    ];
+    const tableX0 = Math.max(0, gx0 - 5);
+    const tableX1 = Math.min(W - 1, gx1 + 5);
+    const allVXs: number[] = [...findVerticalLinesInBand(dark, W, vSegs, tableX0, tableX1, y0, y1, false)];
     for (let r = 0; r < nRows; r++) {
-      const rv = findVerticalLinesInBand(
-        dark,
-        W,
-        Math.max(0, gx0 - 5),
-        Math.min(W - 1, gx1 + 5),
-        rowYs[r],
-        rowYs[r + 1],
-        true
-      );
+      const cached = groupRowVs[r];
+      const rv =
+        cached &&
+        cached.y0 === rowYs[r] &&
+        cached.y1 === rowYs[r + 1] &&
+        !hasVerticalSegmentInRange(vSegs, tableX0, cached.x0 - 1) &&
+        !hasVerticalSegmentInRange(vSegs, cached.x1 + 1, tableX1)
+          ? cached.xs
+          : findVerticalLinesInBand(dark, W, vSegs, tableX0, tableX1, rowYs[r], rowYs[r + 1], true);
       for (const vx of rv) allVXs.push(vx);
     }
     const candXs = clusterPositions(allVXs, 6);
@@ -607,12 +712,18 @@ export function boxInsideTables(box: Box, tables: DetectedTable[]): boolean {
   return false;
 }
 
+/** Escapes pipe characters and collapses newlines for safe GFM table cells. */
+export function escapeMarkdownCell(s: string): string {
+  return s.replace(/\|/g, "\\|").replace(/[\r\n]+/g, " ").trim();
+}
+
 /** Formats a 2D string grid into a clean GitHub-Flavored Markdown table. */
 export function toMarkdownTable(grid: string[][]): string {
   if (!grid.length) return "";
   const cols = Math.max(...grid.map((r) => r.length));
-  const esc = (s: string) => s.replace(/\|/g, "\\|").replace(/\n+/g, " ").trim();
-  const norm = grid.map((r) => Array.from({ length: cols }, (_, i) => esc(r[i] ?? "")));
+  if (cols <= 0) return "";
+  const norm = grid.map((r) => Array.from({ length: cols }, (_, i) => escapeMarkdownCell(r[i] ?? "")));
+  if (norm.every((r) => r.every((c) => !c))) return "";
   const header = `| ${norm[0].join(" | ")} |`;
   const sep = `| ${Array(cols).fill("---").join(" | ")} |`;
   const body = norm.slice(1).map((r) => `| ${r.join(" | ")} |`);
