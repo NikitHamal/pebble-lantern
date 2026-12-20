@@ -1,11 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { getDemoSample } from "../docParsers";
+import { getDemoSample, type ExtractedField } from "../docParsers";
 import {
   applyFieldNormalization,
+  buildNepaliEditUpdates,
+  getDependentFieldPatches,
   getDistrictContextForField,
   normalizeFieldValue,
   toCleanEnglish,
 } from "../fieldNormalizer";
+
+function applyUpdates(fields: ExtractedField[], updates: ReturnType<typeof buildNepaliEditUpdates>): ExtractedField[] {
+  return updates.reduce(
+    (acc, u) => acc.map((f) => (f.key === u.key ? { ...f, ...u.patch } : f)),
+    fields
+  );
+}
 
 describe("Shared field normalization consistency across parsing, line assignment, and manual editing", () => {
   it("produces identical nepali, english, snapped, badge, and derived amountWords patches across App line assignment and FieldEditor edits", () => {
@@ -97,5 +106,176 @@ describe("Shared field normalization consistency across parsing, line assignment
       english: "Male",
     });
     expect(normalizeFieldValue("sex", "अन्य").patch.nepali).toBe("अन्य");
+  });
+});
+
+describe("Raw Nepali typing preservation and blur/Enter commit", () => {
+  it("preserves trailing spaces during live typing and trims on commit", () => {
+    const sample = getDemoSample("citizenship");
+    const nameField = sample.fields.find((f) => f.key === "fullName")!;
+
+    const liveUpdates = buildNepaliEditUpdates(sample.fields, nameField, "राम ", "live");
+    const afterLive = applyUpdates(sample.fields, liveUpdates);
+    const liveName = afterLive.find((f) => f.key === "fullName")!;
+
+    expect(liveName.nepali).toBe("राम ");
+    expect(liveName.english).toBe("Ram");
+    expect(liveName.snapped).toBe(false);
+
+    const commitUpdates = buildNepaliEditUpdates(afterLive, liveName, liveName.nepali, "commit");
+    const afterCommit = applyUpdates(afterLive, commitUpdates);
+    const committedName = afterCommit.find((f) => f.key === "fullName")!;
+
+    expect(committedName.nepali).toBe("राम");
+    expect(committedName.english).toBe("Ram");
+  });
+
+  it("preserves partial district and municipality prefixes during live typing and snaps on commit", () => {
+    const sample = getDemoSample("citizenship");
+    const districtField = sample.fields.find((f) => f.key === "district")!;
+
+    // Backspacing "काठमाडौं" to "काठमा" must NOT re-expand during onChange
+    const liveDistUpdates = buildNepaliEditUpdates(sample.fields, districtField, "काठमा", "live");
+    const afterLiveDist = applyUpdates(sample.fields, liveDistUpdates);
+    const liveDist = afterLiveDist.find((f) => f.key === "district")!;
+
+    expect(liveDist.nepali).toBe("काठमा");
+    expect(liveDist.english).toBe("Kathmandu");
+    expect(liveDist.snapped).toBe(false);
+
+    // Committing on blur/Enter snaps to canonical district name
+    const commitDistUpdates = buildNepaliEditUpdates(afterLiveDist, liveDist, liveDist.nepali, "commit");
+    const afterCommitDist = applyUpdates(afterLiveDist, commitDistUpdates);
+    const committedDist = afterCommitDist.find((f) => f.key === "district")!;
+
+    expect(committedDist.nepali).toBe("काठमाडौं");
+    expect(committedDist.english).toBe("Kathmandu");
+    expect(committedDist.snapped).toBe(true);
+
+    // Partial municipality prefix in Rautahat ("गौरा") must stay editable until commit
+    const inRautahat = applyFieldNormalization(sample.fields, "district", "रौतहट");
+    const munField = inRautahat.find((f) => f.key === "municipality")!;
+    const liveMunUpdates = buildNepaliEditUpdates(inRautahat, munField, "गौरा", "live");
+    const afterLiveMun = applyUpdates(inRautahat, liveMunUpdates);
+    const liveMun = afterLiveMun.find((f) => f.key === "municipality")!;
+
+    expect(liveMun.nepali).toBe("गौरा");
+    expect(liveMun.snapped).toBe(false);
+
+    const commitMunUpdates = buildNepaliEditUpdates(afterLiveMun, liveMun, liveMun.nepali, "commit");
+    const afterCommitMun = applyUpdates(afterLiveMun, commitMunUpdates);
+    const committedMun = afterCommitMun.find((f) => f.key === "municipality")!;
+
+    expect(committedMun.nepali).toBe("गौर नगरपालिका");
+    expect(committedMun.english).toBe("Gaur Municipality");
+    expect(committedMun.snapped).toBe(true);
+  });
+
+  it("restores rawOcr without snapping when reverted", () => {
+    const sample = getDemoSample("citizenship");
+    const districtField: ExtractedField = {
+      ...sample.fields.find((f) => f.key === "district")!,
+      nepali: "काठमाडौं",
+      rawOcr: "काठमान्डौ",
+      snapped: true,
+    };
+    const fields = sample.fields.map((f) => (f.key === "district" ? districtField : f));
+
+    const revertUpdates = buildNepaliEditUpdates(fields, districtField, districtField.rawOcr!, "revert");
+    const afterRevert = applyUpdates(fields, revertUpdates);
+    const reverted = afterRevert.find((f) => f.key === "district")!;
+
+    expect(reverted.nepali).toBe("काठमान्डौ");
+    expect(reverted.snapped).toBe(false);
+  });
+});
+
+describe("Cascading dependent field recalculation on district changes", () => {
+  it("updates Lalpurja area from Ropani (596.17 sq. m) to Bigha (7500.68 sq. m) when district changes from Kathmandu to Rautahat", () => {
+    const sample = getDemoSample("lalpurja");
+    let fields = applyFieldNormalization(sample.fields, "district", "काठमाडौं");
+    fields = applyFieldNormalization(fields, "area", "१-२-३");
+
+    const beforeArea = fields.find((f) => f.key === "area")!;
+    expect(beforeArea.english).toContain("596.17 sq. m");
+
+    // Path A: applyFieldNormalization (OCR line assignment)
+    const assignedRautahat = applyFieldNormalization(fields, "district", "रौतहट");
+    const assignedArea = assignedRautahat.find((f) => f.key === "area")!;
+    expect(assignedArea.nepali).toBe("१-२-३");
+    expect(assignedArea.english).toContain("7500.68 sq. m");
+    expect(assignedArea.badge).toBe("Area Converted");
+
+    // Path B: FieldEditor live edit (even before blur)
+    const distField = fields.find((f) => f.key === "district")!;
+    const liveUpdates = buildNepaliEditUpdates(fields, distField, "रौतहट", "live");
+    const areaUpdate = liveUpdates.find((u) => u.key === "area");
+    expect(areaUpdate).toBeDefined();
+    expect(areaUpdate?.patch.nepali).toBeUndefined();
+
+    const editedRautahat = applyUpdates(fields, liveUpdates);
+    const editedArea = editedRautahat.find((f) => f.key === "area")!;
+    expect(editedArea.nepali).toBe("१-२-३");
+    expect(editedArea.english).toContain("7500.68 sq. m");
+  });
+
+  it("re-disambiguates municipality and birthMunicipality without modifying dependent nepali strings", () => {
+    const sample = getDemoSample("citizenship");
+    let fields = applyFieldNormalization(sample.fields, "district", "ललितपुर");
+    fields = applyFieldNormalization(fields, "birthDistrict", "");
+    fields = applyFieldNormalization(fields, "municipality", "गोदावरी नगरपालिका");
+    fields = applyFieldNormalization(fields, "birthMunicipality", "गोदावरी नगरपालिका");
+
+    expect(fields.find((f) => f.key === "municipality")?.badge).toBe("Lalitpur");
+    expect(fields.find((f) => f.key === "birthMunicipality")?.badge).toBe("Lalitpur");
+
+    // Changing district to Kailali updates both municipality and birthMunicipality (since birthDistrict is empty)
+    const depPatches = getDependentFieldPatches(fields, "district", {
+      nepali: "कैलाली",
+      english: "Kailali",
+    });
+    expect(depPatches.municipality?.badge).toBe("Kailali");
+    expect(depPatches.municipality?.nepali).toBeUndefined();
+    expect(depPatches.birthMunicipality?.badge).toBe("Kailali");
+    expect(depPatches.birthMunicipality?.nepali).toBeUndefined();
+
+    const afterKailali = applyFieldNormalization(fields, "district", "कैलाली");
+    expect(afterKailali.find((f) => f.key === "municipality")?.badge).toBe("Kailali");
+    expect(afterKailali.find((f) => f.key === "birthMunicipality")?.badge).toBe("Kailali");
+
+    // Setting birthDistrict to Lalitpur re-disambiguates birthMunicipality only
+    const afterBirthLalitpur = applyFieldNormalization(afterKailali, "birthDistrict", "ललितपुर");
+    expect(afterBirthLalitpur.find((f) => f.key === "birthMunicipality")?.badge).toBe("Lalitpur");
+    expect(afterBirthLalitpur.find((f) => f.key === "municipality")?.badge).toBe("Kailali");
+
+    // With birthDistrict populated, changing district does NOT touch birthMunicipality
+    const depWithBirthDist = getDependentFieldPatches(afterBirthLalitpur, "district", {
+      nepali: "काठमाडौं",
+      english: "Kathmandu",
+    });
+    expect(depWithBirthDist.birthMunicipality).toBeUndefined();
+
+    // Clearing birthDistrict falls back to permanent district (Kailali)
+    const afterClearBirthDist = applyFieldNormalization(afterBirthLalitpur, "birthDistrict", "");
+    expect(afterClearBirthDist.find((f) => f.key === "birthMunicipality")?.badge).toBe("Kailali");
+  });
+
+  it("skips empty dependent fields and re-normalizes non-empty office/issuingOffice fields", () => {
+    const sample = getDemoSample("lalpurja");
+    const fields = sample.fields.map((f) => {
+      if (f.key === "municipality") return { ...f, nepali: "", english: "" };
+      if (f.key === "area") return { ...f, nepali: "", english: "" };
+      if (f.key === "office") return { ...f, nepali: "आन्तरिक राजस्व कार्यालय, गोदावरी", english: "" };
+      return f;
+    });
+
+    const depPatches = getDependentFieldPatches(fields, "district", {
+      nepali: "कैलाली",
+      english: "Kailali",
+    });
+    expect(depPatches.municipality).toBeUndefined();
+    expect(depPatches.area).toBeUndefined();
+    expect(depPatches.office?.english).toBe("Inland Revenue Office, Godawari Municipality");
+    expect(depPatches.office?.nepali).toBeUndefined();
   });
 });

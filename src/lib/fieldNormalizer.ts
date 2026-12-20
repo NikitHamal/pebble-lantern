@@ -283,20 +283,146 @@ export function normalizeFieldValue(
   return { patch };
 }
 
+const DISTRICT_DEPENDENT_KEYS = ["municipality", "area", "issuingOffice", "office"] as const;
+
 /** Resolves the relevant district context for a field from the current document's fields array. */
 export function getDistrictContextForField(
   fields: readonly ExtractedField[],
   fieldKey: string
 ): FieldNormalizationContext {
   const districtKey = fieldKey === "birthMunicipality" ? "birthDistrict" : "district";
-  const distField = fields.find((f) => f.key === districtKey) || fields.find((f) => f.key === "district");
-  const district = distField?.english?.trim() || distField?.nepali?.trim() || undefined;
-  return district ? { district } : {};
+  const primary = fields.find((f) => f.key === districtKey);
+  const primaryDistrict = primary?.english?.trim() || primary?.nepali?.trim();
+  if (primaryDistrict) return { district: primaryDistrict };
+
+  if (districtKey !== "district") {
+    const fallback = fields.find((f) => f.key === "district");
+    const fallbackDistrict = fallback?.english?.trim() || fallback?.nepali?.trim();
+    if (fallbackDistrict) return { district: fallbackDistrict };
+  }
+
+  return {};
+}
+
+/**
+ * Computes re-normalized patches for dependent fields when `district` or `birthDistrict` changes.
+ * Intentionally omits `nepali` from returned patches so dependent fields keep their existing
+ * Nepali string and do not record false Nepali edit diffs.
+ */
+export function getDependentFieldPatches(
+  fields: readonly ExtractedField[],
+  changedKey: string,
+  nextDistrictPatch: Partial<Pick<ExtractedField, "nepali" | "english">>
+): Record<string, Partial<ExtractedField>> {
+  if (changedKey !== "district" && changedKey !== "birthDistrict") {
+    return {};
+  }
+
+  const nextValue = nextDistrictPatch.english?.trim() || nextDistrictPatch.nepali?.trim() || undefined;
+  let dependentKeys: string[];
+  let ctx: FieldNormalizationContext;
+
+  if (changedKey === "district") {
+    const birthDistField = fields.find((f) => f.key === "birthDistrict");
+    const hasBirthDistrict = Boolean(birthDistField?.english?.trim() || birthDistField?.nepali?.trim());
+    dependentKeys = hasBirthDistrict
+      ? [...DISTRICT_DEPENDENT_KEYS]
+      : [...DISTRICT_DEPENDENT_KEYS, "birthMunicipality"];
+    ctx = nextValue ? { district: nextValue } : {};
+  } else {
+    dependentKeys = ["birthMunicipality"];
+    if (nextValue) {
+      ctx = { district: nextValue };
+    } else {
+      const distField = fields.find((f) => f.key === "district");
+      const fallbackDistrict = distField?.english?.trim() || distField?.nepali?.trim() || undefined;
+      ctx = fallbackDistrict ? { district: fallbackDistrict } : {};
+    }
+  }
+
+  const patches: Record<string, Partial<ExtractedField>> = {};
+  for (const depKey of dependentKeys) {
+    const depField = fields.find((f) => f.key === depKey);
+    if (!depField || !depField.nepali.trim()) continue;
+    const { patch: depPatch } = normalizeFieldValue(depKey, depField.nepali, ctx);
+    patches[depKey] = {
+      english: depPatch.english,
+      snapped: depPatch.snapped,
+      badge: depPatch.badge,
+    };
+  }
+
+  return patches;
+}
+
+export type NepaliEditMode = "live" | "commit" | "revert";
+
+export interface FieldUpdateEntry {
+  key: string;
+  patch: Partial<ExtractedField>;
+}
+
+/**
+ * Computes the field updates to dispatch for a Nepali input edit, commit (blur/Enter), or revert.
+ * - "live": keeps raw `val` in `nepali` (preserving trailing spaces and partial prefixes) while
+ *   updating live `english`, `badge`, `derivedPatches`, and dependent district fields.
+ * - "commit": applies canonical trimmed/snapped `patch.nepali` and `patch.snapped` once editing ends.
+ * - "revert": restores raw OCR text with `snapped: false` and updates derived/dependent fields.
+ */
+export function buildNepaliEditUpdates(
+  fields: readonly ExtractedField[],
+  field: ExtractedField,
+  val: string,
+  mode: NepaliEditMode
+): FieldUpdateEntry[] {
+  const initialRawOcr = field.initialRawOcr ?? field.rawOcr ?? field.nepali;
+  const ctx = getDistrictContextForField(fields, field.key);
+  const { patch, derivedPatches } = normalizeFieldValue(field.key, val, ctx);
+  const updates: FieldUpdateEntry[] = [];
+
+  if (mode === "commit") {
+    const primaryChanged =
+      patch.nepali !== field.nepali ||
+      patch.english !== field.english ||
+      patch.snapped !== Boolean(field.snapped) ||
+      patch.badge !== field.badge;
+    if (primaryChanged) {
+      updates.push({
+        key: field.key,
+        patch: { ...patch, userEdited: true, ...(initialRawOcr ? { initialRawOcr } : {}) },
+      });
+    }
+  } else {
+    updates.push({
+      key: field.key,
+      patch: {
+        ...patch,
+        nepali: val,
+        snapped: false,
+        userEdited: true,
+        ...(initialRawOcr ? { initialRawOcr } : {}),
+      },
+    });
+  }
+
+  if (derivedPatches) {
+    for (const [derivedKey, derivedPatch] of Object.entries(derivedPatches)) {
+      updates.push({ key: derivedKey, patch: derivedPatch });
+    }
+  }
+
+  const dependentPatches = getDependentFieldPatches(fields, field.key, patch);
+  for (const [depKey, depPatch] of Object.entries(dependentPatches)) {
+    updates.push({ key: depKey, patch: depPatch });
+  }
+
+  return updates;
 }
 
 /**
  * Convenience helper that normalizes a field value and returns the updated `ExtractedField[]`
- * with both the primary patch and any derived patches (such as `amountWords`) applied.
+ * with the primary patch, derived patches (such as `amountWords`), and dependent district
+ * patches applied.
  */
 export function applyFieldNormalization(
   fields: readonly ExtractedField[],
@@ -306,6 +432,7 @@ export function applyFieldNormalization(
 ): ExtractedField[] {
   const ctx = getDistrictContextForField(fields, fieldKey);
   const { patch, derivedPatches } = normalizeFieldValue(fieldKey, rawText, ctx);
+  const dependentPatches = getDependentFieldPatches(fields, fieldKey, patch);
 
   return fields.map((f) => {
     if (f.key === fieldKey) {
@@ -317,6 +444,9 @@ export function applyFieldNormalization(
     }
     if (derivedPatches && derivedPatches[f.key]) {
       return { ...f, ...derivedPatches[f.key] };
+    }
+    if (dependentPatches[f.key]) {
+      return { ...f, ...dependentPatches[f.key] };
     }
     return f;
   });
