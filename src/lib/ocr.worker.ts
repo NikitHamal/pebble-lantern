@@ -7,6 +7,7 @@
 
 import * as ort from "onnxruntime-web/wasm";
 import {
+  applyContrastBoost,
   dbBoxes,
   dbInputSize,
   estimateSkewAngle,
@@ -75,6 +76,7 @@ type WorkerIn =
       rgba: ArrayBuffer;
       width: number;
       height: number;
+      blurBoost?: boolean;
       mode: LayoutMode;
       options?: RunOptions;
     };
@@ -445,6 +447,9 @@ async function checkCached(baseUrl: string): Promise<boolean> {
     const { jobId, baseUrl, width, height, mode, options } = msg;
     latestJobId = jobId;
     const rgba = new Uint8ClampedArray(msg.rgba);
+    if (msg.blurBoost) {
+      applyContrastBoost(rgba);
+    }
     const denoise = options?.denoise ?? true;
     const shouldSuppressRed = options?.suppressRed ?? mode === "notebook";
     const enableDeskew = options?.deskew ?? true;

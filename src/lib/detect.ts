@@ -24,6 +24,18 @@ function boxMean(a: ArrayLike<number>, w: number, h: number, r: number): Float32
   return out;
 }
 
+/** Applies the RGB contrast boost `(v - 128) * 1.32 + 132` clamped to `[0, 255]`
+ *  in-place on an RGBA buffer while leaving the alpha channel untouched. */
+export function applyContrastBoost(rgba: Uint8ClampedArray): Uint8ClampedArray {
+  for (let i = 0; i < rgba.length; i += 4) {
+    for (let c = 0; c < 3; c++) {
+      const v = (rgba[i + c] - 128) * 1.32 + 132;
+      rgba[i + c] = v < 0 ? 0 : v > 255 ? 255 : v;
+    }
+  }
+  return rgba;
+}
+
 /** Converts RGBA to luminance. Red/pink margin suppression is opt-in (off by default) so
  *  Nepali citizenship crimson headers, emblems, stamps, and security patterns are preserved. */
 export function suppressRedMarks(

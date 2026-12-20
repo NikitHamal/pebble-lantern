@@ -181,6 +181,7 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
               src={imageUrl}
               alt="Scan"
               className="block w-full h-auto rounded-lg border border-[#E2DBD0]"
+              style={blurBoost ? { filter: "contrast(1.32) brightness(1.03)" } : undefined}
             />
             {showBoxes && imageSize && imageSize.w > 0 && (
               <svg
