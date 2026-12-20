@@ -28,6 +28,84 @@ export interface FieldEditDiff {
 export type SplitHint = "train" | "val" | "test";
 export type ConsentStatus = "user_consented" | "internal_only" | "unverified" | "commercial_approved";
 
+export const EXPORT_CONSENT_OPTIONS = [
+  "internal_only",
+  "user_consented",
+  "commercial_approved",
+] as const;
+
+export type SelectableConsentStatus = (typeof EXPORT_CONSENT_OPTIONS)[number];
+
+export const COMMERCIAL_CONSENT_STATUSES: ReadonlySet<ConsentStatus> = new Set([
+  "user_consented",
+  "commercial_approved",
+]);
+
+export const COMMERCIAL_ALLOWLIST_LICENSES = [
+  "proprietary-consented",
+  "CC-BY-4.0",
+  "CC0-1.0",
+  "CC-BY-3.0",
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unlicense",
+] as const;
+
+export type CommercialAllowlistLicense = (typeof COMMERCIAL_ALLOWLIST_LICENSES)[number];
+
+export const DEFAULT_EXPORT_CONSENT_STATUS: SelectableConsentStatus = "internal_only";
+export const DEFAULT_EXPORT_LICENSE_STATUS = "unspecified";
+
+export interface DatasetExportSelection {
+  consentStatus: SelectableConsentStatus;
+  licenseStatus: string;
+  commercialConsentConfirmed: boolean;
+}
+
+export function createDefaultExportSelection(): DatasetExportSelection {
+  return {
+    consentStatus: DEFAULT_EXPORT_CONSENT_STATUS,
+    licenseStatus: DEFAULT_EXPORT_LICENSE_STATUS,
+    commercialConsentConfirmed: false,
+  };
+}
+
+export function isCommercialConsentStatus(status: ConsentStatus): boolean {
+  return COMMERCIAL_CONSENT_STATUSES.has(status);
+}
+
+export function isAllowlistedCommercialLicense(license: string): boolean {
+  return (COMMERCIAL_ALLOWLIST_LICENSES as readonly string[]).includes(license);
+}
+
+export function validateExportSelection(selection: DatasetExportSelection): {
+  valid: boolean;
+  commercialEligible: boolean;
+  error?: string;
+} {
+  if (!isCommercialConsentStatus(selection.consentStatus)) {
+    return { valid: true, commercialEligible: false };
+  }
+  if (!isAllowlistedCommercialLicense(selection.licenseStatus)) {
+    return {
+      valid: false,
+      commercialEligible: false,
+      error: "Select an allowlisted commercial license (such as proprietary-consented or CC-BY-4.0).",
+    };
+  }
+  if (!selection.commercialConsentConfirmed) {
+    return {
+      valid: false,
+      commercialEligible: false,
+      error: "Confirm that you have rights and consent to export these crops for commercial retraining.",
+    };
+  }
+  return { valid: true, commercialEligible: true };
+}
+
 export interface ExportBundleOptions {
   modelVersion?: string;
   modelAssetsSha256?: Record<string, string>;
@@ -134,6 +212,16 @@ export function resolveExportLabel(field: ExtractedField): ResolvedExportLabel {
   return { status: "verified", label: reconstructed, reconstructed: true };
 }
 
+export interface ResolvedPageCanvas {
+  canvas: HTMLCanvasElement;
+  /** Defaults to true for lazily loaded canvases so they are zeroed in a finally block after cropping. */
+  temporary?: boolean;
+  /** Optional cleanup hook invoked in a finally block after cropping this page. */
+  release?: () => void;
+}
+
+export type PageCanvasLoader = () => Promise<HTMLCanvasElement | ResolvedPageCanvas | null>;
+
 export interface ExportPageInput {
   docId: string;
   docName: string;
@@ -143,7 +231,17 @@ export interface ExportPageInput {
   suppressRedMarks: boolean;
   fields: ExtractedField[];
   droppedLines: LineResult[];
-  rawCanvas: HTMLCanvasElement | null;
+  rawCanvas?: HTMLCanvasElement | null;
+  loadRawCanvas?: PageCanvasLoader;
+}
+
+export interface ExportPageFailure {
+  docId: string;
+  docName: string;
+  pageNumber: number;
+  reason: string;
+  skippedVerifiedCount: number;
+  skippedHardCropCount: number;
 }
 
 export interface ExportBundleResult {
@@ -152,6 +250,7 @@ export interface ExportBundleResult {
   hardCropCount: number;
   labelsCsv: string;
   metadataJsonl: string;
+  failedPages: ExportPageFailure[];
 }
 
 export type CropPngEncoder = (
@@ -240,35 +339,157 @@ export async function buildActiveLearningBundle(
 
   let verifiedIdx = 0;
   let hardIdx = 0;
+  const failedPages: ExportPageFailure[] = [];
 
   for (const page of pages) {
+    const exportableFields = page.fields.filter(
+      (field) => field.userEdited && Boolean(field.nepali.trim()) && Boolean(field.sourceBox)
+    );
+    if (exportableFields.length === 0 && page.droppedLines.length === 0) {
+      continue;
+    }
+
+    let resolvedCanvas: HTMLCanvasElement | null =
+      page.rawCanvas && page.rawCanvas.width > 0 && page.rawCanvas.height > 0 ? page.rawCanvas : null;
+    let isTemporaryCanvas = false;
+    let releaseCanvas: (() => void) | undefined;
+
+    if (!resolvedCanvas) {
+      if (!page.loadRawCanvas) {
+        failedPages.push({
+          docId: page.docId,
+          docName: page.docName,
+          pageNumber: page.pageNumber,
+          reason: "missing_canvas",
+          skippedVerifiedCount: exportableFields.length,
+          skippedHardCropCount: page.droppedLines.length,
+        });
+        continue;
+      }
+
+      try {
+        const loaded = await page.loadRawCanvas();
+        if (!loaded) {
+          failedPages.push({
+            docId: page.docId,
+            docName: page.docName,
+            pageNumber: page.pageNumber,
+            reason: "canvas_render_returned_null",
+            skippedVerifiedCount: exportableFields.length,
+            skippedHardCropCount: page.droppedLines.length,
+          });
+          continue;
+        }
+        if ("canvas" in loaded) {
+          resolvedCanvas = loaded.canvas;
+          isTemporaryCanvas = loaded.temporary ?? true;
+          releaseCanvas = loaded.release;
+        } else {
+          resolvedCanvas = loaded;
+          isTemporaryCanvas = true;
+        }
+      } catch (err) {
+        failedPages.push({
+          docId: page.docId,
+          docName: page.docName,
+          pageNumber: page.pageNumber,
+          reason: err instanceof Error && err.message ? err.message : String(err),
+          skippedVerifiedCount: exportableFields.length,
+          skippedHardCropCount: page.droppedLines.length,
+        });
+        continue;
+      }
+
+      if (!resolvedCanvas || resolvedCanvas.width <= 0 || resolvedCanvas.height <= 0) {
+        if (releaseCanvas) releaseCanvas();
+        if (isTemporaryCanvas && resolvedCanvas) {
+          resolvedCanvas.width = 0;
+          resolvedCanvas.height = 0;
+        }
+        failedPages.push({
+          docId: page.docId,
+          docName: page.docName,
+          pageNumber: page.pageNumber,
+          reason: "empty_canvas",
+          skippedVerifiedCount: exportableFields.length,
+          skippedHardCropCount: page.droppedLines.length,
+        });
+        continue;
+      }
+    }
+
     const splitHint = computeSplitHint(`${page.docId}:${page.docName}`);
     const docSlug = sanitizeSlug(page.docName);
 
-    // 1. Verified human-edited fields -> crops/*.png + labels.csv (or hard_crops/*.png if partial-line edit is ambiguous)
-    for (const field of page.fields) {
-      if (!field.userEdited) continue;
-      const correctedValue = field.nepali.trim();
-      if (!correctedValue || !field.sourceBox || !page.rawCanvas) continue;
+    try {
+      // 1. Verified human-edited fields -> crops/*.png + labels.csv (or hard_crops/*.png if partial-line edit is ambiguous)
+      for (const field of exportableFields) {
+        const correctedValue = field.nepali.trim();
+        if (!correctedValue || !field.sourceBox) continue;
 
-      const cropBox = field.sourceRecognitionBox ?? field.sourceBox;
-      const cropped = await encodeCrop(page.rawCanvas, cropBox);
-      if (!cropped) continue;
+        const cropBox = field.sourceRecognitionBox ?? field.sourceBox;
+        const cropped = await encodeCrop(resolvedCanvas, cropBox);
+        if (!cropped) continue;
 
-      const resolved = resolveExportLabel(field);
+        const resolved = resolveExportLabel(field);
 
-      if (resolved.status === "ambiguous") {
-        hardIdx++;
-        const seq = String(hardIdx).padStart(4, "0");
-        const cropPath = `hard_crops/${docSlug}_p${page.pageNumber}_${sanitizeSlug(field.key)}_ambig_${seq}.png`;
+        if (resolved.status === "ambiguous") {
+          hardIdx++;
+          const seq = String(hardIdx).padStart(4, "0");
+          const cropPath = `hard_crops/${docSlug}_p${page.pageNumber}_${sanitizeSlug(field.key)}_ambig_${seq}.png`;
+          entries.push({ name: cropPath, data: cropped.png });
+
+          const meta: DatasetMetadataEntry = {
+            kind: "ambiguous_field",
+            fieldKey: field.key,
+            crop: {
+              path: cropPath,
+              folder: "hard_crops",
+              width: cropped.width,
+              height: cropped.height,
+            },
+            document: {
+              id: page.docId,
+              name: page.docName,
+              page: page.pageNumber,
+            },
+            box: field.sourceBox,
+            recognitionBox: cropBox,
+            rawOcr: field.initialRawOcr ?? field.rawOcr ?? "",
+            ...(field.sourceLineText ? { sourceLineText: field.sourceLineText } : {}),
+            correctedText: null,
+            partialEdit: correctedValue,
+            ambiguityReason: resolved.reason,
+            confidence: field.sourceConfidence ?? null,
+            rawConfidence: field.sourceRawConfidence ?? field.sourceConfidence ?? null,
+            usedPadTta: Boolean(field.sourceUsedPadTta),
+            blurBoost: page.blurBoost,
+            suppressRedMarks: page.suppressRedMarks,
+            docType: page.docType,
+            splitHint,
+            modelVersion,
+            modelAssetsSha256,
+            consentStatus,
+            licenseStatus,
+            train_only: trainOnly,
+          };
+          metadataLines.push(JSON.stringify(meta));
+          continue;
+        }
+
+        const finalLabel = resolved.label;
+        verifiedIdx++;
+        const seq = String(verifiedIdx).padStart(4, "0");
+        const cropPath = `crops/${docSlug}_p${page.pageNumber}_${sanitizeSlug(field.key)}_${seq}.png`;
         entries.push({ name: cropPath, data: cropped.png });
+        labelRows.push(`${escapeCsvCell(cropPath)},${escapeCsvCell(finalLabel)}`);
 
         const meta: DatasetMetadataEntry = {
-          kind: "ambiguous_field",
+          kind: "verified_field",
           fieldKey: field.key,
           crop: {
             path: cropPath,
-            folder: "hard_crops",
+            folder: "crops",
             width: cropped.width,
             height: cropped.height,
           },
@@ -281,9 +502,8 @@ export async function buildActiveLearningBundle(
           recognitionBox: cropBox,
           rawOcr: field.initialRawOcr ?? field.rawOcr ?? "",
           ...(field.sourceLineText ? { sourceLineText: field.sourceLineText } : {}),
-          correctedText: null,
-          partialEdit: correctedValue,
-          ambiguityReason: resolved.reason,
+          correctedText: finalLabel,
+          labelReconstructed: resolved.reconstructed,
           confidence: field.sourceConfidence ?? null,
           rawConfidence: field.sourceRawConfidence ?? field.sourceConfidence ?? null,
           usedPadTta: Boolean(field.sourceUsedPadTta),
@@ -298,96 +518,60 @@ export async function buildActiveLearningBundle(
           train_only: trainOnly,
         };
         metadataLines.push(JSON.stringify(meta));
-        continue;
       }
 
-      const finalLabel = resolved.label;
-      verifiedIdx++;
-      const seq = String(verifiedIdx).padStart(4, "0");
-      const cropPath = `crops/${docSlug}_p${page.pageNumber}_${sanitizeSlug(field.key)}_${seq}.png`;
-      entries.push({ name: cropPath, data: cropped.png });
-      labelRows.push(`${escapeCsvCell(cropPath)},${escapeCsvCell(finalLabel)}`);
+      // 2. Dropped low-confidence lines -> hard_crops/*.png + metadata.jsonl (never in labels.csv)
+      for (const line of page.droppedLines) {
+        const recBox = line.recognitionBox ?? line.box;
+        const cropped = await encodeCrop(resolvedCanvas, recBox);
+        if (!cropped) continue;
 
-      const meta: DatasetMetadataEntry = {
-        kind: "verified_field",
-        fieldKey: field.key,
-        crop: {
-          path: cropPath,
-          folder: "crops",
-          width: cropped.width,
-          height: cropped.height,
-        },
-        document: {
-          id: page.docId,
-          name: page.docName,
-          page: page.pageNumber,
-        },
-        box: field.sourceBox,
-        recognitionBox: cropBox,
-        rawOcr: field.initialRawOcr ?? field.rawOcr ?? "",
-        ...(field.sourceLineText ? { sourceLineText: field.sourceLineText } : {}),
-        correctedText: finalLabel,
-        labelReconstructed: resolved.reconstructed,
-        confidence: field.sourceConfidence ?? null,
-        rawConfidence: field.sourceRawConfidence ?? field.sourceConfidence ?? null,
-        usedPadTta: Boolean(field.sourceUsedPadTta),
-        blurBoost: page.blurBoost,
-        suppressRedMarks: page.suppressRedMarks,
-        docType: page.docType,
-        splitHint,
-        modelVersion,
-        modelAssetsSha256,
-        consentStatus,
-        licenseStatus,
-        train_only: trainOnly,
-      };
-      metadataLines.push(JSON.stringify(meta));
-    }
+        hardIdx++;
+        const seq = String(hardIdx).padStart(4, "0");
+        const cropPath = `hard_crops/${docSlug}_p${page.pageNumber}_drop_${seq}.png`;
+        entries.push({ name: cropPath, data: cropped.png });
 
-    // 2. Dropped low-confidence lines -> hard_crops/*.png + metadata.jsonl (never in labels.csv)
-    for (const line of page.droppedLines) {
-      if (!page.rawCanvas) continue;
-      const recBox = line.recognitionBox ?? line.box;
-      const cropped = await encodeCrop(page.rawCanvas, recBox);
-      if (!cropped) continue;
-
-      hardIdx++;
-      const seq = String(hardIdx).padStart(4, "0");
-      const cropPath = `hard_crops/${docSlug}_p${page.pageNumber}_drop_${seq}.png`;
-      entries.push({ name: cropPath, data: cropped.png });
-
-      const meta: DatasetMetadataEntry = {
-        kind: "dropped_line",
-        crop: {
-          path: cropPath,
-          folder: "hard_crops",
-          width: cropped.width,
-          height: cropped.height,
-        },
-        document: {
-          id: page.docId,
-          name: page.docName,
-          page: page.pageNumber,
-        },
-        box: line.box,
-        recognitionBox: recBox,
-        rawOcr: line.text,
-        sourceLineText: line.text,
-        correctedText: null,
-        confidence: line.confidence,
-        rawConfidence: line.rawConfidence ?? line.confidence,
-        usedPadTta: Boolean(line.usedPadTta),
-        blurBoost: page.blurBoost,
-        suppressRedMarks: page.suppressRedMarks,
-        docType: page.docType,
-        splitHint,
-        modelVersion,
-        modelAssetsSha256,
-        consentStatus,
-        licenseStatus,
-        train_only: trainOnly,
-      };
-      metadataLines.push(JSON.stringify(meta));
+        const meta: DatasetMetadataEntry = {
+          kind: "dropped_line",
+          crop: {
+            path: cropPath,
+            folder: "hard_crops",
+            width: cropped.width,
+            height: cropped.height,
+          },
+          document: {
+            id: page.docId,
+            name: page.docName,
+            page: page.pageNumber,
+          },
+          box: line.box,
+          recognitionBox: recBox,
+          rawOcr: line.text,
+          sourceLineText: line.text,
+          correctedText: null,
+          confidence: line.confidence,
+          rawConfidence: line.rawConfidence ?? line.confidence,
+          usedPadTta: Boolean(line.usedPadTta),
+          blurBoost: page.blurBoost,
+          suppressRedMarks: page.suppressRedMarks,
+          docType: page.docType,
+          splitHint,
+          modelVersion,
+          modelAssetsSha256,
+          consentStatus,
+          licenseStatus,
+          train_only: trainOnly,
+        };
+        metadataLines.push(JSON.stringify(meta));
+      }
+    } finally {
+      if (releaseCanvas) {
+        releaseCanvas();
+      }
+      if (isTemporaryCanvas && resolvedCanvas) {
+        resolvedCanvas.width = 0;
+        resolvedCanvas.height = 0;
+      }
     }
   }
 
@@ -404,6 +588,7 @@ export async function buildActiveLearningBundle(
     hardCropCount: hardIdx,
     labelsCsv,
     metadataJsonl,
+    failedPages,
   };
 }
 

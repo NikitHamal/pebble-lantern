@@ -2,14 +2,25 @@ import { describe, expect, it } from "vitest";
 import manifest from "../../../models.lock.json";
 import { parseDocument } from "../docParsers";
 import {
+  COMMERCIAL_ALLOWLIST_LICENSES,
+  DEFAULT_EXPORT_CONSENT_STATUS,
+  DEFAULT_EXPORT_LICENSE_STATUS,
   buildActiveLearningBundle,
   clampBox,
   computeSplitHint,
+  createDefaultExportSelection,
   resolveExportLabel,
+  validateExportSelection,
   type CropPngEncoder,
   type DatasetMetadataEntry,
   type ExportPageInput,
 } from "../datasetExport";
+import {
+  evictOldestPreparedCanvases,
+  getMatchingPreparedCanvas,
+  storePreparedCanvasEntry,
+  type PreparedCanvasEntry,
+} from "../pagePreparationCache";
 import { crc32, createZip } from "../zip";
 
 const FAKE_PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02]);
@@ -294,5 +305,232 @@ describe("buildActiveLearningBundle", () => {
     const b = computeSplitHint("doc-42:sample.pdf");
     expect(a).toBe(b);
     expect(["train", "val", "test"]).toContain(a);
+  });
+
+  it("exports all 15 edited pages when pages 1-3 were evicted from the 12-canvas LRU cache while keeping peak live canvases <= 12", async () => {
+    const MAX_CACHED = 12;
+    const TOTAL_PAGES = 15;
+    const rawCanvases = new Map<string, PreparedCanvasEntry>();
+    const allAllocatedCanvases: Array<{ width: number; height: number; pageNumber: number; temporary: boolean }> = [];
+    let peakLiveCanvases = 0;
+
+    const countLiveCanvases = () =>
+      allAllocatedCanvases.filter((c) => c.width > 0 && c.height > 0).length;
+
+    const makeCanvas = (pageNumber: number, temporary: boolean): HTMLCanvasElement => {
+      const c = { width: 1000, height: 1400, pageNumber, temporary };
+      allAllocatedCanvases.push(c);
+      peakLiveCanvases = Math.max(peakLiveCanvases, countLiveCanvases());
+      return c as unknown as HTMLCanvasElement;
+    };
+
+    // Simulate scanning 15 pages sequentially through the 12-canvas LRU cache (pages 1..3 get evicted)
+    for (let p = 1; p <= TOTAL_PAGES; p++) {
+      const canvas = makeCanvas(p, false);
+      storePreparedCanvasEntry(rawCanvases, "packet-15", p, {
+        canvas,
+        imageUrl: `blob:page-${p}`,
+        w: 1000,
+        h: 1400,
+        pageCount: TOTAL_PAGES,
+        rotation: 0,
+        deskewAngle: 0,
+        deskewed: true,
+      });
+      evictOldestPreparedCanvases(rawCanvases, MAX_CACHED, `packet-15:${p}`);
+    }
+
+    expect(rawCanvases.size).toBe(MAX_CACHED);
+    expect(countLiveCanvases()).toBe(MAX_CACHED);
+    expect(getMatchingPreparedCanvas(rawCanvases, "packet-15", 1, 0)).toBeNull();
+    expect(getMatchingPreparedCanvas(rawCanvases, "packet-15", 2, 0)).toBeNull();
+    expect(getMatchingPreparedCanvas(rawCanvases, "packet-15", 3, 0)).toBeNull();
+    expect(getMatchingPreparedCanvas(rawCanvases, "packet-15", 4, 0)).not.toBeNull();
+
+    // Reset peak tracker to the 12-canvas cache baseline before starting export
+    peakLiveCanvases = countLiveCanvases();
+
+    const rerenderedPages: number[] = [];
+    const pageInputs: ExportPageInput[] = [];
+    for (let p = 1; p <= TOTAL_PAGES; p++) {
+      const cached = getMatchingPreparedCanvas(rawCanvases, "packet-15", p, 0);
+      pageInputs.push({
+        docId: "packet-15",
+        docName: "legal_packet.pdf",
+        pageNumber: p,
+        docType: "citizenship",
+        blurBoost: false,
+        suppressRedMarks: false,
+        rawCanvas: cached?.canvas ?? null,
+        loadRawCanvas: async () => {
+          const liveCached = getMatchingPreparedCanvas(rawCanvases, "packet-15", p, 0);
+          if (liveCached) {
+            return { canvas: liveCached.canvas, temporary: false };
+          }
+          evictOldestPreparedCanvases(rawCanvases, MAX_CACHED - 1);
+          rerenderedPages.push(p);
+          return { canvas: makeCanvas(p, true), temporary: true };
+        },
+        fields: [
+          {
+            key: "fullName",
+            label: "Full Name",
+            labelNe: "नाम थर",
+            nepali: `आवेदक पृष्ठ ${p}`,
+            english: `Applicant Page ${p}`,
+            initialRawOcr: `अवेदक पृष्ठ ${p}`,
+            sourceBox: [40, 120, 260, 32],
+            sourceConfidence: 0.9,
+            userEdited: true,
+            group: "identity",
+          },
+        ],
+        droppedLines: [
+          {
+            box: [40, 300, 180, 24],
+            text: `low-${p}`,
+            confidence: 0.4,
+            ms: 10,
+            review: true,
+          },
+        ],
+      });
+    }
+
+    const bundle = await buildActiveLearningBundle(pageInputs, mockEncoder, {
+      consentStatus: "user_consented",
+      licenseStatus: "proprietary-consented",
+    });
+
+    expect(bundle.failedPages).toEqual([]);
+    expect(bundle.verifiedCount).toBe(TOTAL_PAGES);
+    expect(bundle.hardCropCount).toBe(TOTAL_PAGES);
+    expect(peakLiveCanvases).toBeLessThanOrEqual(MAX_CACHED);
+    expect(rawCanvases.size).toBeLessThanOrEqual(MAX_CACHED);
+
+    // Pages 1..3 were definitely re-rendered on demand, and every temporary canvas was zeroed in finally
+    expect(rerenderedPages).toEqual(expect.arrayContaining([1, 2, 3]));
+    const tempCanvases = allAllocatedCanvases.filter((c) => c.temporary);
+    expect(tempCanvases.length).toBeGreaterThanOrEqual(3);
+    for (const temp of tempCanvases) {
+      expect(temp.width).toBe(0);
+      expect(temp.height).toBe(0);
+    }
+
+    // Verify all 15 pages appear in labels.csv and crops/
+    const csvLines = bundle.labelsCsv.trim().split("\n");
+    expect(csvLines).toHaveLength(TOTAL_PAGES + 1);
+    for (let p = 1; p <= TOTAL_PAGES; p++) {
+      expect(bundle.labelsCsv).toContain(`crops/legal_packet_p${p}_fullName_`);
+      expect(bundle.labelsCsv).toContain(`आवेदक पृष्ठ ${p}`);
+    }
+
+    // Verify selected consentStatus and licenseStatus appear in every metadata.jsonl row
+    const metaEntries: DatasetMetadataEntry[] = bundle.metadataJsonl
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(metaEntries).toHaveLength(TOTAL_PAGES * 2);
+    for (const entry of metaEntries) {
+      expect(entry.consentStatus).toBe("user_consented");
+      expect(entry.licenseStatus).toBe("proprietary-consented");
+    }
+  });
+
+  it("reports unrecoverable page canvas failures explicitly in failedPages instead of silently skipping", async () => {
+    const pageMissingLoader: ExportPageInput = {
+      docId: "doc-missing",
+      docName: "broken.pdf",
+      pageNumber: 1,
+      docType: "citizenship",
+      blurBoost: false,
+      suppressRedMarks: false,
+      rawCanvas: null,
+      fields: [
+        {
+          key: "fullName",
+          label: "Full Name",
+          labelNe: "नाम थर",
+          nepali: "नेपाल सरकार",
+          english: "Government of Nepal",
+          sourceBox: [10, 10, 200, 30],
+          userEdited: true,
+          group: "identity",
+        },
+      ],
+      droppedLines: [],
+    };
+
+    const pageThrowingLoader: ExportPageInput = {
+      ...pageMissingLoader,
+      pageNumber: 2,
+      loadRawCanvas: async () => {
+        throw new Error("PDF decode failed");
+      },
+      droppedLines: [{ box: [10, 60, 100, 20], text: "??", confidence: 0.3, ms: 5, review: true }],
+    };
+
+    const bundle = await buildActiveLearningBundle([pageMissingLoader, pageThrowingLoader], mockEncoder);
+    expect(bundle.verifiedCount).toBe(0);
+    expect(bundle.hardCropCount).toBe(0);
+    expect(bundle.failedPages).toEqual([
+      {
+        docId: "doc-missing",
+        docName: "broken.pdf",
+        pageNumber: 1,
+        reason: "missing_canvas",
+        skippedVerifiedCount: 1,
+        skippedHardCropCount: 0,
+      },
+      {
+        docId: "doc-missing",
+        docName: "broken.pdf",
+        pageNumber: 2,
+        reason: "PDF decode failed",
+        skippedVerifiedCount: 1,
+        skippedHardCropCount: 1,
+      },
+    ]);
+  });
+
+  it("defaults export consent selection to internal_only and unspecified and validates commercial selections", () => {
+    const defaults = createDefaultExportSelection();
+    expect(defaults).toEqual({
+      consentStatus: DEFAULT_EXPORT_CONSENT_STATUS,
+      licenseStatus: DEFAULT_EXPORT_LICENSE_STATUS,
+      commercialConsentConfirmed: false,
+    });
+    expect(defaults.consentStatus).toBe("internal_only");
+    expect(defaults.licenseStatus).toBe("unspecified");
+    expect(validateExportSelection(defaults)).toEqual({ valid: true, commercialEligible: false });
+
+    // Commercial consent without allowlisted license or confirmation must be rejected
+    expect(
+      validateExportSelection({
+        consentStatus: "user_consented",
+        licenseStatus: "unspecified",
+        commercialConsentConfirmed: false,
+      }).valid
+    ).toBe(false);
+
+    expect(
+      validateExportSelection({
+        consentStatus: "user_consented",
+        licenseStatus: "CC-BY-4.0",
+        commercialConsentConfirmed: false,
+      }).valid
+    ).toBe(false);
+
+    // Commercial consent with allowlisted license + explicit confirmation passes
+    for (const lic of ["proprietary-consented", "CC-BY-4.0"]) {
+      expect(COMMERCIAL_ALLOWLIST_LICENSES).toContain(lic);
+      expect(
+        validateExportSelection({
+          consentStatus: "user_consented",
+          licenseStatus: lic,
+          commercialConsentConfirmed: true,
+        })
+      ).toEqual({ valid: true, commercialEligible: true });
+    }
   });
 });

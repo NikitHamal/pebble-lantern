@@ -6,7 +6,12 @@ import {
   type DocType,
   type ExtractedField,
 } from "./lib/docMeta";
-import type { ExportPageInput, FieldEditDiff } from "./lib/datasetExport";
+import type {
+  DatasetExportSelection,
+  ExportPageFailure,
+  ExportPageInput,
+  FieldEditDiff,
+} from "./lib/datasetExport";
 import type { TranslationProvider } from "./lib/translator";
 import {
   TRANSLATION_DEBOUNCE_MS,
@@ -27,6 +32,7 @@ import { ocrClient, type LineResult, type TableResult } from "./lib/ocrClient";
 import { boundedSize, LIMITS, validateFile } from "./lib/limits";
 import {
   PdfDocumentCache,
+  evictOldestPreparedCanvases,
   getMatchingPreparedCanvas,
   preparedCanvasKey,
   releaseAllPreparedCanvases,
@@ -50,6 +56,9 @@ const CertificatePreview = React.lazy(() =>
 );
 const TablePreview = React.lazy(() =>
   import("./components/TablePreview").then((m) => ({ default: m.TablePreview }))
+);
+const DatasetExportDialog = React.lazy(() =>
+  import("./components/DatasetExportDialog").then((m) => ({ default: m.DatasetExportDialog }))
 );
 
 const OFFLINE_PROVIDER_ID = "offline-glossary";
@@ -171,7 +180,7 @@ function hydrateTablesOffline(
   });
 }
 
-async function renderPageToCanvas(
+async function renderPageCanvasOnly(
   docId: string,
   file: File,
   pdfCache: PdfDocumentCache,
@@ -179,8 +188,6 @@ async function renderPageToCanvas(
   rotation: PageRotation = 0
 ): Promise<{
   canvas: HTMLCanvasElement;
-  rgba: ArrayBuffer;
-  url: string;
   w: number;
   h: number;
   pageCount: number;
@@ -239,6 +246,37 @@ async function renderPageToCanvas(
     sourceCanvas.width = 0;
     sourceCanvas.height = 0;
   }
+  return {
+    canvas: rotatedCanvas,
+    w: rotatedCanvas.width,
+    h: rotatedCanvas.height,
+    pageCount,
+    rotation,
+  };
+}
+
+async function renderPageToCanvas(
+  docId: string,
+  file: File,
+  pdfCache: PdfDocumentCache,
+  pageNumber = 1,
+  rotation: PageRotation = 0
+): Promise<{
+  canvas: HTMLCanvasElement;
+  rgba: ArrayBuffer;
+  url: string;
+  w: number;
+  h: number;
+  pageCount: number;
+  rotation: PageRotation;
+}> {
+  const { canvas: rotatedCanvas, pageCount } = await renderPageCanvasOnly(
+    docId,
+    file,
+    pdfCache,
+    pageNumber,
+    rotation
+  );
   const rotatedCtx = rotatedCanvas.getContext("2d", { willReadFrequently: true });
   if (!rotatedCtx) {
     rotatedCanvas.width = 0;
@@ -297,6 +335,8 @@ export default function App() {
   const [notebookMode, setNotebookMode] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [isExportingDataset, setIsExportingDataset] = useState(false);
+  const [showDatasetExportDialog, setShowDatasetExportDialog] = useState(false);
+  const [exportFailedPages, setExportFailedPages] = useState<ExportPageFailure[]>([]);
   const [exportScope, setExportScope] = useState<ExportScope>("all");
   const [batchScanningDocId, setBatchScanningDocId] = useState<string | null>(null);
   const [isPreparingExport, setIsPreparingExport] = useState(false);
@@ -444,16 +484,7 @@ export default function App() {
       rawCanvasesRef.current.delete(key);
       rawCanvasesRef.current.set(key, current);
     }
-    while (rawCanvasesRef.current.size > MAX_CACHED_RAW_CANVASES) {
-      const oldestKey = rawCanvasesRef.current.keys().next().value;
-      if (!oldestKey || oldestKey === key) break;
-      const oldest = rawCanvasesRef.current.get(oldestKey);
-      if (oldest) {
-        oldest.canvas.width = 0;
-        oldest.canvas.height = 0;
-      }
-      rawCanvasesRef.current.delete(oldestKey);
-    }
+    evictOldestPreparedCanvases(rawCanvasesRef.current, MAX_CACHED_RAW_CANVASES, key);
   }, []);
 
   const releaseDocCanvases = useCallback((docId: string) => {
@@ -1713,14 +1744,24 @@ export default function App() {
   );
   const totalExportItems = datasetItemCounts.verified + datasetItemCounts.hard;
 
-  const handleExportDataset = async () => {
+  const handleExportDataset = async (selection: DatasetExportSelection) => {
     if (isExportingDataset || packet.length === 0) return;
     setIsExportingDataset(true);
+    setExportFailedPages([]);
     try {
       const pageInputs: ExportPageInput[] = [];
       for (const doc of packet) {
-        for (const [pageKey, pg] of Object.entries(doc.pages)) {
+        const sortedPages = Object.entries(doc.pages).sort(
+          ([a], [b]) => Number(a) - Number(b)
+        );
+        for (const [pageKey, pg] of sortedPages) {
           const pageNumber = Number(pageKey);
+          const cachedEntry = getMatchingPreparedCanvas(
+            rawCanvasesRef.current,
+            doc.id,
+            pageNumber,
+            pg.rotation
+          );
           pageInputs.push({
             docId: doc.id,
             docName: doc.name,
@@ -1730,14 +1771,48 @@ export default function App() {
             suppressRedMarks: pg.suppressRedMarks,
             fields: pg.fields,
             droppedLines: pg.droppedLines,
-            rawCanvas: rawCanvasesRef.current.get(preparedCanvasKey(doc.id, pageNumber))?.canvas ?? null,
+            rawCanvas: cachedEntry?.canvas ?? null,
+            loadRawCanvas: async () => {
+              const liveCached = getMatchingPreparedCanvas(
+                rawCanvasesRef.current,
+                doc.id,
+                pageNumber,
+                pg.rotation
+              );
+              if (liveCached) {
+                return { canvas: liveCached.canvas, temporary: false };
+              }
+              evictOldestPreparedCanvases(
+                rawCanvasesRef.current,
+                MAX_CACHED_RAW_CANVASES - 1
+              );
+              const rendered = await renderPageCanvasOnly(
+                doc.id,
+                doc.file,
+                pdfCacheRef.current,
+                pageNumber,
+                pg.rotation
+              );
+              return { canvas: rendered.canvas, temporary: true };
+            },
           });
         }
       }
       const { buildActiveLearningBundle, downloadZipBytes } = await import("./lib/datasetExport");
-      const bundle = await buildActiveLearningBundle(pageInputs);
-      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-      downloadZipBytes(bundle.zipBytes, `pebble-lantern-dataset-${stamp}.zip`);
+      const bundle = await buildActiveLearningBundle(pageInputs, undefined, {
+        consentStatus: selection.consentStatus,
+        licenseStatus: selection.licenseStatus,
+      });
+      if (bundle.failedPages.length > 0) {
+        setExportFailedPages(bundle.failedPages);
+      }
+      if (bundle.verifiedCount > 0 || bundle.hardCropCount > 0 || bundle.failedPages.length === 0) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+        downloadZipBytes(bundle.zipBytes, `pebble-lantern-dataset-${stamp}.zip`);
+      }
+      if (bundle.failedPages.length === 0) {
+        setShowDatasetExportDialog(false);
+      }
     } finally {
       setIsExportingDataset(false);
     }
@@ -2018,7 +2093,10 @@ export default function App() {
               <button
                 type="button"
                 disabled={isExportingDataset || packet.length === 0}
-                onClick={handleExportDataset}
+                onClick={() => {
+                  setExportFailedPages([]);
+                  setShowDatasetExportDialog(true);
+                }}
                 title={
                   packet.length === 0
                     ? "Open and edit a document to export an active-learning dataset bundle"
@@ -2153,6 +2231,21 @@ export default function App() {
           </div>
         </section>
       </main>
+      {showDatasetExportDialog && (
+        <Suspense fallback={null}>
+          <DatasetExportDialog
+            open={showDatasetExportDialog}
+            verifiedCount={datasetItemCounts.verified}
+            hardCropCount={datasetItemCounts.hard}
+            isExporting={isExportingDataset}
+            failedPages={exportFailedPages}
+            onClose={() => setShowDatasetExportDialog(false)}
+            onConfirm={(selection) => {
+              void handleExportDataset(selection);
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
