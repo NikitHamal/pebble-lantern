@@ -569,13 +569,31 @@ function computeOutWidth(bw: number, bh: number, geo: Geometry): number {
   return Math.max(16, Math.min(geo.wmax, Math.round(((bw * geo.height) / Math.max(1, bh)) * geo.wstretch)));
 }
 
+function supportsWidthMask(session: ort.InferenceSession): boolean {
+  return session.inputNames.includes("widths");
+}
+
+function resolveImageInputName(session: ort.InferenceSession): string {
+  if (session.inputNames.includes("image")) return "image";
+  return session.inputNames.find((name) => name !== "widths") ?? session.inputNames[0];
+}
+
 export async function infer(m: LoadedModel, inp: Float32Array, W: number, relaxOrtho = false): Promise<InferResult> {
   const H = m.geo.height;
   const inputTensor = new ort.Tensor("float32", inp, [1, 1, H, W]);
+  const widthsTensor = supportsWidthMask(m.session)
+    ? new ort.Tensor("int64", BigInt64Array.from([BigInt(W)]), [1])
+    : null;
   let out: Record<string, ort.Tensor> | null = null;
   try {
     const t0 = performance.now();
-    out = await m.session.run({ [m.session.inputNames[0]]: inputTensor });
+    const feeds: Record<string, ort.Tensor> = {
+      [resolveImageInputName(m.session)]: inputTensor,
+    };
+    if (widthsTensor) {
+      feeds.widths = widthsTensor;
+    }
+    out = await m.session.run(feeds);
     const ms = performance.now() - t0;
     const lg = out[m.session.outputNames[0]];
     const [, T, K] = lg.dims;
@@ -583,6 +601,7 @@ export async function infer(m: LoadedModel, inp: Float32Array, W: number, relaxO
     return { ...decodeAndSummarize(data, T, K, m.groups, m.chars, relaxOrtho), ms };
   } finally {
     inputTensor.dispose?.();
+    widthsTensor?.dispose?.();
     if (out) {
       for (const tensor of Object.values(out)) {
         tensor?.dispose?.();
@@ -591,7 +610,7 @@ export async function infer(m: LoadedModel, inp: Float32Array, W: number, relaxO
   }
 }
 
-async function inferBatch(
+export async function inferBatch(
   m: LoadedModel,
   crops: readonly { data: Float32Array; outW: number; relaxOrtho: boolean }[],
   bucketW: number
@@ -601,12 +620,23 @@ async function inferBatch(
   const B = crops.length;
   const packed = packBatchTensor(crops, H, bucketW);
   const inputTensor = new ort.Tensor("float32", packed, [B, 1, H, bucketW]);
+  const widthsTensor = supportsWidthMask(m.session)
+    ? new ort.Tensor(
+        "int64",
+        BigInt64Array.from(crops, (crop) => BigInt(crop.outW)),
+        [B]
+      )
+    : null;
   let out: Record<string, ort.Tensor> | null = null;
   try {
     const t0 = performance.now();
-    out = await m.session.run({
-      [m.session.inputNames[0]]: inputTensor,
-    });
+    const feeds: Record<string, ort.Tensor> = {
+      [resolveImageInputName(m.session)]: inputTensor,
+    };
+    if (widthsTensor) {
+      feeds.widths = widthsTensor;
+    }
+    out = await m.session.run(feeds);
     const batchMs = performance.now() - t0;
     const lg = out[m.session.outputNames[0]];
     const [, T, K] = lg.dims;
@@ -623,6 +653,7 @@ async function inferBatch(
     return results;
   } finally {
     inputTensor.dispose?.();
+    widthsTensor?.dispose?.();
     if (out) {
       for (const tensor of Object.values(out)) {
         tensor?.dispose?.();
@@ -738,7 +769,7 @@ type ParentMeta = {
   overlaps: boolean[];
 };
 
-async function recognizeBoxes(
+export async function recognizeBoxes(
   m: LoadedModel,
   gray: ArrayLike<number>,
   W: number,
@@ -778,7 +809,8 @@ async function recognizeBoxes(
   const leafRawConf: number[] = new Array(leaves.length);
   const leafUsedPadTta: boolean[] = new Array(leaves.length).fill(false);
   const leafRecognitionBox: Box[] = leaves.map((leaf) => leaf.box);
-  const buckets = groupWidthBuckets(leaves, BATCH_MAX_SIZE, BATCH_MAX_WIDTH_RATIO);
+  const maxBatchSize = supportsWidthMask(m.session) ? BATCH_MAX_SIZE : 1;
+  const buckets = groupWidthBuckets(leaves, maxBatchSize, BATCH_MAX_WIDTH_RATIO);
   let completedLeaves = 0;
 
   for (const bucket of buckets) {
@@ -829,7 +861,7 @@ async function recognizeBoxes(
   }
 
   if (retryItems.length > 0) {
-    const retryBuckets = groupWidthBuckets(retryItems, BATCH_MAX_SIZE, BATCH_MAX_WIDTH_RATIO);
+    const retryBuckets = groupWidthBuckets(retryItems, maxBatchSize, BATCH_MAX_WIDTH_RATIO);
     for (const bucket of retryBuckets) {
       if (latestJobId !== jobId) return null;
       const resized = bucket.items.map((item) => ({

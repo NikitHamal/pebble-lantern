@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import * as ort from "onnxruntime-web/wasm";
-import { detectBoxes, infer } from "../ocr.worker";
+import { detectBoxes, infer, inferBatch } from "../ocr.worker";
 import { makeGroups } from "../recognition";
 
 describe("ONNX tensor disposal in ocr.worker", () => {
@@ -101,5 +101,79 @@ describe("ONNX tensor disposal in ocr.worker", () => {
     expect(inputDisposeSpy).toHaveBeenCalledTimes(1);
 
     inputDisposeSpy.mockRestore();
+  });
+
+  it("infer and inferBatch dispose both image and widths tensors on success and when session.run throws", async () => {
+    const chars = "abc";
+    const groups = makeGroups(chars);
+    const H = 64;
+    const K = chars.length + 1;
+    const disposeSpy = vi.spyOn(ort.Tensor.prototype, "dispose");
+
+    const outputDispose = vi.fn();
+    const dualSession = {
+      inputNames: ["image", "widths"],
+      outputNames: ["logits"],
+      run: vi.fn(async (feeds: Record<string, ort.Tensor>) => {
+        const [B, , , bucketW] = feeds.image.dims;
+        const T = Math.ceil(bucketW / 4);
+        return {
+          logits: {
+            dims: [B, T, K],
+            data: new Float32Array(B * T * K),
+            dispose: outputDispose,
+          } as unknown as ort.Tensor,
+        };
+      }),
+    } as unknown as ort.InferenceSession;
+
+    const model = {
+      session: dualSession,
+      chars,
+      groups,
+      geo: { height: H, wstretch: 1, wmax: 896 },
+    };
+
+    // Dual-input infer success: image + widths = 2 input tensors disposed
+    await infer(model, new Float32Array(H * 32).fill(1), 32, false);
+    expect(disposeSpy).toHaveBeenCalledTimes(2);
+    expect(outputDispose).toHaveBeenCalledTimes(1);
+
+    // Dual-input inferBatch success: image + widths = 2 input tensors disposed
+    disposeSpy.mockClear();
+    outputDispose.mockClear();
+    await inferBatch(
+      model,
+      [
+        { data: new Float32Array(H * 32).fill(1), outW: 32, relaxOrtho: false },
+        { data: new Float32Array(H * 40).fill(1), outW: 40, relaxOrtho: false },
+      ],
+      40
+    );
+    expect(disposeSpy).toHaveBeenCalledTimes(2);
+    expect(outputDispose).toHaveBeenCalledTimes(1);
+
+    // Dual-input inferBatch failure: both image and widths still disposed
+    disposeSpy.mockClear();
+    const failingDualModel = {
+      ...model,
+      session: {
+        inputNames: ["image", "widths"],
+        outputNames: ["logits"],
+        run: vi.fn(async () => {
+          throw new Error("batch WASM OOM");
+        }),
+      } as unknown as ort.InferenceSession,
+    };
+    await expect(
+      inferBatch(
+        failingDualModel,
+        [{ data: new Float32Array(H * 32).fill(1), outW: 32, relaxOrtho: false }],
+        32
+      )
+    ).rejects.toThrow("batch WASM OOM");
+    expect(disposeSpy).toHaveBeenCalledTimes(2);
+
+    disposeSpy.mockRestore();
   });
 });
