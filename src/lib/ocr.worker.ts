@@ -7,6 +7,7 @@
 
 import * as ort from "onnxruntime-web/wasm";
 import {
+  applySoftBlurBoost,
   dbBoxes,
   dbInputSize,
   estimateSkewAngle,
@@ -15,6 +16,7 @@ import {
   readingOrder,
   resizeRegion,
   rotateRgba,
+  shouldSuppressRed,
   splitTallBoxes,
   splitWideBox,
   suppressRedMarks,
@@ -39,6 +41,7 @@ export type RunOptions = {
   denoise?: boolean;
   suppressRed?: boolean;
   deskew?: boolean;
+  blurBoost?: boolean;
 };
 export type TableCellResult = {
   row: number;
@@ -446,8 +449,9 @@ async function checkCached(baseUrl: string): Promise<boolean> {
     latestJobId = jobId;
     const rgba = new Uint8ClampedArray(msg.rgba);
     const denoise = options?.denoise ?? true;
-    const shouldSuppressRed = options?.suppressRed ?? mode === "notebook";
+    const suppressRed = shouldSuppressRed(mode, options?.suppressRed);
     const enableDeskew = options?.deskew ?? true;
+    const enableBlurBoost = options?.blurBoost ?? false;
 
     try {
       const model = await getModel(baseUrl, jobId);
@@ -472,7 +476,11 @@ async function checkCached(baseUrl: string): Promise<boolean> {
       const mapBox = (b: Box): Box =>
         appliedDeskew ? unrotateBox(b, width, height, appliedDeskew) : b;
 
-      const lum = suppressRedMarks(workRgba, width, height, shouldSuppressRed);
+      if (enableBlurBoost) {
+        workRgba = applySoftBlurBoost(workRgba);
+      }
+
+      const lum = suppressRedMarks(workRgba, width, height, suppressRed);
       const { fl: rawGray } = flatten(lum, width, height, denoise);
       if (latestJobId !== jobId) return;
 
