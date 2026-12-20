@@ -705,10 +705,15 @@ export function unrotateBox(box: Box, w: number, h: number, appliedAngleDeg: num
 export function resizeRegion(
   src: ArrayLike<number>, sw: number, sh: number,
   bx: number, by: number, bw: number, bh: number,
-  W: number, H: number, fill = 250
+  W: number, H: number, fill = 250,
+  clip?: Box
 ): Float32Array {
   const out = new Float32Array(W * H);
   const sx = bw / W, sy = bh / H;
+  const clipX0 = clip ? Math.max(0, clip[0]) : 0;
+  const clipY0 = clip ? Math.max(0, clip[1]) : 0;
+  const clipX1 = clip ? Math.min(sw, clip[0] + clip[2]) : sw;
+  const clipY1 = clip ? Math.min(sh, clip[1] + clip[3]) : sh;
   for (let v = 0; v < H; v++) {
     const ya = by + v * sy, yb = ya + sy;
     const iy0 = Math.floor(ya), iy1 = Math.max(iy0 + 1, Math.ceil(yb));
@@ -722,7 +727,7 @@ export function resizeRegion(
         for (let x = ix0; x < ix1; x++) {
           const wx = Math.min(xb, x + 1) - Math.max(xa, x);
           if (wx <= 0) continue;
-          const val = x >= 0 && y >= 0 && x < sw && y < sh ? src[y * sw + x] : fill;
+          const val = x >= clipX0 && y >= clipY0 && x < clipX1 && y < clipY1 ? src[y * sw + x] : fill;
           s += val * wx * wy;
           wsum += wx * wy;
         }

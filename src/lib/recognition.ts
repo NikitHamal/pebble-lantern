@@ -103,12 +103,83 @@ export function packBatchTensor(
   return packed;
 }
 
+export type CropPadding = {
+  /** Crop already includes full horizontal margin (e.g. 0.35*h on notebook rows or 0.45*inkH on table cells). */
+  prePaddedX: boolean;
+  /** Crop already includes full vertical margin (e.g. unclamped 0.22*inkH on table cells). */
+  prePaddedY: boolean;
+};
+
+export const UNPADDED_CROP: CropPadding = {
+  prePaddedX: false,
+  prePaddedY: false,
+};
+
+export type RetryCropSpec = {
+  bx: number;
+  by: number;
+  bw: number;
+  bh: number;
+  paddedBox: Box;
+  clipBounds?: Box;
+};
+
 /** Returns whether a crop should undergo a padded retry pass.
- *  Pre-padded crops (notebook rows and table cells) skip redundant re-padding when non-empty. */
-export function shouldRetryPadded(text: string, conf: number, prePadded: boolean): boolean {
+ *  Crops at or above REVIEW_CONFIDENCE_THRESHOLD never retry.
+ *  Non-empty crops skip retry only when both horizontal and vertical padding are already full. */
+export function shouldRetryPadded(
+  text: string,
+  conf: number,
+  padding: CropPadding = UNPADDED_CROP
+): boolean {
   if (conf >= REVIEW_CONFIDENCE_THRESHOLD) return false;
-  if (prePadded && text.trim().length > 0) return false;
+  if (padding.prePaddedX && padding.prePaddedY && text.trim().length > 0) return false;
   return true;
+}
+
+/** Computes per-axis retry crop geometry and clamped display/sampling bounds.
+ *  Avoids double-padding horizontally when `prePaddedX` is already set,
+ *  and clamps `paddedBox` (and optional sampling `clipBounds`) to valid image / cell bounds. */
+export function computeRetryCrop(
+  box: Box,
+  W: number,
+  H: number,
+  padding: CropPadding = UNPADDED_CROP,
+  bounds?: Box
+): RetryCropSpec {
+  const [x, y, w, h] = box;
+  // When both axes are marked pre-padded (only reached for empty crops), expand both axes
+  // so the retry evaluates a meaningfully wider context instead of repeating the identical crop.
+  const expandBoth = padding.prePaddedX && padding.prePaddedY;
+  const px = !padding.prePaddedX || expandBoth ? h * 0.5 : 0;
+  const py = !padding.prePaddedY || expandBoth ? h * 0.25 : 0;
+  const bx = x - px;
+  const by = y - py;
+  const bw = w + 2 * px;
+  const bh = h + 2 * py;
+
+  const boundX0 = bounds ? Math.max(0, bounds[0]) : 0;
+  const boundY0 = bounds ? Math.max(0, bounds[1]) : 0;
+  const boundX1 = bounds ? Math.min(W, bounds[0] + bounds[2]) : W;
+  const boundY1 = bounds ? Math.min(H, bounds[1] + bounds[3]) : H;
+
+  const px0 = Math.max(boundX0, Math.round(bx));
+  const py0 = Math.max(boundY0, Math.round(by));
+  const px1 = Math.min(boundX1, Math.round(bx + bw));
+  const py1 = Math.min(boundY1, Math.round(by + bh));
+
+  const clipBounds: Box | undefined = bounds
+    ? [boundX0, boundY0, Math.max(0, boundX1 - boundX0), Math.max(0, boundY1 - boundY0)]
+    : undefined;
+
+  return {
+    bx,
+    by,
+    bw,
+    bh,
+    paddedBox: [px0, py0, Math.max(0, px1 - px0), Math.max(0, py1 - py0)],
+    clipBounds,
+  };
 }
 
 export function makeGroups(chars: string): Groups {
