@@ -2,8 +2,16 @@ import type { LayoutMode, LineResult, RunOptions, TableCellResult, TableResult }
 
 export type { LayoutMode, LineResult, RunOptions, TableCellResult, TableResult };
 
+export interface PreparedPageResult {
+  deskewAngle: number;
+  width: number;
+  height: number;
+  rgba: ArrayBuffer;
+}
+
 export interface RunCallbacks {
   onStatus: (text: string, downloadPct?: number | null, cached?: boolean) => void;
+  onPrepared?: (prepared: PreparedPageResult) => void;
   onLine: (line: LineResult) => void;
   onTable: (table: TableResult) => void;
   onDone: (
@@ -49,6 +57,13 @@ export class OcrClient {
             this.cacheListeners.forEach((fn) => fn(true));
           }
           this.activeCallbacks.onStatus(msg.text, msg.downloadPct, msg.cached);
+        } else if (msg.type === "prepared") {
+          this.activeCallbacks.onPrepared?.({
+            deskewAngle: msg.deskewAngle,
+            width: msg.width,
+            height: msg.height,
+            rgba: msg.rgba,
+          });
         } else if (msg.type === "line") {
           this.activeCallbacks.onLine(msg.line);
         } else if (msg.type === "table") {
