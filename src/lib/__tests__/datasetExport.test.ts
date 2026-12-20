@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import manifest from "../../../models.lock.json";
 import { parseDocument } from "../docParsers";
 import {
@@ -7,6 +7,7 @@ import {
   COMMERCIAL_ALLOWLIST_LICENSES,
   computeSplitHint,
   CONSENT_STATUS_OPTIONS,
+  countDatasetExportItems,
   isCommercialEligible,
   LICENSE_STATUS_OPTIONS,
   resolveExportLabel,
@@ -14,6 +15,8 @@ import {
   type DatasetMetadataEntry,
   type ExportPageInput,
 } from "../datasetExport";
+import { keepLine, type LineResult } from "../recognition";
+import { ensureTableCells, updateTableCell, type TableResult } from "../table";
 import { crc32, createZip } from "../zip";
 
 const FAKE_PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02]);
@@ -377,5 +380,417 @@ describe("buildActiveLearningBundle", () => {
       expect(entry.licenseStatus).toBe("Apache-2.0");
       expect(entry.train_only).toBe(true);
     }
+  });
+
+  it("exports keepLine()-retained review: true lines to hard_crops/ when droppedLines is empty and deduplicates against edited fields", async () => {
+    const fakeCanvas = { width: 1000, height: 1400 } as HTMLCanvasElement;
+    const recognizedLines: LineResult[] = [
+      {
+        box: [40, 60, 280, 26],
+        recognitionBox: [26, 54, 308, 38],
+        text: "नेपाली नागरिकताको प्रमाणपत्र",
+        confidence: 0.96,
+        ms: 10,
+        review: false,
+      },
+      {
+        box: [40, 120, 260, 28],
+        recognitionBox: [24, 112, 292, 44],
+        text: "आभास वसनेत",
+        confidence: 0.72,
+        rawConfidence: 0.65,
+        usedPadTta: true,
+        ms: 14,
+        review: true,
+      },
+      {
+        box: [40, 180, 220, 24],
+        recognitionBox: [28, 174, 244, 36],
+        text: "जिल्ला काठमान्डौ",
+        confidence: 0.61,
+        rawConfidence: 0.54,
+        usedPadTta: true,
+        ms: 16,
+        review: true,
+      },
+    ];
+
+    // Confirm every realistic non-empty >= 6px line stays in page.lines via keepLine() and never enters droppedLines
+    const kept = recognizedLines.filter((l) => keepLine(l));
+    const dropped = recognizedLines.filter((l) => !keepLine(l));
+    expect(kept).toHaveLength(3);
+    expect(dropped).toHaveLength(0);
+
+    const page: ExportPageInput = {
+      docId: "doc-review-1",
+      docName: "blurry_form.png",
+      pageNumber: 1,
+      docType: "citizenship",
+      blurBoost: true,
+      suppressRedMarks: false,
+      rawCanvas: fakeCanvas,
+      lines: kept,
+      droppedLines: dropped,
+      fields: [
+        {
+          key: "fullName",
+          label: "Full Name",
+          labelNe: "नाम थर",
+          nepali: "आभास बस्नेत",
+          english: "Aabhas Basnet",
+          rawOcr: "आभास वसनेत",
+          initialRawOcr: "आभास वसनेत",
+          sourceBox: [40, 120, 260, 28],
+          sourceRecognitionBox: [24, 112, 292, 44],
+          sourceConfidence: 0.72,
+          sourceRawConfidence: 0.65,
+          sourceUsedPadTta: true,
+          userEdited: true,
+          group: "identity",
+        },
+      ],
+    };
+
+    const counts = countDatasetExportItems([page]);
+    const bundle = await buildActiveLearningBundle([page], mockEncoder);
+
+    expect(counts.verified).toBe(1);
+    expect(counts.verifiedFields).toBe(1);
+    expect(counts.hard).toBe(1);
+    expect(counts.reviewLines).toBe(1);
+    expect(counts.droppedLines).toBe(0);
+    expect(bundle.verifiedCount).toBe(counts.verified);
+    expect(bundle.hardCropCount).toBe(counts.hard);
+
+    const csvLines = bundle.labelsCsv.trim().split("\n");
+    expect(csvLines).toHaveLength(2);
+    expect(csvLines[1]).toBe("crops/blurry_form_p1_fullName_0001.png,आभास बस्नेत");
+    expect(bundle.labelsCsv).not.toContain("जिल्ला काठमान्डौ");
+
+    const metaEntries: DatasetMetadataEntry[] = bundle.metadataJsonl
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(metaEntries).toHaveLength(2);
+    expect(metaEntries[0].kind).toBe("verified_field");
+    expect(metaEntries[1].kind).toBe("review_line");
+    expect(metaEntries[1].crop.folder).toBe("hard_crops");
+    expect(metaEntries[1].crop.path).toBe("hard_crops/blurry_form_p1_review_0001.png");
+    expect(metaEntries[1].rawOcr).toBe("जिल्ला काठमान्डौ");
+    expect(metaEntries[1].correctedText).toBeNull();
+    expect(metaEntries[1].confidence).toBeCloseTo(0.61, 5);
+    expect(metaEntries[1].rawConfidence).toBeCloseTo(0.54, 5);
+    expect(metaEntries[1].usedPadTta).toBe(true);
+
+    // Ensure no top-level string ends in an image extension
+    for (const entry of metaEntries) {
+      for (const val of Object.values(entry)) {
+        if (typeof val === "string") {
+          expect(val.toLowerCase()).not.toMatch(/\.(png|jpg|jpeg|bmp|webp|tif|tiff)$/);
+        }
+      }
+    }
+  });
+
+  it("preserves table cell geometry/edit state and exports single-line edits to labels.csv and multi-line edits to hard_crops/", async () => {
+    const fakeCanvas = { width: 1000, height: 1400 } as HTMLCanvasElement;
+    const initialTable: TableResult = {
+      box: [80, 160, 520, 160],
+      rows: 2,
+      cols: 3,
+      grid: [
+        ["आय", "विवरण", "कर"],
+        ["६,००,०००", "प्रथम किस्ता दोस्रो किस्ता", "१२,०००"],
+      ],
+      cells: [
+        {
+          row: 0,
+          col: 0,
+          rowSpan: 1,
+          colSpan: 1,
+          text: "आय",
+          cropBoxes: [[100, 172, 60, 22]],
+          recognitionBox: [92, 166, 76, 34],
+          confidence: 0.96,
+          initialRawOcr: "आय",
+          userEdited: false,
+        },
+        {
+          row: 1,
+          col: 0,
+          rowSpan: 1,
+          colSpan: 1,
+          text: "६,००,०००",
+          cropBoxes: [[100, 220, 140, 24]],
+          recognitionBox: [90, 214, 160, 36],
+          confidence: 0.78,
+          rawConfidence: 0.71,
+          usedPadTta: true,
+          initialRawOcr: "६,००,०००",
+          userEdited: false,
+        },
+        {
+          row: 1,
+          col: 1,
+          rowSpan: 2,
+          colSpan: 1,
+          text: "प्रथम किस्ता दोस्रो किस्ता",
+          cropBoxes: [
+            [260, 220, 160, 22],
+            [260, 248, 140, 22],
+          ],
+          recognitionBox: [250, 214, 180, 62],
+          confidence: 0.69,
+          rawConfidence: 0.62,
+          usedPadTta: false,
+          initialRawOcr: "प्रथम किस्ता दोस्रो किस्ता",
+          userEdited: false,
+        },
+        {
+          row: 1,
+          col: 2,
+          rowSpan: 1,
+          colSpan: 1,
+          text: "१२,०००",
+          cropBoxes: [[440, 220, 120, 24]],
+          recognitionBox: [432, 214, 136, 36],
+          confidence: 0.94,
+          initialRawOcr: "१२,०००",
+          userEdited: false,
+        },
+      ],
+      markdown: "",
+    };
+
+    // Simulate user editing single-line cell (1,0), then async offline English hydration
+    let updated = updateTableCell(initialTable, 1, 0, {
+      text: "६,५०,०००",
+      englishOverridden: false,
+    });
+    updated = updateTableCell(updated, 1, 0, {
+      english: "6,50,000",
+      englishOverridden: false,
+    });
+    // Simulate user editing multi-line merged cell (1,1)
+    updated = updateTableCell(updated, 1, 1, {
+      text: "पहिलो किस्ता दोस्रो किस्ता",
+      englishOverridden: false,
+    });
+    // Simulate English-only override on cell (1,2) -> MUST NOT mark Nepali userEdited
+    updated = updateTableCell(updated, 1, 2, {
+      english: "12,000.00",
+      englishOverridden: true,
+    });
+
+    const cells = ensureTableCells(updated);
+    const editedSingle = cells.find((c) => c.row === 1 && c.col === 0)!;
+    const editedMulti = cells.find((c) => c.row === 1 && c.col === 1)!;
+    const englishOnly = cells.find((c) => c.row === 1 && c.col === 2)!;
+
+    expect(editedSingle.userEdited).toBe(true);
+    expect(editedSingle.initialRawOcr).toBe("६,००,०००");
+    expect(editedSingle.cropBoxes).toEqual([[100, 220, 140, 24]]);
+    expect(editedSingle.recognitionBox).toEqual([90, 214, 160, 36]);
+    expect(editedSingle.confidence).toBeCloseTo(0.78, 5);
+    expect(editedSingle.rawConfidence).toBeCloseTo(0.71, 5);
+    expect(editedSingle.usedPadTta).toBe(true);
+
+    expect(editedMulti.userEdited).toBe(true);
+    expect(editedMulti.cropBoxes).toHaveLength(2);
+    expect(englishOnly.userEdited).toBe(false);
+
+    // Include the low-confidence table cell line in page.lines to verify deduplication against the edited cell
+    const page: ExportPageInput = {
+      docId: "doc-table-1",
+      docName: "notebook_table.png",
+      pageNumber: 1,
+      docType: "tax_clearance",
+      blurBoost: false,
+      suppressRedMarks: true,
+      rawCanvas: fakeCanvas,
+      fields: [],
+      lines: [
+        {
+          box: [100, 220, 140, 24],
+          recognitionBox: [90, 214, 160, 36],
+          text: "६,००,०००",
+          confidence: 0.78,
+          rawConfidence: 0.71,
+          usedPadTta: true,
+          ms: 12,
+          isTableCell: true,
+          review: true,
+        },
+      ],
+      tables: [updated],
+      droppedLines: [],
+    };
+
+    const counts = countDatasetExportItems([page]);
+    const bundle = await buildActiveLearningBundle([page], mockEncoder);
+
+    expect(counts.verified).toBe(1);
+    expect(counts.verifiedTableCells).toBe(1);
+    expect(counts.hard).toBe(1);
+    expect(counts.ambiguousEdits).toBe(1);
+    expect(counts.reviewLines).toBe(0);
+    expect(bundle.verifiedCount).toBe(counts.verified);
+    expect(bundle.hardCropCount).toBe(counts.hard);
+
+    const csvLines = bundle.labelsCsv.trim().split("\n");
+    expect(csvLines).toHaveLength(2);
+    expect(csvLines[1]).toBe('crops/notebook_table_p1_t1_r1_c0_0001.png,"६,५०,०००"');
+    expect(bundle.labelsCsv).not.toContain("पहिलो किस्ता");
+    expect(bundle.labelsCsv).not.toContain("१२,०००");
+
+    const metaEntries: DatasetMetadataEntry[] = bundle.metadataJsonl
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(metaEntries).toHaveLength(2);
+
+    expect(metaEntries[0].kind).toBe("verified_table_cell");
+    expect(metaEntries[0].tableCell).toEqual({
+      tableIndex: 0,
+      row: 1,
+      col: 0,
+      rowSpan: 1,
+      colSpan: 1,
+    });
+    expect(metaEntries[0].rawOcr).toBe("६,००,०००");
+    expect(metaEntries[0].correctedText).toBe("६,५०,०००");
+    expect(metaEntries[0].confidence).toBeCloseTo(0.78, 5);
+    expect(metaEntries[0].rawConfidence).toBeCloseTo(0.71, 5);
+    expect(metaEntries[0].usedPadTta).toBe(true);
+
+    expect(metaEntries[1].kind).toBe("ambiguous_table_cell");
+    expect(metaEntries[1].crop.folder).toBe("hard_crops");
+    expect(metaEntries[1].correctedText).toBeNull();
+    expect(metaEntries[1].partialEdit).toBe("पहिलो किस्ता दोस्रो किस्ता");
+    expect(metaEntries[1].ambiguityReason).toBe("multi_line_table_cell");
+  });
+
+  it("lazily re-renders evicted pages (>12 pages) via renderCanvas and zeroes temporary canvases after encoding", async () => {
+    const renderedTempCanvases: Array<{ width: number; height: number }> = [];
+    const cachedCanvases: Array<{ width: number; height: number }> = [];
+    const renderCalls: number[] = [];
+
+    const pages: ExportPageInput[] = [];
+    for (let pageNumber = 1; pageNumber <= 15; pageNumber++) {
+      const isEvicted = pageNumber <= 3;
+      const isEmptyEvicted = pageNumber === 4;
+
+      if (isEmptyEvicted) {
+        const unusedRender = vi.fn(async () => {
+          renderCalls.push(pageNumber);
+          return { width: 1000, height: 1400 } as HTMLCanvasElement;
+        });
+        pages.push({
+          docId: "doc-pdf-15",
+          docName: "long_packet.pdf",
+          pageNumber,
+          docType: "citizenship",
+          blurBoost: false,
+          suppressRedMarks: false,
+          fields: [],
+          lines: [
+            {
+              box: [40, 80, 200, 24],
+              text: "उच्च विश्वास",
+              confidence: 0.97,
+              ms: 8,
+              review: false,
+            },
+          ],
+          tables: [],
+          droppedLines: [],
+          rawCanvas: null,
+          renderCanvas: unusedRender,
+        });
+        continue;
+      }
+
+      const cachedCanvas = isEvicted
+        ? null
+        : ({ width: 1000, height: 1400 } as HTMLCanvasElement);
+      if (cachedCanvas) cachedCanvases.push(cachedCanvas);
+
+      pages.push({
+        docId: "doc-pdf-15",
+        docName: "long_packet.pdf",
+        pageNumber,
+        docType: "citizenship",
+        blurBoost: false,
+        suppressRedMarks: false,
+        fields:
+          pageNumber === 1
+            ? [
+                {
+                  key: "fullName",
+                  label: "Full Name",
+                  labelNe: "नाम थर",
+                  nepali: "सीता शर्मा",
+                  english: "Sita Sharma",
+                  initialRawOcr: "सीता सरमा",
+                  sourceBox: [40, 100, 220, 26],
+                  sourceRecognitionBox: [28, 94, 244, 38],
+                  sourceConfidence: 0.81,
+                  userEdited: true,
+                  group: "identity",
+                },
+              ]
+            : [],
+        lines:
+          pageNumber === 1
+            ? []
+            : [
+                {
+                  box: [40, 140, 220, 24],
+                  recognitionBox: [28, 134, 244, 36],
+                  text: `पृष्ठ ${pageNumber}`,
+                  confidence: 0.66,
+                  ms: 10,
+                  review: true,
+                },
+              ],
+        tables: [],
+        droppedLines: [],
+        rawCanvas: cachedCanvas,
+        renderCanvas: isEvicted
+          ? async () => {
+              renderCalls.push(pageNumber);
+              const tmp = { width: 1000, height: 1400 } as HTMLCanvasElement;
+              renderedTempCanvases.push(tmp);
+              return tmp;
+            }
+          : undefined,
+      });
+    }
+
+    const counts = countDatasetExportItems(pages);
+    const bundle = await buildActiveLearningBundle(pages, mockEncoder);
+
+    expect(renderCalls).toEqual([1, 2, 3]);
+    expect(renderedTempCanvases).toHaveLength(3);
+    for (const tmp of renderedTempCanvases) {
+      expect(tmp.width).toBe(0);
+      expect(tmp.height).toBe(0);
+    }
+    for (const cached of cachedCanvases) {
+      expect(cached.width).toBe(1000);
+      expect(cached.height).toBe(1400);
+    }
+
+    expect(counts.verified).toBe(1);
+    expect(counts.hard).toBe(13); // pages 2, 3, and 5..15
+    expect(bundle.verifiedCount).toBe(counts.verified);
+    expect(bundle.hardCropCount).toBe(counts.hard);
+
+    const metaEntries: DatasetMetadataEntry[] = bundle.metadataJsonl
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    const exportedPages = metaEntries.map((m) => m.document.page);
+    expect(exportedPages).toEqual([1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
   });
 });

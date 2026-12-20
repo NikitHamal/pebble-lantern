@@ -527,11 +527,11 @@ describe("pebble-lantern ocr.worker overlapped model loading", () => {
     expect(wideLine.recognitionBox).toBeDefined();
     const [bx, by, bw, bh] = wideLine.box;
     const [rx, ry, rw, rh] = wideLine.recognitionBox!;
-    // Unioned pad-TTA recognitionBox must expand beyond parent.box on all sides
-    expect(rx).toBeLessThan(bx);
-    expect(ry).toBeLessThan(by);
-    expect(rx + rw).toBeGreaterThan(bx + bw);
-    expect(ry + rh).toBeGreaterThan(by + bh);
+    // Clipped border-fill pad-TTA keeps recognitionBox strictly within parent.box (no bleed onto neighboring lines)
+    expect(rx).toBeGreaterThanOrEqual(bx);
+    expect(ry).toBeGreaterThanOrEqual(by);
+    expect(rx + rw).toBeLessThanOrEqual(bx + bw);
+    expect(ry + rh).toBeLessThanOrEqual(by + bh);
   });
 });
 
@@ -881,6 +881,201 @@ describe("DBNet grayscale input (grayToDbTensor, detectBoxes, and cleanGray work
     expect(gridPx.c0).toBeCloseTo(gridPx.c1, 4);
     expect(gridPx.c0).toBeCloseTo(gridPx.c2, 4);
   });
+
+  it("preserves a 1px dark stroke across a ~1.88x downscale in grayToDbTensor and rgbaToDbTensor without dropping it between bilinear sample points", async () => {
+    const { grayToDbTensor, rgbaToDbTensor } = await import("../ocr.worker");
+    // Exact A4 horizontal downscale ratio: 1681 -> 896 (~1.876x)
+    const W = 1681;
+    const H = 64;
+    const nw = 896;
+    const nh = 34;
+
+    // Test multiple 1px stroke column positions, including x=7 where 2x2 bilinear sample centers (6.066 and 7.942)
+    // almost completely miss pixel 7 (<7% contrast), whereas area-averaging integrates the full stroke width.
+    for (const strokeX of [7, 15, 42, 840]) {
+      const gray = new Uint8Array(W * H).fill(255);
+      const rgba = new Uint8ClampedArray(W * H * 4).fill(255);
+      for (let y = 0; y < H; y++) {
+        gray[y * W + strokeX] = 0;
+        const off = (y * W + strokeX) * 4;
+        rgba[off] = 0;
+        rgba[off + 1] = 0;
+        rgba[off + 2] = 0;
+      }
+
+      const grayTensor = grayToDbTensor(gray, W, H, nw, nh);
+      const rgbaTensor = rgbaToDbTensor(rgba, W, H, nw, nh);
+      const midY = Math.floor(nh / 2);
+
+      let minGrayVal = 1;
+      let minRgbaVal = 1;
+      let integratedDarkness = 0;
+      const expectedOutX = Math.floor((strokeX / W) * nw);
+      const scanX0 = Math.max(0, expectedOutX - 2);
+      const scanX1 = Math.min(nw - 1, expectedOutX + 2);
+      for (let x = scanX0; x <= scanX1; x++) {
+        const gDecoded = decodeChannelGray(grayTensor, nh, nw, x, midY);
+        const rDecoded = decodeChannelGray(rgbaTensor, nh, nw, x, midY);
+        minGrayVal = Math.min(minGrayVal, gDecoded.c0);
+        minRgbaVal = Math.min(minRgbaVal, rDecoded.c0);
+        integratedDarkness += 1 - gDecoded.c0;
+        expect(gDecoded.c0).toBeCloseTo(rDecoded.c0, 5);
+        expect(gDecoded.c0).toBeCloseTo(gDecoded.c1, 5);
+        expect(gDecoded.c0).toBeCloseTo(gDecoded.c2, 5);
+      }
+
+      // Peak darkness must stay strong (>= 0.25, i.e. decoded <= 0.75, vs <0.07 under bilinear at x=7)
+      expect(minGrayVal).toBeLessThan(0.75);
+      expect(minRgbaVal).toBeLessThan(0.75);
+      // Total integrated darkness across output columns equals 1 / (W / nw) = nw / W ≈ 0.533
+      expect(integratedDarkness).toBeCloseTo(nw / W, 2);
+    }
+  });
+});
+
+describe("pebble-lantern ocr.worker table empty-cell DBNet fallback routing", () => {
+  it("clips overlapping DBNet boxes to cell interior and rejects adjacent-cell border slivers", async () => {
+    const { collectCellFallbackCrops } = await import("../ocr.worker");
+    const cellBox: [number, number, number, number] = [100, 100, 120, 40];
+
+    // Box overhanging left and top borders slightly, center inside cell -> clipped to interior [101..219, 101..139]
+    const overhanging: [number, number, number, number] = [96, 98, 60, 22];
+    // Adjacent cell box whose unclipped bottom touches 4px into this cell -> rejected
+    const adjacentSliver: [number, number, number, number] = [110, 82, 50, 22];
+    // Completely outside box -> rejected
+    const outside: [number, number, number, number] = [300, 110, 40, 18];
+
+    const fallback = collectCellFallbackCrops(cellBox, [overhanging, adjacentSliver, outside]);
+    expect(fallback).toEqual([[101, 101, 55, 19]]);
+  });
+
+  it("attaches clipped DBNet fallback box to an empty table cell and does not emit it as duplicate prose", async () => {
+    const { cachesApi } = makeFakeCaches();
+    vi.stubGlobal("caches", cachesApi);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("det.onnx")) return new Response(DEFAULT_DET_BYTES);
+        if (url.endsWith("glyph-core.int8.onnx")) return new Response(DEFAULT_MODEL_BYTES);
+        return new Response(CHARSET_JSON);
+      })
+    );
+
+    const W = 360;
+    const H = 260;
+    const rgba = new Uint8ClampedArray(W * H * 4).fill(255);
+    const paintRect = (x0: number, y0: number, x1: number, y1: number, val = 25) => {
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const idx = (y * W + x) * 4;
+          rgba[idx] = val;
+          rgba[idx + 1] = val;
+          rgba[idx + 2] = val;
+        }
+      }
+    };
+
+    // Prose line above the table: y=18..34, x=40..180
+    paintRect(40, 18, 180, 34, 25);
+
+    // 2x2 bordered table: x=[40, 200, 320], y=[80, 150, 220]
+    // All cells intentionally left blank in pixel luminance so extractCellLineCrops returns empty cropBoxes for Row 0 Col 1,
+    // while Row 0 Col 0 has normal dark ink.
+    const ys = [80, 150, 220];
+    const xs = [40, 200, 320];
+    for (const y of ys) paintRect(xs[0], y, xs[2], y, 25);
+    for (const x of xs) paintRect(x, ys[0], x, ys[2], 25);
+    // Row 0, Col 0: normal dark ink
+    paintRect(70, 105, 150, 122, 25);
+
+    // DBNet detector returns two boxes:
+    // 1. Prose box above table: x=40..180, y=18..34
+    // 2. Fallback box inside empty table cell (Row 0, Col 1: x=200..320, y=80..150), slightly overhanging x=196..290, y=104..124
+    const detSession = {
+      inputNames: ["x"],
+      outputNames: ["prob"],
+      run: vi.fn(async (feeds: Record<string, { dims: number[] }>) => {
+        const [, , nh, nw] = feeds.x.dims;
+        const prob = new Float32Array(nh * nw);
+        const paintProb = (ox0: number, oy0: number, ox1: number, oy1: number) => {
+          const x0 = Math.floor((ox0 / W) * nw);
+          const x1 = Math.ceil((ox1 / W) * nw);
+          const y0 = Math.floor((oy0 / H) * nh);
+          const y1 = Math.ceil((oy1 / H) * nh);
+          for (let y = y0; y < y1; y++) {
+            for (let x = x0; x < x1; x++) prob[y * nw + x] = 0.92;
+          }
+        };
+        paintProb(50, 22, 170, 30);
+        paintProb(204, 108, 286, 120);
+        return { prob: { dims: [1, 1, nh, nw], data: prob } };
+      }),
+    };
+
+    // Recognition session returns distinct classes: first call (prose) -> 'a', second call (table cells: R0C0 + fallback R0C1) -> 'b'
+    let recPass = 0;
+    const recSession = {
+      inputNames: ["input"],
+      outputNames: ["output"],
+      run: vi.fn(async (feeds: Record<string, { dims: number[] }>) => {
+        recPass++;
+        const B = feeds.input.dims[0];
+        const data = new Float32Array(B * 2 * 4);
+        const cls = recPass === 1 ? 1 : 2; // 1='a' for prose, 2='b' for table cells
+        for (let b = 0; b < B; b++) {
+          const t0 = [-5, -5, -5, -5];
+          t0[cls] = 5;
+          data.set([...t0, 5, -5, -5, -5], b * 8);
+        }
+        return { output: { dims: [B, 2, 4], data } };
+      }),
+    };
+
+    createSessionImpl = async (buffer) =>
+      new Uint8Array(buffer)[0] === 2 ? detSession : recSession;
+
+    const { posted, dispatch } = await loadWorker();
+    await dispatch({
+      type: "run",
+      jobId: 1,
+      baseUrl: "https://example.test/",
+      rgba: rgba.buffer,
+      width: W,
+      height: H,
+      mode: "notebook",
+      options: { deskew: false, denoise: false },
+    });
+
+    const done = posted.find((m) => m.type === "done") as {
+      lines: Array<{ box: [number, number, number, number]; text: string; isTableCell?: boolean }>;
+      tables: Array<{ grid: string[][]; cells: Array<{ row: number; col: number; text: string }> }>;
+      proseText?: string;
+    };
+    expect(done).toBeDefined();
+    expect(done.tables).toHaveLength(1);
+
+    // Row 0 Col 0 (ink crop) and Row 0 Col 1 (empty cropBoxes -> DBNet fallback) both recognized in table grid
+    expect(done.tables[0].grid[0][0]).toBe("b");
+    expect(done.tables[0].grid[0][1]).toBe("b");
+    // Truly empty Row 1 cells stay empty
+    expect(done.tables[0].grid[1][0]).toBe("");
+    expect(done.tables[0].grid[1][1]).toBe("");
+
+    // Prose lines must contain ONLY the non-table prose line ('a'), never the table-interior DBNet box
+    const proseLines = done.lines.filter((l) => !l.isTableCell);
+    const tableLines = done.lines.filter((l) => l.isTableCell);
+    expect(proseLines).toHaveLength(1);
+    expect(proseLines[0].text).toBe("a");
+    expect(tableLines).toHaveLength(2);
+
+    // Fallback crop in Row 0 Col 1 must be clipped strictly within its cell interior [200..320, 80..150]
+    const fallbackLine = tableLines.find((l) => l.box[0] >= 200);
+    expect(fallbackLine).toBeDefined();
+    expect(fallbackLine!.box[0]).toBeGreaterThanOrEqual(201);
+    expect(fallbackLine!.box[1]).toBeGreaterThanOrEqual(81);
+    expect(fallbackLine!.box[0] + fallbackLine!.box[2]).toBeLessThanOrEqual(319);
+    expect(fallbackLine!.box[1] + fallbackLine!.box[3]).toBeLessThanOrEqual(149);
+  });
 });
 
 describe("pebble-lantern ocr.worker vertical-margin retry gating", () => {
@@ -968,11 +1163,10 @@ describe("pebble-lantern ocr.worker vertical-margin retry gating", () => {
     expect(line.usedPadTta).toBe(true);
     expect(line.rawConfidence).toBeLessThan(0.85);
     expect(line.confidence).toBeGreaterThanOrEqual(0.85);
-    // Horizontal span stays identical (no redundant 0.5*h horizontal expansion), vertical span expands
-    expect(line.recognitionBox?.[0]).toBe(line.box[0]);
-    expect(line.recognitionBox?.[2]).toBe(line.box[2]);
-    expect(line.recognitionBox![1]).toBeLessThan(line.box[1]);
-    expect(line.recognitionBox![3]).toBeGreaterThan(line.box[3]);
+    // Horizontal span stays identical (no redundant 0.5*h horizontal expansion), vertical padding shrinks aspect ratio,
+    // and recognitionBox stays clipped to line.box so overlays do not highlight neighboring lines.
+    expect(line.recognitionBox).toEqual(line.box);
+    expect(recCalls[1].dims[3]).toBeLessThan(recCalls[0].dims[3]);
   });
 
   it("keeps high-confidence merged notebook/auto lines on a single inference pass", async () => {
@@ -1140,5 +1334,259 @@ describe("pebble-lantern ocr.worker vertical-margin retry gating", () => {
         expect(minBottom).toBeGreaterThan(0.9);
       }
     }
+  });
+
+  it("clips non-table pad-TTA retries to the source line box and fills margins with border median grey", async () => {
+    vi.resetModules();
+    const { recognizeBoxes } = await import("../ocr.worker");
+    const { makeGroups, UNPADDED_CROP } = await import("../recognition");
+
+    const W = 200;
+    const H = 120;
+    // Fill entire page with dark neighboring-line ink (20) outside the target box
+    const gray = new Uint8Array(W * H).fill(20);
+    const lineBox: [number, number, number, number] = [40, 45, 100, 24];
+    // Target line box has shaded paper border (192) and interior ink (30)
+    for (let y = 45; y < 69; y++) {
+      for (let x = 40; x < 140; x++) {
+        gray[y * W + x] = 192;
+      }
+    }
+    for (let y = 52; y < 62; y++) {
+      for (let x = 55; x < 125; x++) {
+        gray[y * W + x] = 30;
+      }
+    }
+
+    const captured: { dims: number[]; data: Float32Array }[] = [];
+    const recSession = {
+      inputNames: ["input"],
+      outputNames: ["output"],
+      run: vi.fn(async (feeds: Record<string, { dims: number[]; data: Float32Array }>) => {
+        const inp = feeds.input;
+        captured.push({ dims: [...inp.dims], data: new Float32Array(inp.data) });
+        const B = inp.dims[0];
+        const data = captured.length === 1 ? makeLowConfLogits(B) : makeHighConfLogits(B, 2);
+        return { output: { dims: [B, 2, 4], data } };
+      }),
+    };
+
+    const model = {
+      session: recSession as never,
+      chars: "abc",
+      geo: { height: 64, wstretch: 1, wmax: 896 },
+      groups: makeGroups("abc"),
+    };
+
+    const results = await recognizeBoxes(
+      model,
+      gray,
+      W,
+      H,
+      [{ box: lineBox, isTableCell: false, padding: UNPADDED_CROP }],
+      0
+    );
+
+    expect(results).toHaveLength(1);
+    expect(captured).toHaveLength(2);
+    expect(results![0].usedPadTta).toBe(true);
+    expect(results![0].text).toBe("b");
+    expect(results![0].recognitionBox).toEqual(lineBox);
+
+    // Retry tensor outer margins (top, bottom, left, right) must be filled with border median grey (~192/255),
+    // never sampling the surrounding 20/255 dark neighboring lines.
+    const retry = captured[1];
+    const [, , outH, outW] = retry.dims;
+    const expectedBg = 192 / 255;
+    for (let u = 0; u < outW; u++) {
+      expect(retry.data[u]).toBeCloseTo(expectedBg, 2);
+      expect(retry.data[(outH - 1) * outW + u]).toBeCloseTo(expectedBg, 2);
+    }
+    for (let v = 0; v < outH; v++) {
+      expect(retry.data[v * outW]).toBeCloseTo(expectedBg, 2);
+      expect(retry.data[v * outW + (outW - 1)]).toBeCloseTo(expectedBg, 2);
+    }
+  });
+
+  it("retries low-confidence narrow table cells with cropClampedX: true and cropClampedY: false using horizontal padding", async () => {
+    setupCachedFetch();
+    const W = 320;
+    const H = 180;
+    const rgba = new Uint8ClampedArray(W * H * 4).fill(255);
+    const paintRect = (x0: number, y0: number, x1: number, y1: number, val = 20) => {
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const idx = (y * W + x) * 4;
+          rgba[idx] = val;
+          rgba[idx + 1] = val;
+          rgba[idx + 2] = val;
+        }
+      }
+    };
+
+    // 2-row x 2-col table: Col 0 is narrow (x=30..54, 24px wide), Col 1 is wide (x=54..290)
+    // Row 0 is tall (y=20..100, 80px tall) so vertical padding is unclamped (cropClampedY: false)
+    const ys = [20, 100, 150];
+    const xs = [30, 54, 290];
+    for (const y of ys) paintRect(xs[0], y, xs[2], y, 25);
+    for (const x of xs) paintRect(x, ys[0], x, ys[2], 25);
+
+    // Narrow cell (Row 0, Col 0): ink x=36..48, y=50..67 (inkH=18 -> px=8 clamps horizontally, py=4 unclamped vertically)
+    paintRect(36, 50, 48, 67, 25);
+    // Adjacent cell (Row 0, Col 1) has dark ink right next to shared border (x=57..75, y=50..67) — must not bleed in
+    paintRect(57, 50, 75, 67, 25);
+
+    const emptyDetSession = {
+      inputNames: ["x"],
+      outputNames: ["prob"],
+      run: vi.fn(async (feeds: Record<string, { dims: number[] }>) => {
+        const [, , nh, nw] = feeds.x.dims;
+        return { prob: { dims: [1, 1, nh, nw], data: new Float32Array(nh * nw) } };
+      }),
+    };
+
+    const pass1Calls: { dims: number[]; data: Float32Array }[] = [];
+    const retryCalls: { dims: number[]; data: Float32Array }[] = [];
+    let pass1Remaining = 2; // Narrow cell (0,0) and adjacent cell (0,1)
+    const recSession = {
+      inputNames: ["input"],
+      outputNames: ["output"],
+      run: vi.fn(async (feeds: Record<string, { dims: number[]; data: Float32Array }>) => {
+        const input = feeds.input;
+        const B = input.dims[0];
+        const call = { dims: [...input.dims], data: new Float32Array(input.data) };
+        if (pass1Remaining > 0) {
+          pass1Remaining -= B;
+          pass1Calls.push(call);
+          return { output: { dims: [B, 2, 4], data: makeLowConfLogits(B) } };
+        }
+        retryCalls.push(call);
+        return { output: { dims: [B, 2, 4], data: makeHighConfLogits(B, 2) } };
+      }),
+    };
+
+    createSessionImpl = async (buffer) =>
+      new Uint8Array(buffer)[0] === 2 ? emptyDetSession : recSession;
+
+    const { posted, dispatch } = await loadWorker();
+    await dispatch({
+      type: "run",
+      jobId: 1,
+      baseUrl: "https://example.test/",
+      rgba: rgba.buffer,
+      width: W,
+      height: H,
+      mode: "notebook",
+      options: { deskew: false, denoise: false },
+    });
+
+    const done = posted.find((m) => m.type === "done") as {
+      lines: Array<{
+        box: [number, number, number, number];
+        recognitionBox?: [number, number, number, number];
+        text: string;
+        usedPadTta?: boolean;
+      }>;
+    };
+    expect(done).toBeDefined();
+    // Narrow cell (cropClampedX: true, cropClampedY: false) must enter pad-TTA retry with horizontal padding
+    expect(retryCalls.length).toBeGreaterThanOrEqual(1);
+    const narrowLine = done.lines.find((l) => l.box[0] < 54);
+    expect(narrowLine).toBeDefined();
+    expect(narrowLine?.usedPadTta).toBe(true);
+    expect(narrowLine?.text).toBe("b");
+
+    // Horizontal padding increases output width relative to the narrow unpadded crop,
+    // and outer left/right columns remain paper-bright (> 0.9) without bleeding adjacent cell ink.
+    const narrowPass1 = pass1Calls.reduce((min, c) => (c.dims[3] < min.dims[3] ? c : min), pass1Calls[0]);
+    const narrowRetry = retryCalls[0];
+    expect(narrowRetry.dims[3]).toBeGreaterThan(narrowPass1.dims[3]);
+    const [, , outH, outW] = narrowRetry.dims;
+    let minLeft = 1;
+    let minRight = 1;
+    for (let v = 0; v < outH; v++) {
+      minLeft = Math.min(minLeft, narrowRetry.data[v * outW]);
+      minRight = Math.min(minRight, narrowRetry.data[v * outW + (outW - 1)]);
+    }
+    expect(minLeft).toBeGreaterThan(0.9);
+    expect(minRight).toBeGreaterThan(0.9);
+  });
+
+  it("keeps wide-line split pieces isolated during pad-TTA retry and avoids duplicating seam characters", async () => {
+    vi.resetModules();
+    const { recognizeBoxes } = await import("../ocr.worker");
+    const { makeGroups, UNPADDED_CROP } = await import("../recognition");
+
+    const W = 500;
+    const H = 80;
+    const gray = new Uint8Array(W * H).fill(245);
+    // Wide line [20, 26, 460, 20] (aspect = 23). With wmax=896, height=64 -> maxAspect=14,
+    // splitWideBox splits into exactly 2 pieces. Leave a clean gutter at x=240..255 so the split has no overlap,
+    // with paper background (245) along the box borders and dark ink (25) inside each piece.
+    for (let y = 29; y < 43; y++) {
+      for (let x = 24; x < 236; x++) gray[y * W + x] = 25;
+      for (let x = 258; x < 476; x++) gray[y * W + x] = 25;
+    }
+
+    const chars = "abc";
+    const groups = makeGroups(chars);
+    const seenInputs: { dims: number[]; data: Float32Array }[] = [];
+
+    // 2 pieces in pass 1 (batch=1 since inputNames omits "widths"):
+    // - Call 1 (piece 0): low-confidence 'a' -> triggers pad-TTA retry
+    // - Call 2 (piece 1): high-confidence 'c' -> no retry
+    // - Call 3 (piece 0 retry): high-confidence 'b' -> accepted
+    const recSession = {
+      inputNames: ["input"],
+      outputNames: ["output"],
+      run: vi.fn(async (feeds: Record<string, { dims: number[]; data: Float32Array }>) => {
+        const inp = feeds.input;
+        seenInputs.push({ dims: [...inp.dims], data: new Float32Array(inp.data) });
+        const B = inp.dims[0];
+        if (seenInputs.length === 1) {
+          return { output: { dims: [B, 2, 4], data: makeLowConfLogits(B) } };
+        }
+        if (seenInputs.length === 2) {
+          return { output: { dims: [B, 2, 4], data: makeHighConfLogits(B, 3) } };
+        }
+        return { output: { dims: [B, 2, 4], data: makeHighConfLogits(B, 2) } };
+      }),
+    };
+
+    const model = {
+      session: recSession as never,
+      chars,
+      geo: { height: 64, wstretch: 1, wmax: 896 },
+      groups,
+    };
+
+    const wideBox: [number, number, number, number] = [20, 26, 460, 20];
+    const results = await recognizeBoxes(
+      model,
+      gray,
+      W,
+      H,
+      [{ box: wideBox, isTableCell: false, padding: UNPADDED_CROP }],
+      0
+    );
+
+    expect(results).toHaveLength(1);
+    expect(seenInputs).toHaveLength(3);
+    expect(results![0].usedPadTta).toBe(true);
+    expect(results![0].text).toBe("b c");
+    // Every piece's retry stays clipped to its own pixel bounds so recognitionBox never exceeds wideBox
+    expect(results![0].recognitionBox).toEqual(wideBox);
+
+    // Piece 0's retry tensor has uniform background padding on its right edge (never sampling piece 1's dark ink)
+    const retry = seenInputs[2];
+    const [, , outH, outW] = retry.dims;
+    let minLeft = 1;
+    let minRight = 1;
+    for (let v = 0; v < outH; v++) {
+      minLeft = Math.min(minLeft, retry.data[v * outW]);
+      minRight = Math.min(minRight, retry.data[v * outW + (outW - 1)]);
+    }
+    expect(minLeft).toBeGreaterThan(0.9);
+    expect(minRight).toBeGreaterThan(0.9);
   });
 });
