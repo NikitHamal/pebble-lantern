@@ -1,13 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, FileText, Plus, Trash2 } from "lucide-react";
 import {
-  buildJsonExport,
-  buildMarkdown,
   DOC_META,
   parseDocument,
   type DocType,
   type ExtractedField,
 } from "./lib/docParsers";
+import { buildExportJson, buildMarkdown } from "./lib/export";
 import {
   bsToAd,
   convertNepalArea,
@@ -360,7 +359,7 @@ export default function App() {
     activeLines,
     activeTables
   );
-  const jsonOut = buildJsonExport({
+  const jsonOut = buildExportJson({
     file: activeDoc?.name || null,
     page: activeDoc?.currentPage || 1,
     pageCount: activeDoc?.pageCount || 1,

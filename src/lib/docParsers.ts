@@ -6,7 +6,6 @@
 */
 
 import type { LineResult, TableResult } from "./ocrClient";
-import { escapeMarkdownCell, toMarkdownTable } from "./table";
 import {
   bsToAd,
   convertNepalArea,
@@ -608,93 +607,7 @@ export function parseDocument(
   return { docType, detectedAuto: !forcedType, fields, snappedCount, avgConfidence };
 }
 
-/** Formats extracted fields, detected tables, and raw OCR lines into clean GitHub-Flavored Markdown. */
-export function buildMarkdown(
-  docName: string,
-  pageNum: number,
-  docType: DocType,
-  fields: ExtractedField[],
-  lines: LineResult[],
-  tables: TableResult[] = []
-): string {
-  const filled = fields.filter((f) => f.english.trim() || f.nepali.trim());
-  const tableRows = filled
-    .map((f) => {
-      const label = escapeMarkdownCell(f.label);
-      const nepali = escapeMarkdownCell(f.nepali) || "—";
-      const english = escapeMarkdownCell(f.english) || "—";
-      return `| ${label} | ${nepali} | ${english} |`;
-    })
-    .join("\n");
-  const rawLines = lines
-    .filter((l) => !l.isTableCell)
-    .map((l) => `- ${l.text}${l.review ? " _(review)_" : ""}`)
-    .join("\n");
-
-  const sections: string[] = [
-    `# ${DOC_META[docType].title} — ${docName} (Page ${pageNum})`,
-    "",
-    "| Field | Nepali | English |",
-    "| :--- | :--- | :--- |",
-    tableRows || "| — | — | — |",
-  ];
-
-  const renderedTables = tables
-    .map((t) => (t.markdown && t.markdown.trim() ? t.markdown.trim() : toMarkdownTable(t.grid)))
-    .filter(Boolean);
-  if (renderedTables.length > 0) {
-    sections.push("", "## Detected Tables", "", renderedTables.join("\n\n"));
-  }
-
-  sections.push("", "## Raw OCR Lines", rawLines || "_No text detected._");
-  return sections.join("\n");
-}
-
-/** Formats extracted fields, detected tables, and OCR lines into structured JSON export payload. */
-export function buildJsonExport(params: {
-  file: string | null;
-  page: number;
-  pageCount: number;
-  documentType: DocType;
-  fields: ExtractedField[];
-  tables: TableResult[];
-  lines: LineResult[];
-}): string {
-  return JSON.stringify(
-    {
-      file: params.file,
-      page: params.page,
-      pageCount: params.pageCount,
-      documentType: params.documentType,
-      fields: Object.fromEntries(
-        params.fields.map((f) => [f.key, { nepali: f.nepali, english: f.english }])
-      ),
-      tables: params.tables.map((t) => ({
-        box: t.box,
-        rows: t.rows,
-        cols: t.cols,
-        grid: t.grid,
-        cells: t.cells.map((c) => ({
-          row: c.row,
-          col: c.col,
-          rowSpan: c.rowSpan,
-          colSpan: c.colSpan,
-          text: c.text,
-        })),
-        markdown: t.markdown,
-      })),
-      lines: params.lines.map((l) => ({
-        text: l.text,
-        confidence: +l.confidence.toFixed(3),
-        box: l.box,
-        isTableCell: Boolean(l.isTableCell),
-        ...(l.review ? { review: true } : {}),
-      })),
-    },
-    null,
-    2
-  );
-}
+export { buildJsonExport, buildMarkdown } from "./export";
 
 /** Realistic instant demo samples for all 4 document types (shows intentional blurry OCR typos getting auto-snapped!). */
 export function getDemoSample(docType: DocType): ParsedDocument {
