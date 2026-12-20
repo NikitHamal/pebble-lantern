@@ -504,4 +504,40 @@ describe("detectTables vertical run precomputation equivalence and performance",
     expect(resWithStrokes.tables).toEqual([]);
     expect(elapsedWithStrokesMs).toBeLessThan(250);
   });
+
+  it("keeps separate crops for multi-line cells even when a short stray band (< 9px) is present", () => {
+    const W = 500,
+      H = 300;
+    const pixels = new Float32Array(W * H).fill(250);
+    const xs = [40, 260, 460];
+    const ys = [30, 160, 260];
+
+    for (const y of ys) for (let x = xs[0]; x <= xs[2]; x++) pixels[y * W + x] = 25;
+    for (const x of xs) for (let y = ys[0]; y <= ys[2]; y++) pixels[y * W + x] = 25;
+
+    // Cell (0, 0) spans y=30..160:
+    // - Short stray band (7px tall) at y=42..48
+    // - Line 1 (12px tall) at y=58..69
+    // - Line 2 (12px tall) at y=98..109
+    drawInk(pixels, W, 70, 42, 30, 7);
+    drawInk(pixels, W, 70, 58, 120, 12);
+    drawInk(pixels, W, 70, 98, 120, 12);
+
+    // Cell (0, 1) spans y=30..160:
+    // Single substantial line (12px tall) + one short matra band (7px tall) -> must stay 1 combined crop
+    drawInk(pixels, W, 290, 52, 40, 7);
+    drawInk(pixels, W, 290, 68, 120, 12);
+
+    const { tables } = detectTables(pixels, W, H);
+    expect(tables).toHaveLength(1);
+
+    const multiLineCell = tables[0].cells.find((c) => c.row === 0 && c.col === 0)!;
+    expect(multiLineCell.cropBoxes).toHaveLength(2);
+    // First crop covers stray band + line 1, second crop covers line 2
+    expect(multiLineCell.cropBoxes[0][1]).toBeLessThan(50);
+    expect(multiLineCell.cropBoxes[1][1]).toBeGreaterThan(85);
+
+    const singleLineWithMatra = tables[0].cells.find((c) => c.row === 0 && c.col === 1)!;
+    expect(singleLineWithMatra.cropBoxes).toHaveLength(1);
+  });
 });
