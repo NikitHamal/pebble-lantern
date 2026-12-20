@@ -7,6 +7,15 @@ interface CertificatePreviewProps {
   fields: ExtractedField[];
 }
 
+export function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function splitDateParts(raw: string): { year: string; month: string; day: string } {
   // Prefer A.D. date inside parentheses if present, e.g. "2057-10-16 B.S. (2001-01-29 A.D.)"
   const adMatch = raw.match(/\(([^)]+)\)/);
@@ -16,6 +25,121 @@ function splitDateParts(raw: string): { year: string; month: string; day: string
   const named = target.match(/([A-Za-z]{3,})\s+(\d{1,2}),?\s+(\d{4})/);
   if (named) return { year: named[3], month: named[1], day: named[2].padStart(2, "0") };
   return { year: "—", month: "—", day: "—" };
+}
+
+export function buildDocExportHtml(docType: DocType, fields: ExtractedField[]): string {
+  const meta = DOC_META[docType];
+  const getVal = (key: string, fallback = "") =>
+    fields.find((f) => f.key === key)?.english?.trim() || fallback;
+
+  const dobParts = splitDateParts(getVal("dateOfBirth"));
+  const permAddr = [
+    getVal("municipality") && getVal("wardNo")
+      ? `${getVal("municipality")}-${getVal("wardNo")}`
+      : getVal("municipality"),
+    getVal("district"),
+  ]
+    .filter(Boolean)
+    .join(", ");
+
+  if (docType === "citizenship") {
+    return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Nepali Citizenship Certificate</title></head>
+          <body style="font-family:'Times New Roman',Georgia,serif;max-width:720px;margin:28px auto;color:#000;font-size:11pt;line-height:1.45;">
+            <table style="width:100%;border-collapse:collapse;margin-bottom:14px;">
+              <tr>
+                <td style="width:95px;vertical-align:middle;text-align:center;">
+                  <div style="width:74px;height:74px;border:1px solid #000;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:9pt;line-height:1.2;text-align:center;">Coat of<br/>Arms of<br/>Nepal</div>
+                </td>
+                <td style="text-align:center;vertical-align:middle;padding-right:95px;">
+                  <div style="font-weight:bold;font-size:12pt;">Government of Nepal</div>
+                  <div style="font-weight:bold;font-size:11.5pt;">Ministry of Home Affairs</div>
+                  <div style="font-weight:bold;font-size:11.5pt;">${escapeHtml(getVal("issuingOffice", "District Administration Office"))}</div>
+                  <div style="font-style:italic;font-size:10.5pt;">(Office seal)</div>
+                  <div style="font-weight:bold;font-size:12.5pt;text-decoration:underline;margin-top:6px;">Nepali Citizenship Certificate</div>
+                </td>
+              </tr>
+            </table>
+            <div style="font-weight:bold;margin-bottom:8px;">C.C. No.: ${escapeHtml(getVal("citizenshipNo"))}</div>
+            <table style="width:100%;border-collapse:collapse;margin-bottom:14px;">
+              <tr>
+                <td style="width:95px;vertical-align:middle;padding-right:10px;">
+                  <div style="width:82px;height:102px;border:1px solid #000;text-align:center;padding-top:26px;font-size:10pt;">Photograph<br/><br/>Sd.</div>
+                </td>
+                <td style="vertical-align:top;">
+                  <table style="width:100%;border-collapse:collapse;font-size:10.5pt;line-height:1.45;">
+                    <tr><td style="width:36%;">Name, Surname:</td><td style="width:40%;">${escapeHtml(getVal("fullName"))}</td><td>Sex: ${escapeHtml(getVal("sex"))}</td></tr>
+                    <tr><td>Birthplace:</td><td>District: ${escapeHtml(getVal("birthDistrict"))}</td><td></td></tr>
+                    <tr><td></td><td>V.D.C./Mun.: ${escapeHtml(getVal("birthMunicipality"))}</td><td>Ward No.: ${escapeHtml(getVal("birthWardNo"))}</td></tr>
+                    <tr><td>Permanent Residence:</td><td>District: ${escapeHtml(getVal("district"))}</td><td></td></tr>
+                    <tr><td></td><td>Mun./Sub-Met.: ${escapeHtml(getVal("municipality"))}</td><td>Ward No.: ${escapeHtml(getVal("wardNo"))}</td></tr>
+                    <tr><td>Date of Birth:</td><td colspan="2">Year: ${escapeHtml(dobParts.year)} &nbsp;&nbsp; Month: ${escapeHtml(dobParts.month)} &nbsp;&nbsp; Day: ${escapeHtml(dobParts.day)}</td></tr>
+                    <tr><td>Father&apos;s Name, Surname:</td><td>${escapeHtml(getVal("fatherName"))}</td><td>C.C. No.: ${escapeHtml(getVal("fatherCitizenshipNo"))}</td></tr>
+                    <tr><td colspan="2">Address: ${escapeHtml(permAddr)}</td><td>Citizenship Type: ${escapeHtml(getVal("citizenshipType", "Descent"))}</td></tr>
+                    <tr><td>Mother&apos;s Name, Surname:</td><td>${escapeHtml(getVal("motherName"))}</td><td>C.C. No.:</td></tr>
+                    <tr><td colspan="2">Address: ${escapeHtml(permAddr)}</td><td>Citizenship Type: ${escapeHtml(getVal("citizenshipType", "Descent"))}</td></tr>
+                    <tr><td>Spouse&apos;s Name, Surname:</td><td>${escapeHtml(getVal("spouseName", "XXX"))}</td><td>C.C. No.:</td></tr>
+                    <tr><td colspan="2">Address:</td><td>Citizenship Type:</td></tr>
+                  </table>
+                </td>
+              </tr>
+            </table>
+            <div style="border:1px solid #000;padding:10px 12px;margin-bottom:14px;">
+              <div style="margin-bottom:6px;">Government of Nepal has issued this Citizenship Certificate with the following details.</div>
+              <table style="width:100%;border-collapse:collapse;font-size:10.5pt;line-height:1.45;">
+                <tr><td style="width:34%;font-weight:bold;">Citizenship Certificate No.:</td><td style="width:42%;">${escapeHtml(getVal("citizenshipNo"))}</td><td><strong>Sex:</strong> ${escapeHtml(getVal("sex"))}</td></tr>
+                <tr><td style="font-weight:bold;">Full Name:</td><td colspan="2">${escapeHtml(getVal("fullName").toUpperCase())}</td></tr>
+                <tr><td style="font-weight:bold;">Date of Birth (AD):</td><td colspan="2"><strong>Year:</strong> ${escapeHtml(dobParts.year)} &nbsp;&nbsp; <strong>Month:</strong> ${escapeHtml(dobParts.month)} &nbsp;&nbsp; <strong>Day:</strong> ${escapeHtml(dobParts.day)}</td></tr>
+                <tr><td style="font-weight:bold;">Birth Place:</td><td><strong>District:</strong> ${escapeHtml(getVal("birthDistrict"))}</td><td></td></tr>
+                <tr><td></td><td><strong>V.D.C./Mun.:</strong> ${escapeHtml(getVal("birthMunicipality"))}</td><td><strong>Ward No.:</strong> ${escapeHtml(getVal("birthWardNo"))}</td></tr>
+                <tr><td style="font-weight:bold;">Permanent Address:</td><td><strong>District:</strong> ${escapeHtml(getVal("district"))}</td><td></td></tr>
+                <tr><td></td><td><strong>Mun./Sub-Met.:</strong> ${escapeHtml(getVal("municipality"))}</td><td><strong>Ward No.:</strong> ${escapeHtml(getVal("wardNo"))}</td></tr>
+              </table>
+            </div>
+            <div style="margin-bottom:14px;">
+              This certificate of citizenship has been issued pursuant to Nepali Citizenship Act, 2006.<br/>
+              Type of citizenship: <strong>${escapeHtml(getVal("citizenshipType", "Descent"))}</strong><br/>
+              Signature of certificate holder: Sd.
+            </div>
+            <table style="width:100%;border-collapse:collapse;margin-bottom:22px;">
+              <tr>
+                <td style="width:46%;vertical-align:top;">
+                  <table style="width:210px;border-collapse:collapse;text-align:center;font-size:10pt;">
+                    <tr><td colspan="2" style="border:1px solid #000;padding:3px;">Thumb Impression</td></tr>
+                    <tr><td style="border:1px solid #000;padding:3px;width:50%;">Right</td><td style="border:1px solid #000;padding:3px;width:50%;">Left</td></tr>
+                    <tr><td style="border:1px solid #000;height:66px;vertical-align:middle;">Sd.</td><td style="border:1px solid #000;height:66px;vertical-align:middle;">Sd.</td></tr>
+                  </table>
+                </td>
+                <td style="vertical-align:top;font-size:10.5pt;line-height:1.5;">
+                  <strong>Certificate Issuing Officer&apos;s</strong><br/>
+                  Signature: Sd.<br/>
+                  Name Surname: ${escapeHtml(getVal("issuingOfficer"))}<br/>
+                  Designation: ${escapeHtml(getVal("issuingDesignation"))}<br/>
+                  Issued Date: ${escapeHtml(getVal("issueDate"))}<br/>
+                  <em>(Seal of certificate issuing officer)</em>
+                </td>
+              </tr>
+            </table>
+            <div style="font-size:10pt;">If found in lost condition, please handover this certificate to the District Administration Office or Police Office nearby you.</div>
+          </body></html>`;
+  }
+
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(meta.certTitle)}</title></head>
+          <body style="font-family:'Times New Roman',Georgia,serif;max-width:720px;margin:28px auto;color:#000;font-size:11pt;line-height:1.45;">
+            <div style="text-align:center;border-bottom:2px solid #000;padding-bottom:10px;margin-bottom:14px;">
+              <div style="font-weight:bold;font-size:12pt;">${escapeHtml(meta.headerTop)}</div>
+              <div style="font-size:10.5pt;">${escapeHtml(meta.headerSub)}</div>
+              <div style="font-weight:bold;font-size:13pt;text-decoration:underline;margin-top:6px;">${escapeHtml(meta.certTitle)}</div>
+            </div>
+            <table style="width:100%;border-collapse:collapse;font-size:10.5pt;">
+              ${fields
+                .filter((f) => f.english.trim())
+                .map(
+                  (f) =>
+                    `<tr><td style="padding:6px 10px;border:1px solid #000;font-weight:bold;width:40%;">${escapeHtml(f.label)}</td><td style="padding:6px 10px;border:1px solid #000;">${escapeHtml(f.english)}</td></tr>`
+                )
+                .join("")}
+            </table>
+          </body></html>`;
 }
 
 export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType, fields }) => {
@@ -51,103 +175,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
   };
 
   const handleDownloadDoc = () => {
-    const html =
-      docType === "citizenship"
-        ? `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Nepali Citizenship Certificate</title></head>
-          <body style="font-family:'Times New Roman',Georgia,serif;max-width:720px;margin:28px auto;color:#000;font-size:11pt;line-height:1.45;">
-            <table style="width:100%;border-collapse:collapse;margin-bottom:14px;">
-              <tr>
-                <td style="width:95px;vertical-align:middle;text-align:center;">
-                  <div style="width:74px;height:74px;border:1px solid #000;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:9pt;line-height:1.2;text-align:center;">Coat of<br/>Arms of<br/>Nepal</div>
-                </td>
-                <td style="text-align:center;vertical-align:middle;padding-right:95px;">
-                  <div style="font-weight:bold;font-size:12pt;">Government of Nepal</div>
-                  <div style="font-weight:bold;font-size:11.5pt;">Ministry of Home Affairs</div>
-                  <div style="font-weight:bold;font-size:11.5pt;">${getVal("issuingOffice", "District Administration Office")}</div>
-                  <div style="font-style:italic;font-size:10.5pt;">(Office seal)</div>
-                  <div style="font-weight:bold;font-size:12.5pt;text-decoration:underline;margin-top:6px;">Nepali Citizenship Certificate</div>
-                </td>
-              </tr>
-            </table>
-            <div style="font-weight:bold;margin-bottom:8px;">C.C. No.: ${getVal("citizenshipNo")}</div>
-            <table style="width:100%;border-collapse:collapse;margin-bottom:14px;">
-              <tr>
-                <td style="width:95px;vertical-align:middle;padding-right:10px;">
-                  <div style="width:82px;height:102px;border:1px solid #000;text-align:center;padding-top:26px;font-size:10pt;">Photograph<br/><br/>Sd.</div>
-                </td>
-                <td style="vertical-align:top;">
-                  <table style="width:100%;border-collapse:collapse;font-size:10.5pt;line-height:1.45;">
-                    <tr><td style="width:36%;">Name, Surname:</td><td style="width:40%;">${getVal("fullName")}</td><td>Sex: ${getVal("sex")}</td></tr>
-                    <tr><td>Birthplace:</td><td>District: ${getVal("birthDistrict")}</td><td></td></tr>
-                    <tr><td></td><td>V.D.C./Mun.: ${getVal("birthMunicipality")}</td><td>Ward No.: ${getVal("birthWardNo")}</td></tr>
-                    <tr><td>Permanent Residence:</td><td>District: ${getVal("district")}</td><td></td></tr>
-                    <tr><td></td><td>Mun./Sub-Met.: ${getVal("municipality")}</td><td>Ward No.: ${getVal("wardNo")}</td></tr>
-                    <tr><td>Date of Birth:</td><td colspan="2">Year: ${dobParts.year} &nbsp;&nbsp; Month: ${dobParts.month} &nbsp;&nbsp; Day: ${dobParts.day}</td></tr>
-                    <tr><td>Father&apos;s Name, Surname:</td><td>${getVal("fatherName")}</td><td>C.C. No.: ${getVal("fatherCitizenshipNo")}</td></tr>
-                    <tr><td colspan="2">Address: ${permAddr}</td><td>Citizenship Type: ${getVal("citizenshipType", "Descent")}</td></tr>
-                    <tr><td>Mother&apos;s Name, Surname:</td><td>${getVal("motherName")}</td><td>C.C. No.:</td></tr>
-                    <tr><td colspan="2">Address: ${permAddr}</td><td>Citizenship Type: ${getVal("citizenshipType", "Descent")}</td></tr>
-                    <tr><td>Spouse&apos;s Name, Surname:</td><td>${getVal("spouseName", "XXX")}</td><td>C.C. No.:</td></tr>
-                    <tr><td colspan="2">Address:</td><td>Citizenship Type:</td></tr>
-                  </table>
-                </td>
-              </tr>
-            </table>
-            <div style="border:1px solid #000;padding:10px 12px;margin-bottom:14px;">
-              <div style="margin-bottom:6px;">Government of Nepal has issued this Citizenship Certificate with the following details.</div>
-              <table style="width:100%;border-collapse:collapse;font-size:10.5pt;line-height:1.45;">
-                <tr><td style="width:34%;font-weight:bold;">Citizenship Certificate No.:</td><td style="width:42%;">${getVal("citizenshipNo")}</td><td><strong>Sex:</strong> ${getVal("sex")}</td></tr>
-                <tr><td style="font-weight:bold;">Full Name:</td><td colspan="2">${getVal("fullName").toUpperCase()}</td></tr>
-                <tr><td style="font-weight:bold;">Date of Birth (AD):</td><td colspan="2"><strong>Year:</strong> ${dobParts.year} &nbsp;&nbsp; <strong>Month:</strong> ${dobParts.month} &nbsp;&nbsp; <strong>Day:</strong> ${dobParts.day}</td></tr>
-                <tr><td style="font-weight:bold;">Birth Place:</td><td><strong>District:</strong> ${getVal("birthDistrict")}</td><td></td></tr>
-                <tr><td></td><td><strong>V.D.C./Mun.:</strong> ${getVal("birthMunicipality")}</td><td><strong>Ward No.:</strong> ${getVal("birthWardNo")}</td></tr>
-                <tr><td style="font-weight:bold;">Permanent Address:</td><td><strong>District:</strong> ${getVal("district")}</td><td></td></tr>
-                <tr><td></td><td><strong>Mun./Sub-Met.:</strong> ${getVal("municipality")}</td><td><strong>Ward No.:</strong> ${getVal("wardNo")}</td></tr>
-              </table>
-            </div>
-            <div style="margin-bottom:14px;">
-              This certificate of citizenship has been issued pursuant to Nepali Citizenship Act, 2006.<br/>
-              Type of citizenship: <strong>${getVal("citizenshipType", "Descent")}</strong><br/>
-              Signature of certificate holder: Sd.
-            </div>
-            <table style="width:100%;border-collapse:collapse;margin-bottom:22px;">
-              <tr>
-                <td style="width:46%;vertical-align:top;">
-                  <table style="width:210px;border-collapse:collapse;text-align:center;font-size:10pt;">
-                    <tr><td colspan="2" style="border:1px solid #000;padding:3px;">Thumb Impression</td></tr>
-                    <tr><td style="border:1px solid #000;padding:3px;width:50%;">Right</td><td style="border:1px solid #000;padding:3px;width:50%;">Left</td></tr>
-                    <tr><td style="border:1px solid #000;height:66px;vertical-align:middle;">Sd.</td><td style="border:1px solid #000;height:66px;vertical-align:middle;">Sd.</td></tr>
-                  </table>
-                </td>
-                <td style="vertical-align:top;font-size:10.5pt;line-height:1.5;">
-                  <strong>Certificate Issuing Officer&apos;s</strong><br/>
-                  Signature: Sd.<br/>
-                  Name Surname: ${getVal("issuingOfficer")}<br/>
-                  Designation: ${getVal("issuingDesignation")}<br/>
-                  Issued Date: ${getVal("issueDate")}<br/>
-                  <em>(Seal of certificate issuing officer)</em>
-                </td>
-              </tr>
-            </table>
-            <div style="font-size:10pt;">If found in lost condition, please handover this certificate to the District Administration Office or Police Office nearby you.</div>
-          </body></html>`
-        : `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${meta.certTitle}</title></head>
-          <body style="font-family:'Times New Roman',Georgia,serif;max-width:720px;margin:28px auto;color:#000;font-size:11pt;line-height:1.45;">
-            <div style="text-align:center;border-bottom:2px solid #000;padding-bottom:10px;margin-bottom:14px;">
-              <div style="font-weight:bold;font-size:12pt;">${meta.headerTop}</div>
-              <div style="font-size:10.5pt;">${meta.headerSub}</div>
-              <div style="font-weight:bold;font-size:13pt;text-decoration:underline;margin-top:6px;">${meta.certTitle}</div>
-            </div>
-            <table style="width:100%;border-collapse:collapse;font-size:10.5pt;">
-              ${fields
-                .filter((f) => f.english.trim())
-                .map(
-                  (f) =>
-                    `<tr><td style="padding:6px 10px;border:1px solid #000;font-weight:bold;width:40%;">${f.label}</td><td style="padding:6px 10px;border:1px solid #000;">${f.english}</td></tr>`
-                )
-                .join("")}
-            </table>
-          </body></html>`;
+    const html = buildDocExportHtml(docType, fields);
 
     const blob = new Blob([html], { type: "application/msword" });
     const a = document.createElement("a");
