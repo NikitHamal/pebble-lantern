@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  computeRetryCrop,
   decodeAndSummarize,
   groupWidthBuckets,
   keepLine,
@@ -12,6 +13,7 @@ import {
   shouldRetryPadded,
   stitchWideSegments,
   summarizePath,
+  UNPADDED_CROP,
   validTimesteps,
   type LineResult,
 } from "../recognition";
@@ -366,18 +368,70 @@ describe("width-bucket grouping, packing, and timestep truncation", () => {
 describe("shouldRetryPadded gating", () => {
   it("uses REVIEW_CONFIDENCE_THRESHOLD (0.85) instead of 0.94", () => {
     expect(REVIEW_CONFIDENCE_THRESHOLD).toBe(0.85);
-    expect(shouldRetryPadded("नेपाल", 0.93, false)).toBe(false);
-    expect(shouldRetryPadded("नेपाल", 0.85, false)).toBe(false);
-    expect(shouldRetryPadded("नेपाल", 0.84, false)).toBe(true);
+    expect(shouldRetryPadded("नेपाल", 0.93, UNPADDED_CROP)).toBe(false);
+    expect(shouldRetryPadded("नेपाल", 0.85, UNPADDED_CROP)).toBe(false);
+    expect(shouldRetryPadded("नेपाल", 0.84, UNPADDED_CROP)).toBe(true);
   });
 
-  it("skips redundant re-padding on non-empty pre-padded notebook rows and table cells", () => {
-    expect(shouldRetryPadded("०८", 0.62, true)).toBe(false);
-    expect(shouldRetryPadded("पुरुष", 0.51, true)).toBe(false);
+  it("allows vertical retry on low-confidence non-empty crops when horizontal padding is present but vertical padding is not full", () => {
+    const horizOnly = { prePaddedX: true, prePaddedY: false };
+    expect(shouldRetryPadded("नेपाल", 0.72, horizOnly)).toBe(true);
+    expect(shouldRetryPadded("नेपाल", 0.84, horizOnly)).toBe(true);
+    expect(shouldRetryPadded("नेपाल", 0.85, horizOnly)).toBe(false);
+    expect(shouldRetryPadded("नेपाल", 0.95, horizOnly)).toBe(false);
   });
 
-  it("still allows padded retry on empty pre-padded crops below threshold", () => {
-    expect(shouldRetryPadded("", 0.0, true)).toBe(true);
-    expect(shouldRetryPadded("   ", 0.4, true)).toBe(true);
+  it("skips redundant re-padding on non-empty crops that already have full horizontal and vertical padding", () => {
+    const fullPad = { prePaddedX: true, prePaddedY: true };
+    expect(shouldRetryPadded("०८", 0.62, fullPad)).toBe(false);
+    expect(shouldRetryPadded("पुरुष", 0.51, fullPad)).toBe(false);
+  });
+
+  it("still allows padded retry on empty fully pre-padded crops below threshold", () => {
+    const fullPad = { prePaddedX: true, prePaddedY: true };
+    expect(shouldRetryPadded("", 0.0, fullPad)).toBe(true);
+    expect(shouldRetryPadded("   ", 0.4, fullPad)).toBe(true);
+  });
+});
+
+describe("computeRetryCrop per-axis expansion and clamping", () => {
+  it("expands both axes for unpadded crops and clamps paddedBox to image bounds", () => {
+    const spec = computeRetryCrop([10, 5, 100, 40], 120, 60, UNPADDED_CROP);
+    expect(spec.bx).toBe(-10);
+    expect(spec.by).toBe(-5);
+    expect(spec.bw).toBe(140);
+    expect(spec.bh).toBe(60);
+    expect(spec.paddedBox).toEqual([0, 0, 120, 55]);
+    expect(spec.clipBounds).toBeUndefined();
+  });
+
+  it("expands only vertically when horizontal pre-padding is already present", () => {
+    const spec = computeRetryCrop([40, 50, 120, 40], 300, 200, {
+      prePaddedX: true,
+      prePaddedY: false,
+    });
+    expect(spec.bx).toBe(40);
+    expect(spec.bw).toBe(120);
+    expect(spec.by).toBe(40);
+    expect(spec.bh).toBe(60);
+    expect(spec.paddedBox).toEqual([40, 40, 120, 60]);
+    expect(spec.clipBounds).toBeUndefined();
+  });
+
+  it("bounds paddedBox and clipBounds to cellBox for vertically clamped table cells", () => {
+    const cellBox: [number, number, number, number] = [30, 80, 100, 24];
+    const spec = computeRetryCrop(
+      [40, 81, 80, 22],
+      300,
+      200,
+      { prePaddedX: true, prePaddedY: false },
+      cellBox
+    );
+    expect(spec.bx).toBe(40);
+    expect(spec.bw).toBe(80);
+    expect(spec.by).toBeCloseTo(75.5);
+    expect(spec.bh).toBeCloseTo(33);
+    expect(spec.paddedBox).toEqual([40, 80, 80, 24]);
+    expect(spec.clipBounds).toEqual([30, 80, 100, 24]);
   });
 });
