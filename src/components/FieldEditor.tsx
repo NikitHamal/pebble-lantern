@@ -4,6 +4,7 @@ import type { ExtractedField } from "../lib/docParsers";
 import {
   bsToAd,
   convertNepalArea,
+  formatBsDate,
   neDigitsToAscii,
   NEPAL_DISTRICTS,
   nprToWords,
@@ -58,7 +59,8 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField 
       patch.english = s.english || toCleanEnglish(val);
     } else if (["dateOfBirth", "issueDate", "paymentDate"].includes(f.key)) {
       const ad = bsToAd(val);
-      patch.english = ad ? `${neDigitsToAscii(val)} B.S. (${ad})` : toCleanEnglish(val);
+      const bs = formatBsDate(val);
+      patch.english = ad && bs ? `${bs} B.S. (${ad})` : toCleanEnglish(val);
       patch.badge = ad ? "B.S. → A.D." : undefined;
     } else if (f.key === "area") {
       const conv = convertNepalArea(val);

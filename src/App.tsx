@@ -10,6 +10,7 @@ import {
 import {
   bsToAd,
   convertNepalArea,
+  formatBsDate,
   neDigitsToAscii,
   nprToWords,
   snapDistrict,
@@ -114,7 +115,8 @@ function buildFieldPatch(f: ExtractedField, rawText: string): Partial<ExtractedF
     patch.snapped = s.snapped;
   } else if (["dateOfBirth", "issueDate", "paymentDate"].includes(f.key)) {
     const ad = bsToAd(val);
-    patch.english = ad ? `${neDigitsToAscii(val)} B.S. (${ad})` : transliterateDeva(neDigitsToAscii(val));
+    const bs = formatBsDate(val);
+    patch.english = ad && bs ? `${bs} B.S. (${ad})` : transliterateDeva(neDigitsToAscii(val));
     patch.badge = ad ? "B.S. → A.D." : undefined;
   } else if (f.key === "area") {
     const conv = convertNepalArea(val);

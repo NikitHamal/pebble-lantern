@@ -762,9 +762,32 @@ const NE_MONTH_MAP: Record<string, number> = {
   "चैत": 12, "चैत्र": 12, "chaitra": 12, "chait": 12,
 };
 
-export function bsToAd(bsInput: string): string {
+export const BS_MONTH_NAMES = [
+  "Baisakh",
+  "Jestha",
+  "Ashadh",
+  "Shrawan",
+  "Bhadra",
+  "Ashwin",
+  "Kartik",
+  "Mangsir",
+  "Poush",
+  "Magh",
+  "Falgun",
+  "Chaitra",
+] as const;
+
+export interface ParsedBsDate {
+  year: number;
+  month: number;
+  day: number;
+  namedMonth: boolean;
+}
+
+export function parseBsDate(bsInput: string): ParsedBsDate | null {
   const asciiRaw = neDigitsToAscii(bsInput);
   let by = 0, bm = 0, bd = 0;
+  let namedMonth = false;
 
   // Pattern 1: Numeric YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD
   const m = asciiRaw.match(/(19\d{2}|20\d{2}|2100)\s*[/\-.,:]\s*(\d{1,2})\s*[/\-.,:]\s*(\d{1,2})/);
@@ -779,18 +802,40 @@ export function bsToAd(bsInput: string): string {
       by = parseInt(ym[1], 10);
       const low = asciiRaw.toLowerCase();
       for (const [k, v] of Object.entries(NE_MONTH_MAP)) {
-        if (low.includes(k)) { bm = v; break; }
+        if (low.includes(k)) { bm = v; namedMonth = true; break; }
       }
       const rest = asciiRaw.replace(ym[1], " ");
-      const dm = rest.match(/\b([1-2]?\d|3[0-2])\b/);
+      const dm = rest.match(/\b(\d{1,2})\b/);
       if (dm) bd = parseInt(dm[1], 10);
     }
   }
-  if (!by || !bm || !bd) return "";
-  if (by < BS_MIN_YEAR || by > BS_MAX_YEAR || bm < 1 || bm > 12) return "";
+  if (!by || !bm || !bd) return null;
+  if (by < BS_MIN_YEAR || by > BS_MAX_YEAR || bm < 1 || bm > 12) return null;
 
   const yearMonths = BS_MONTH_DAYS[by];
-  if (!yearMonths || bd < 1 || bd > yearMonths[bm - 1]) return "";
+  if (!yearMonths || bd < 1 || bd > yearMonths[bm - 1]) return null;
+
+  return { year: by, month: bm, day: bd, namedMonth };
+}
+
+/** Format a valid Bikram Sambat date into a clean English display string,
+ *  preserving Nepali month names for handwritten strings (e.g. "2056 Shrawan 12")
+ *  and standardizing numeric dates to "YYYY-MM-DD". Returns "" when invalid. */
+export function formatBsDate(bsInput: string): string {
+  const parsed = parseBsDate(bsInput);
+  if (!parsed) return "";
+  if (parsed.namedMonth) {
+    return `${parsed.year} ${BS_MONTH_NAMES[parsed.month - 1]} ${parsed.day}`;
+  }
+  return `${parsed.year}-${String(parsed.month).padStart(2, "0")}-${String(parsed.day).padStart(2, "0")}`;
+}
+
+export function bsToAd(bsInput: string): string {
+  const parsed = parseBsDate(bsInput);
+  if (!parsed) return "";
+
+  const { year: by, month: bm, day: bd } = parsed;
+  const yearMonths = BS_MONTH_DAYS[by];
 
   let dayOffset = 0;
   if (by >= BS_ANCHOR_YEAR) {

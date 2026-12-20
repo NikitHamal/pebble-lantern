@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BS_MONTH_DAYS, bsToAd } from "../nepaliGazetteer";
+import { BS_MONTH_DAYS, bsToAd, formatBsDate, parseBsDate } from "../nepaliGazetteer";
 
 describe("BS-to-AD exact Panchanga date conversion", () => {
   it("covers every year from 1970 BS to 2100 BS with valid 365/366 day totals", () => {
@@ -64,5 +64,39 @@ describe("BS-to-AD exact Panchanga date conversion", () => {
     expect(bsToAd("2080-12-31")).toBe("");
     // 2081 Baisakh (month 1) has 31 days
     expect(bsToAd("2081-01-32")).toBe("");
+  });
+
+  it("matches demo and audit reference dates including month-end boundaries", () => {
+    expect(bsToAd("2057-10-16")).toBe("January 29, 2001 A.D.");
+    expect(bsToAd("2076-02-18")).toBe("June 1, 2019 A.D.");
+    expect(bsToAd("2081-09-15")).toBe("December 30, 2024 A.D."); // demo tax_receipt
+    expect(bsToAd("2081-12-30")).toBe("April 12, 2025 A.D.");
+    expect(bsToAd("2082-01-22")).toBe("May 5, 2025 A.D."); // demo tax_clearance
+    expect(bsToAd("साल २०५६ महिना साउन गते ०५")).toBe("July 21, 1999 A.D.");
+  });
+
+  it("parses and formats numeric and handwritten BS dates while preserving Nepali month names", () => {
+    expect(parseBsDate("साल २०५६ महिना साउन गते १२")).toEqual({
+      year: 2056,
+      month: 4,
+      day: 12,
+      namedMonth: true,
+    });
+    expect(parseBsDate("२०८१-०९-१५")).toEqual({
+      year: 2081,
+      month: 9,
+      day: 15,
+      namedMonth: false,
+    });
+    expect(parseBsDate("2080-09-30")).toBeNull();
+    expect(parseBsDate("1969-01-01")).toBeNull();
+
+    expect(formatBsDate("साल २०५६ महिना साउन गते १२")).toBe("2056 Shrawan 12");
+    expect(formatBsDate("साल २०५६ महिना साउन गते ०५")).toBe("2056 Shrawan 5");
+    expect(formatBsDate("२०८२ बैशाख १")).toBe("2082 Baisakh 1");
+    expect(formatBsDate("२०८१-०९-१५")).toBe("2081-09-15");
+    expect(formatBsDate("2082/1/22")).toBe("2082-01-22");
+    expect(formatBsDate("2080-09-30")).toBe("");
+    expect(formatBsDate("not a date")).toBe("");
   });
 });
