@@ -43,9 +43,17 @@ import {
 } from "./lib/pagePreparationCache";
 import { nextPageRotation, rotateCanvas90, type PageRotation } from "./lib/pageRotation";
 import {
+  DEFAULT_TRANSLATION_CONCURRENCY,
+  computeTranslationFingerprint,
+  createBoundedTaskPool,
+  createPageTranslationCoordinator,
+  extractCanonicalProseText,
+  runWithConcurrency,
+  type PageTranslationCoordinator,
+} from "./lib/translationPipeline";
+import {
   ensureTableCells,
   rebuildTableDerived,
-  stripMarkdownTables,
   updateTableCell,
 } from "./lib/table";
 import { ScanCanvas } from "./components/ScanCanvas";
@@ -93,15 +101,12 @@ interface PageCache {
 
 const MAX_CACHED_RAW_CANVASES = 12;
 
-function computeTranslationFingerprint(
-  plainText: string,
-  fields: readonly ExtractedField[],
-  providerId: string
-): string {
-  const entities = collectEntitiesFromFields(fields)
-    .map((e) => `${e.kind}:${e.source}=>${e.replacement}`)
-    .join("|");
-  return `${providerId}::${plainText}::${entities}`;
+interface PageTranslationPatch {
+  translatedText: string;
+  translationProviderId: string;
+  translationUsedFallback: boolean;
+  translationError?: string;
+  translationFingerprint: string;
 }
 
 function buildDocExportPages(doc: PacketDoc): ExportPageData[] {
@@ -429,7 +434,15 @@ export default function App() {
   packetRef.current = packet;
   const activeProviderRef = useRef<TranslationProvider>(activeProvider);
   activeProviderRef.current = activeProvider;
+  const activeProviderKeyRef = useRef<string>(activeProviderKey);
+  activeProviderKeyRef.current = activeProviderKey;
+  const translationCoordinatorRef = useRef<PageTranslationCoordinator | null>(null);
+  if (!translationCoordinatorRef.current) {
+    translationCoordinatorRef.current = createPageTranslationCoordinator();
+  }
   const batchCancelRef = useRef<Set<string>>(new Set());
+  const batchAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const exportAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
   const mountedRef = useRef(true);
   const prevBlobUrlsRef = useRef<Set<string>>(new Set());
   const activeDoc = packet.find((d) => d.id === activeId) || packet[0] || null;
@@ -465,8 +478,16 @@ export default function App() {
   useEffect(() => {
     const canvases = rawCanvasesRef.current;
     const pdfCache = pdfCacheRef.current;
+    const batchControllers = batchAbortControllersRef.current;
+    const exportControllers = exportAbortControllersRef.current;
+    const coordinator = translationCoordinatorRef.current;
     return () => {
       ocrClient.cancel();
+      for (const ctrl of batchControllers.values()) ctrl.abort();
+      batchControllers.clear();
+      for (const ctrl of exportControllers.values()) ctrl.abort();
+      exportControllers.clear();
+      coordinator?.abortAll();
       releaseAllPreparedCanvases(canvases);
       void pdfCache.releaseAll();
     };
@@ -515,18 +536,32 @@ export default function App() {
     async (
       docId: string,
       pageNum: number,
-      plainText: string,
+      canonicalProseText: string,
       fields: readonly ExtractedField[],
       provider: TranslationProvider,
+      providerKey: string,
       signal?: AbortSignal
-    ): Promise<void> => {
-      const fingerprint = computeTranslationFingerprint(plainText, fields, provider.id);
+    ): Promise<PageTranslationPatch | null> => {
+      const fingerprint = computeTranslationFingerprint(canonicalProseText, fields, providerKey);
       const existing = packetRef.current.find((d) => d.id === docId)?.pages[pageNum];
       if (existing && existing.translationFingerprint === fingerprint && existing.translatedText !== undefined) {
-        return;
+        return {
+          translatedText: existing.translatedText,
+          translationProviderId: existing.translationProviderId ?? provider.id,
+          translationUsedFallback: Boolean(existing.translationUsedFallback),
+          translationError: existing.translationError,
+          translationFingerprint: fingerprint,
+        };
       }
 
-      if (!plainText.trim()) {
+      if (!canonicalProseText.trim()) {
+        const patch: PageTranslationPatch = {
+          translatedText: "",
+          translationProviderId: provider.id,
+          translationUsedFallback: false,
+          translationError: undefined,
+          translationFingerprint: fingerprint,
+        };
         updateDoc(docId, (d) => {
           const pg = d.pages[pageNum];
           if (!pg) return d;
@@ -536,22 +571,34 @@ export default function App() {
               ...d.pages,
               [pageNum]: {
                 ...pg,
-                translatedText: "",
-                translationProviderId: provider.id,
-                translationUsedFallback: false,
-                translationError: undefined,
-                translationFingerprint: fingerprint,
+                ...patch,
               },
             },
           };
         });
-        return;
+        return patch;
       }
 
       const entities = collectEntitiesFromFields(fields);
-      const { translateTextWithProtection } = await import("./lib/translator");
-      const res = await translateTextWithProtection(plainText, provider, { entities, signal });
-      if (signal?.aborted || !mountedRef.current) return;
+      const coordinator = translationCoordinatorRef.current!;
+      const res = await coordinator.translate({
+        docId,
+        pageNum,
+        fingerprint,
+        text: canonicalProseText,
+        provider,
+        entities,
+        signal,
+      });
+      if (signal?.aborted || !mountedRef.current) return null;
+
+      const patch: PageTranslationPatch = {
+        translatedText: res.text,
+        translationProviderId: res.providerId,
+        translationUsedFallback: res.usedFallback,
+        translationError: res.error,
+        translationFingerprint: fingerprint,
+      };
 
       updateDoc(docId, (d) => {
         const pg = d.pages[pageNum];
@@ -562,15 +609,12 @@ export default function App() {
             ...d.pages,
             [pageNum]: {
               ...pg,
-              translatedText: res.text,
-              translationProviderId: res.providerId,
-              translationUsedFallback: res.usedFallback,
-              translationError: res.error,
-              translationFingerprint: fingerprint,
+              ...patch,
             },
           },
         };
       });
+      return patch;
     },
     [updateDoc]
   );
@@ -584,7 +628,12 @@ export default function App() {
       forcedType?: DocType,
       rotation: PageRotation = 0,
       notebook = false,
-      options?: { preserveCurrentPage?: boolean; statusPrefix?: string }
+      options?: {
+        preserveCurrentPage?: boolean;
+        statusPrefix?: string;
+        skipTranslation?: boolean;
+        onPageScanned?: (pageNumber: number, page: PageCache) => void;
+      }
     ): Promise<boolean> => {
       const preserveCurrentPage = Boolean(options?.preserveCurrentPage);
       const prefix = options?.statusPrefix ? `${options.statusPrefix} · ` : "";
@@ -861,15 +910,19 @@ export default function App() {
           );
         });
 
-        if (finishedPage && preserveCurrentPage && mountedRef.current) {
+        if (finishedPage && mountedRef.current) {
           const pg = finishedPage as PageCache;
-          await translateAndCachePage(
-            docId,
-            clampedPage,
-            pg.plainText,
-            pg.fields,
-            activeProviderRef.current
-          );
+          options?.onPageScanned?.(clampedPage, pg);
+          if (preserveCurrentPage && !options?.skipTranslation) {
+            await translateAndCachePage(
+              docId,
+              clampedPage,
+              extractCanonicalProseText(pg),
+              pg.fields,
+              activeProviderRef.current,
+              activeProviderKeyRef.current
+            );
+          }
         }
         return storedInPages;
       } catch (err: unknown) {
@@ -893,6 +946,7 @@ export default function App() {
   const handleCancelBatchScan = useCallback(
     (docId: string) => {
       batchCancelRef.current.add(docId);
+      batchAbortControllersRef.current.get(docId)?.abort();
       updateDoc(docId, (d) => ({
         ...d,
         statusText: "Cancelling after current page…",
@@ -913,6 +967,14 @@ export default function App() {
       if (unscanned.length === 0) return true;
 
       batchCancelRef.current.delete(docId);
+      batchAbortControllersRef.current.get(docId)?.abort();
+      const batchController = new AbortController();
+      batchAbortControllersRef.current.set(docId, batchController);
+      const translationConcurrency = activeProviderRef.current.isOffline
+        ? 1
+        : DEFAULT_TRANSLATION_CONCURRENCY;
+      const translationPool = createBoundedTaskPool(translationConcurrency);
+
       setBatchScanningDocId(docId);
       let cancelled = false;
       let failed = false;
@@ -920,7 +982,12 @@ export default function App() {
       try {
         for (const pageNum of unscanned) {
           const currentDoc = packetRef.current.find((d) => d.id === docId);
-          if (!mountedRef.current || !currentDoc || batchCancelRef.current.has(docId)) {
+          if (
+            !mountedRef.current ||
+            !currentDoc ||
+            batchCancelRef.current.has(docId) ||
+            batchController.signal.aborted
+          ) {
             cancelled = true;
             break;
           }
@@ -936,19 +1003,59 @@ export default function App() {
             notebookMode,
             {
               preserveCurrentPage: true,
+              skipTranslation: true,
               statusPrefix: `Scanning page ${pageNum}/${currentDoc.pageCount}`,
+              onPageScanned: (scannedPageNum, pg) => {
+                if (batchController.signal.aborted || batchCancelRef.current.has(docId)) return;
+                const provider = activeProviderRef.current;
+                const providerKey = activeProviderKeyRef.current;
+                const canonicalProse = extractCanonicalProseText(pg);
+                void translationPool
+                  .enqueue(
+                    () =>
+                      translateAndCachePage(
+                        docId,
+                        scannedPageNum,
+                        canonicalProse,
+                        pg.fields,
+                        provider,
+                        providerKey,
+                        batchController.signal
+                      ),
+                    batchController.signal
+                  )
+                  .catch(() => {
+                    // Errors are handled via offline fallback inside translateTextWithProtection.
+                  });
+              },
             }
           );
           if (!ok) {
             failed = true;
             break;
           }
-          if (batchCancelRef.current.has(docId)) {
+          if (batchCancelRef.current.has(docId) || batchController.signal.aborted) {
             cancelled = true;
             break;
           }
         }
+
+        if (!cancelled && !failed && !batchController.signal.aborted && translationPool.pendingCount() > 0) {
+          if (mountedRef.current) {
+            updateDoc(docId, (d) => ({
+              ...d,
+              statusText: "Finishing translations…",
+            }));
+          }
+          await translationPool.whenIdle();
+          if (batchCancelRef.current.has(docId) || batchController.signal.aborted) {
+            cancelled = true;
+          }
+        }
       } finally {
+        if (batchAbortControllersRef.current.get(docId) === batchController) {
+          batchAbortControllersRef.current.delete(docId);
+        }
         batchCancelRef.current.delete(docId);
         if (mountedRef.current) {
           setBatchScanningDocId((prev) => (prev === docId ? null : prev));
@@ -975,32 +1082,84 @@ export default function App() {
           Object.keys(finalDoc.pages).length >= finalDoc.pageCount
       );
     },
-    [blurBoost, notebookMode, scanPage, updateDoc]
+    [blurBoost, notebookMode, scanPage, translateAndCachePage, updateDoc]
   );
 
   const ensureAllPagesReadyForExport = useCallback(
     async (docId: string): Promise<PacketDoc | null> => {
       if (isPreparingExport) return null;
       setIsPreparingExport(true);
+      exportAbortControllersRef.current.get(docId)?.abort();
+      const exportController = new AbortController();
+      exportAbortControllersRef.current.set(docId, exportController);
       try {
         const completed = await scanAllRemainingPages(docId);
-        if (!completed) return null;
+        if (!completed || exportController.signal.aborted || !mountedRef.current) return null;
 
         const doc = packetRef.current.find((d) => d.id === docId);
         if (!doc) return null;
 
         const provider = activeProviderRef.current;
+        const providerKey = activeProviderKeyRef.current;
         const pageNumbers = Object.keys(doc.pages)
           .map(Number)
           .sort((a, b) => a - b);
+
+        const uncachedTasks: Array<{ pageNum: number; canonicalProse: string; fields: readonly ExtractedField[] }> = [];
         for (const pageNum of pageNumbers) {
-          const pg = packetRef.current.find((d) => d.id === docId)?.pages[pageNum];
+          const pg = doc.pages[pageNum];
           if (!pg) continue;
-          await translateAndCachePage(docId, pageNum, pg.plainText, pg.fields, provider);
+          const canonicalProse = extractCanonicalProseText(pg);
+          const fingerprint = computeTranslationFingerprint(canonicalProse, pg.fields, providerKey);
+          if (pg.translationFingerprint === fingerprint && pg.translatedText !== undefined) {
+            continue;
+          }
+          uncachedTasks.push({ pageNum, canonicalProse, fields: pg.fields });
         }
 
-        return packetRef.current.find((d) => d.id === docId) ?? null;
+        const patchesByPage = new Map<number, PageTranslationPatch>();
+        if (uncachedTasks.length > 0) {
+          const concurrency = provider.isOffline ? 1 : DEFAULT_TRANSLATION_CONCURRENCY;
+          const results = await runWithConcurrency(
+            uncachedTasks,
+            concurrency,
+            (task) =>
+              translateAndCachePage(
+                docId,
+                task.pageNum,
+                task.canonicalProse,
+                task.fields,
+                provider,
+                providerKey,
+                exportController.signal
+              ),
+            exportController.signal
+          );
+          if (exportController.signal.aborted || !mountedRef.current) return null;
+          for (let i = 0; i < uncachedTasks.length; i++) {
+            const patch = results[i];
+            if (patch) {
+              patchesByPage.set(uncachedTasks[i].pageNum, patch);
+            }
+          }
+        }
+
+        const latestDoc = packetRef.current.find((d) => d.id === docId);
+        if (!latestDoc) return null;
+        if (patchesByPage.size === 0) return latestDoc;
+
+        const mergedPages: Record<number, PageCache> = { ...latestDoc.pages };
+        for (const [pageNum, patch] of patchesByPage.entries()) {
+          const pg = mergedPages[pageNum];
+          if (pg) {
+            mergedPages[pageNum] = { ...pg, ...patch };
+          }
+        }
+        return { ...latestDoc, pages: mergedPages };
       } finally {
+        if (exportAbortControllersRef.current.get(docId) === exportController) {
+          exportAbortControllersRef.current.delete(docId);
+        }
         if (mountedRef.current) {
           setIsPreparingExport(false);
         }
@@ -1294,20 +1453,17 @@ export default function App() {
   );
   const proseTextOut = useMemo(() => {
     if (activePageCache) {
-      if (activePageCache.proseText !== undefined) {
-        return activeTables.length > 0
-          ? stripMarkdownTables(activePageCache.proseText)
-          : activePageCache.proseText;
-      }
-      return activeTables.length > 0
-        ? stripMarkdownTables(activePageCache.plainText)
-        : activePageCache.plainText;
+      return extractCanonicalProseText({
+        proseText: activePageCache.proseText,
+        plainText: activePageCache.plainText,
+        tables: activeTables,
+      });
     }
     return activeLines
       .filter((l) => !l.isTableCell)
       .map((l) => l.text)
       .join("\n");
-  }, [activePageCache, activeLines, activeTables.length]);
+  }, [activePageCache, activeLines, activeTables]);
 
   const activeDistrictContext = useMemo(() => {
     const distField = activeFields.find((f) => f.key === "district");
@@ -1337,7 +1493,7 @@ export default function App() {
     fingerprint: null,
   });
   const activePageFingerprint = activePageCache
-    ? computeTranslationFingerprint(proseTextOut, activePageCache.fields, activeProvider.id)
+    ? computeTranslationFingerprint(proseTextOut, activePageCache.fields, activeProviderKey)
     : null;
   activeTargetRef.current = { docId: activeDocId, pageNum: activePageNum, fingerprint: activePageFingerprint };
 
@@ -1345,6 +1501,23 @@ export default function App() {
 
   useEffect(() => {
     const controller = createTranslationController({
+      translate: async (text, provider, options) => {
+        const { docId, pageNum, fingerprint } = activeTargetRef.current;
+        const coordinator = translationCoordinatorRef.current;
+        if (docId && fingerprint && coordinator) {
+          return coordinator.translate({
+            docId,
+            pageNum,
+            fingerprint,
+            text,
+            provider,
+            entities: options?.entities,
+            signal: options?.signal,
+          });
+        }
+        const { translateTextWithProtection } = await import("./lib/translator");
+        return translateTextWithProtection(text, provider, options);
+      },
       onReset: (providerId) => {
         setTranslationStatus({ providerId, usedFallback: false, loading: false });
       },
@@ -1506,6 +1679,14 @@ export default function App() {
   const scannedPageCount = activeDoc ? Object.keys(activeDoc.pages).length : 0;
   const isMultiPageDoc = (activeDoc?.pageCount ?? 1) > 1;
   const hasUnscannedPages = Boolean(activeDoc && scannedPageCount < activeDoc.pageCount);
+  const hasUntranslatedPages = useMemo(() => {
+    if (!activeDoc) return false;
+    return Object.values(activeDoc.pages).some((pg) => {
+      const canonicalProse = extractCanonicalProseText(pg);
+      const fingerprint = computeTranslationFingerprint(canonicalProse, pg.fields, activeProviderKey);
+      return pg.translationFingerprint !== fingerprint || pg.translatedText === undefined;
+    });
+  }, [activeDoc, activeProviderKey]);
   const effectiveScope: ExportScope = isMultiPageDoc ? exportScope : "current";
   const isBatchScanningActive = Boolean(activeDoc && batchScanningDocId === activeDoc.id);
 
@@ -1688,7 +1869,8 @@ export default function App() {
 
   const copyRaw = async () => {
     let content = activeRawContent;
-    if (effectiveScope === "all" && activeDoc && hasUnscannedPages) {
+    const needsTranslationForTab = tab !== "text" || textViewMode === "translated";
+    if (effectiveScope === "all" && activeDoc && (hasUnscannedPages || (needsTranslationForTab && hasUntranslatedPages))) {
       const readyDoc = await ensureAllPagesReadyForExport(activeDoc.id);
       if (!readyDoc) return;
       const mod = exportMod ?? (await import("./lib/export"));
@@ -1707,7 +1889,8 @@ export default function App() {
     let targetDoc = activeDoc;
     let content = activeRawContent;
     const mod = exportMod ?? (await import("./lib/export"));
-    if (effectiveScope === "all" && activeDoc && hasUnscannedPages) {
+    const needsTranslationForTab = tab !== "text" || textViewMode === "translated";
+    if (effectiveScope === "all" && activeDoc && (hasUnscannedPages || (needsTranslationForTab && hasUntranslatedPages))) {
       const readyDoc = await ensureAllPagesReadyForExport(activeDoc.id);
       if (!readyDoc) return;
       targetDoc = readyDoc;
@@ -1870,6 +2053,11 @@ export default function App() {
                       onClick={(e) => {
                         e.stopPropagation();
                         batchCancelRef.current.add(doc.id);
+                        batchAbortControllersRef.current.get(doc.id)?.abort();
+                        batchAbortControllersRef.current.delete(doc.id);
+                        exportAbortControllersRef.current.get(doc.id)?.abort();
+                        exportAbortControllersRef.current.delete(doc.id);
+                        translationCoordinatorRef.current?.abortDoc(doc.id);
                         if (doc.scanningPage !== null) {
                           scanTokenRef.current += 1;
                           ocrClient.cancel();

@@ -195,10 +195,13 @@ export class OfflineGlossaryTranslator implements TranslationProvider {
 
 export const defaultOfflineTranslator = new OfflineGlossaryTranslator();
 
+export const DEFAULT_HTTP_TRANSLATION_TIMEOUT_MS = 15_000;
+
 export interface HttpTranslatorConfig {
   endpointUrl: string;
   apiKey?: string;
   name?: string;
+  timeoutMs?: number;
 }
 
 /**
@@ -207,6 +210,7 @@ export interface HttpTranslatorConfig {
  */
 export function createHttpTranslationProvider(config: HttpTranslatorConfig): TranslationProvider {
   const endpoint = config.endpointUrl.trim();
+  const timeoutMs = config.timeoutMs ?? DEFAULT_HTTP_TRANSLATION_TIMEOUT_MS;
   return {
     id: "custom-http",
     name: config.name?.trim() || "Custom Translation Endpoint",
@@ -219,32 +223,78 @@ export function createHttpTranslationProvider(config: HttpTranslatorConfig): Tra
       if (config.apiKey?.trim()) {
         headers.Authorization = `Bearer ${config.apiKey.trim()}`;
       }
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers,
-        signal: options?.signal,
-        body: JSON.stringify({
-          q: text,
-          text,
-          source: options?.sourceLang || "ne",
-          target: options?.targetLang || "en",
-          format: "text",
-          ...(config.apiKey?.trim() ? { api_key: config.apiKey.trim() } : {}),
-        }),
-      });
-      if (!res.ok) {
-        throw new Error(`Translation provider returned HTTP ${res.status}`);
+
+      const callerSignal = options?.signal;
+      if (callerSignal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
       }
-      const data = (await res.json()) as {
-        translatedText?: string;
-        translation?: string;
-        text?: string;
+
+      const requestController = new AbortController();
+      let timedOut = false;
+      let timerId: ReturnType<typeof setTimeout> | null = null;
+
+      const onCallerAbort = () => {
+        requestController.abort(callerSignal?.reason);
       };
-      const out = data.translatedText ?? data.translation ?? data.text;
-      if (typeof out !== "string" || !out.trim()) {
-        throw new Error("Translation provider returned an empty response.");
+      callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+
+      const timeoutPromise =
+        timeoutMs > 0 && Number.isFinite(timeoutMs)
+          ? new Promise<never>((_, reject) => {
+              timerId = setTimeout(() => {
+                timedOut = true;
+                const timeoutErr = new Error(`Translation request timed out after ${timeoutMs}ms`);
+                requestController.abort(timeoutErr);
+                reject(timeoutErr);
+              }, timeoutMs);
+            })
+          : null;
+
+      const fetchAndParse = (async () => {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers,
+          signal: requestController.signal,
+          body: JSON.stringify({
+            q: text,
+            text,
+            source: options?.sourceLang || "ne",
+            target: options?.targetLang || "en",
+            format: "text",
+            ...(config.apiKey?.trim() ? { api_key: config.apiKey.trim() } : {}),
+          }),
+        });
+        if (!res.ok) {
+          throw new Error(`Translation provider returned HTTP ${res.status}`);
+        }
+        const data = (await res.json()) as {
+          translatedText?: string;
+          translation?: string;
+          text?: string;
+        };
+        const out = data.translatedText ?? data.translation ?? data.text;
+        if (typeof out !== "string" || !out.trim()) {
+          throw new Error("Translation provider returned an empty response.");
+        }
+        return out;
+      })();
+
+      if (timeoutPromise) {
+        // Prevent unhandled rejection if fetch rejects after timeout wins the race.
+        fetchAndParse.catch(() => {});
       }
-      return out;
+
+      try {
+        return timeoutPromise ? await Promise.race([fetchAndParse, timeoutPromise]) : await fetchAndParse;
+      } catch (err: unknown) {
+        if (timedOut && !callerSignal?.aborted) {
+          throw new Error(`Translation request timed out after ${timeoutMs}ms`);
+        }
+        throw err;
+      } finally {
+        if (timerId !== null) clearTimeout(timerId);
+        callerSignal?.removeEventListener("abort", onCallerAbort);
+      }
     },
   };
 }
