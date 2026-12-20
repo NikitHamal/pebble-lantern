@@ -216,12 +216,12 @@ describe("buildExportPayload and buildExportJson", () => {
         ["Income", "Tax"],
         ["600000", "12000"],
       ],
-      cells: [{ row: 0, col: 0, rowSpan: 1, colSpan: 1, box: [20, 120, 200, 45], text: "Income" }],
+      cells: [{ row: 0, col: 0, rowSpan: 1, colSpan: 1, text: "Income" }],
       markdown: "| Income | Tax |\n| --- | --- |\n| 600000 | 12000 |",
     });
     expect(parsedJson.lines).toEqual([
-      { text: "कर चुक्ता प्रमाणपत्र", confidence: 0.988, box: [20, 20, 200, 22] },
-      { text: "०८", confidence: 0.654, box: [20, 50, 80, 20], review: true },
+      { text: "कर चुक्ता प्रमाणपत्र", confidence: 0.988, box: [20, 20, 200, 22], isTableCell: false },
+      { text: "०८", confidence: 0.654, box: [20, 50, 80, 20], isTableCell: false, review: true },
     ]);
     expect("review" in parsedJson.lines[0]).toBe(false);
   });

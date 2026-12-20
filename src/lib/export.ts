@@ -1,6 +1,6 @@
 import { DOC_META, type DocType, type ExtractedField } from "./docParsers";
 import type { LineResult, TableResult } from "./ocrClient";
-import { toMarkdownTable } from "./table";
+import { escapeMarkdownCell, toMarkdownTable } from "./table";
 
 export interface ExportJsonInput {
   file: string | null;
@@ -23,13 +23,20 @@ export interface ExportJsonPayload {
     rows: number;
     cols: number;
     grid: string[][];
-    cells: TableResult["cells"];
+    cells: Array<{
+      row: number;
+      col: number;
+      rowSpan: number;
+      colSpan: number;
+      text: string;
+    }>;
     markdown: string;
   }>;
   lines: Array<{
     text: string;
     confidence: number;
     box: LineResult["box"];
+    isTableCell: boolean;
     review?: true;
   }>;
 }
@@ -44,8 +51,16 @@ export function buildMarkdown(
   tables: TableResult[] = []
 ): string {
   const filled = fields.filter((f) => f.english.trim() || f.nepali.trim());
-  const tableRows = filled.map((f) => `| ${f.label} | ${f.nepali || "—"} | ${f.english || "—"} |`).join("\n");
+  const tableRows = filled
+    .map((f) => {
+      const label = escapeMarkdownCell(f.label);
+      const nepali = escapeMarkdownCell(f.nepali) || "—";
+      const english = escapeMarkdownCell(f.english) || "—";
+      return `| ${label} | ${nepali} | ${english} |`;
+    })
+    .join("\n");
   const rawLines = lines
+    .filter((l) => !l.isTableCell)
     .map((l) => `- ${l.text}${l.review ? " _(review)_" : ""}`)
     .join("\n");
 
@@ -83,13 +98,20 @@ export function buildExportPayload(input: ExportJsonInput): ExportJsonPayload {
       rows: t.rows,
       cols: t.cols,
       grid: t.grid,
-      cells: t.cells,
+      cells: t.cells.map((c) => ({
+        row: c.row,
+        col: c.col,
+        rowSpan: c.rowSpan,
+        colSpan: c.colSpan,
+        text: c.text,
+      })),
       markdown: t.markdown,
     })),
     lines: input.lines.map((l) => ({
       text: l.text,
       confidence: +l.confidence.toFixed(3),
       box: l.box,
+      isTableCell: Boolean(l.isTableCell),
       ...(l.review ? { review: true as const } : {}),
     })),
   };
@@ -99,3 +121,6 @@ export function buildExportPayload(input: ExportJsonInput): ExportJsonPayload {
 export function buildExportJson(input: ExportJsonInput): string {
   return JSON.stringify(buildExportPayload(input), null, 2);
 }
+
+/** Backwards-compatible alias for buildExportJson. */
+export const buildJsonExport = buildExportJson;

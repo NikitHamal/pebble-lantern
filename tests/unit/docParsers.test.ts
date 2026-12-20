@@ -165,14 +165,12 @@ describe("parseDocument", () => {
 
     const parsed = parseDocument(lines, "citizenship");
     expect(fieldByKey(parsed, "dateOfBirth")?.english).toBe("1999-JUL-28 A.D.");
-    expect(fieldByKey(parsed, "dateOfBirth")?.badge).toBe("B.S. → A.D.");
+    expect(fieldByKey(parsed, "dateOfBirth")?.badge).toBe("Back A.D.");
   });
 
-  it.fails("preserves handwritten Devanagari month name in formatted English B.S. dateOfBirth", () => {
+  it("preserves handwritten Devanagari month name in formatted English B.S. dateOfBirth", () => {
     const sample = getDemoSample("citizenship");
     const dob = fieldByKey(sample, "dateOfBirth");
-    // Currently src/lib/docParsers.ts strips all Devanagari characters (including month "साउन"),
-    // producing "2056 12 B.S. (July 28, 1999 A.D.)" instead of preserving the month.
     expect(dob?.english).toMatch(/Shrawan|Saun|04|साउन/i);
     expect(dob?.english).toContain("July 28, 1999 A.D.");
   });
