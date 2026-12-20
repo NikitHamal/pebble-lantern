@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { BS_MONTH_DAYS, bsToAd } from "../nepaliGazetteer";
+import {
+  BS_MONTH_DAYS,
+  NEPAL_DISTRICTS,
+  NEPAL_PALIKAS,
+  PALIKA_TIER_SUFFIX,
+  bsToAd,
+  convertNepalArea,
+  nprToWords,
+  snapDistrict,
+  snapMunicipality,
+} from "../nepaliGazetteer";
 
 describe("BS-to-AD exact Panchanga date conversion", () => {
   it("covers every year from 1970 BS to 2100 BS with valid 365/366 day totals", () => {
@@ -64,5 +74,150 @@ describe("BS-to-AD exact Panchanga date conversion", () => {
     expect(bsToAd("2080-12-31")).toBe("");
     // 2081 Baisakh (month 1) has 31 days
     expect(bsToAd("2081-01-32")).toBe("");
+  });
+});
+
+describe("753-Palika gazetteer integrity and snapMunicipality", () => {
+  it("bundles all 753 official Nepali Palikas with exact tier counts across all 77 districts", () => {
+    expect(NEPAL_PALIKAS).toHaveLength(753);
+
+    const tierCounts = { MC: 0, SMC: 0, M: 0, RM: 0 };
+    const districtsSeen = new Set<string>();
+    const validDistricts = new Set(NEPAL_DISTRICTS.map((d) => d.en));
+
+    for (const p of NEPAL_PALIKAS) {
+      expect(p.ne.trim().length).toBeGreaterThan(0);
+      expect(p.en.trim().length).toBeGreaterThan(0);
+      expect(validDistricts.has(p.district)).toBe(true);
+      tierCounts[p.tier]++;
+      districtsSeen.add(p.district);
+    }
+
+    expect(tierCounts).toEqual({ MC: 6, SMC: 11, M: 276, RM: 460 });
+    expect(districtsSeen.size).toBe(77);
+  });
+
+  it("snaps every single one of the 753 official Palikas to its exact Nepali name, English name, and tier", () => {
+    for (const p of NEPAL_PALIKAS) {
+      const expectedSuffix = PALIKA_TIER_SUFFIX[p.tier];
+      const res = snapMunicipality(`${p.ne}${expectedSuffix.ne}`, p.district);
+      expect(res.nepali).toBe(`${p.ne}${expectedSuffix.ne}`);
+      expect(res.english).toBe(`${p.en}${expectedSuffix.en}`);
+      expect(res.meta).toBe(p.district);
+    }
+  });
+
+  it("returns Sub-Metropolitan City (उपमहानगरपालिका) for all 11 Sub-Metropolitan Cities", () => {
+    const subMetros = NEPAL_PALIKAS.filter((p) => p.tier === "SMC");
+    expect(subMetros).toHaveLength(11);
+
+    for (const smc of subMetros) {
+      const fullRes = snapMunicipality(`${smc.ne} उपमहानगरपालिका`, smc.district);
+      expect(fullRes.nepali).toBe(`${smc.ne} उपमहानगरपालिका`);
+      expect(fullRes.english).toBe(`${smc.en} Sub-Metropolitan City`);
+
+      const abbrRes = snapMunicipality(`${smc.ne} उ.म.न.पा.`, smc.district);
+      expect(abbrRes.nepali).toBe(`${smc.ne} उपमहानगरपालिका`);
+      expect(abbrRes.english).toBe(`${smc.en} Sub-Metropolitan City`);
+    }
+  });
+
+  it("prefers matches within the snapped district when disambiguating duplicate Palika names", () => {
+    const raptiChitwan = snapMunicipality("राप्ती", "चितवन");
+    expect(raptiChitwan.english).toBe("Rapti Municipality");
+    expect(raptiChitwan.nepali).toBe("राप्ती नगरपालिका");
+    expect(raptiChitwan.meta).toBe("Chitwan");
+
+    const raptiDang = snapMunicipality("राप्ती", "दाङ");
+    expect(raptiDang.english).toBe("Rapti Rural Municipality");
+    expect(raptiDang.nepali).toBe("राप्ती गाउँपालिका");
+    expect(raptiDang.meta).toBe("Dang");
+
+    const godawariKailali = snapMunicipality("गोदावरी नगरपालिका", "कैलाली");
+    expect(godawariKailali.english).toBe("Godawari Municipality");
+    expect(godawariKailali.meta).toBe("Kailali");
+  });
+
+  it("preserves historical VDC (गा.वि.स.) suffixes alongside modern Palikas", () => {
+    const knownVdc = snapMunicipality("गोदावरी गा.वि.स.", "ललितपुर");
+    expect(knownVdc.nepali).toBe("गोदावरी गा.वि.स.");
+    expect(knownVdc.english).toBe("Godawari VDC");
+
+    const historicVdc = snapMunicipality("खोप्लाङ गा.वि.स.");
+    expect(historicVdc.nepali).toBe("खोप्लाङ गा.वि.स.");
+    expect(historicVdc.english.endsWith(" VDC")).toBe(true);
+  });
+});
+
+describe("snapDistrict", () => {
+  it("snaps Western Rukum and Eastern Rukum accurately without alias collision", () => {
+    const west = snapDistrict("रुकुम पश्चिम");
+    expect(west.nepali).toBe("रुकुम पश्चिम");
+    expect(west.english).toBe("Western Rukum");
+    expect(west.meta).toBe("Karnali Province");
+
+    const east = snapDistrict("रुकुम पूर्व");
+    expect(east.nepali).toBe("रुकुम पूर्व");
+    expect(east.english).toBe("Eastern Rukum");
+    expect(east.meta).toBe("Lumbini Province");
+
+    const westSub = snapDistrict("जिल्ला प्रशासन कार्यालय, रुकुम पश्चिम");
+    expect(westSub.nepali).toBe("रुकुम पश्चिम");
+    expect(westSub.english).toBe("Western Rukum");
+    expect(westSub.meta).toBe("Karnali Province");
+  });
+
+  it("snaps all 77 official districts accurately", () => {
+    expect(NEPAL_DISTRICTS).toHaveLength(77);
+    for (const d of NEPAL_DISTRICTS) {
+      const res = snapDistrict(d.ne);
+      expect(res.nepali).toBe(d.ne);
+      expect(res.english).toBe(d.en);
+      expect(res.meta).toBe(`${d.province} Province`);
+    }
+  });
+});
+
+describe("nprToWords", () => {
+  it("strips currency prefixes and stray leading dots before converting to legal English words", () => {
+    expect(nprToWords("रु. ४८५०")).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
+    expect(nprToWords("Rs. 4,850")).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
+    expect(nprToWords("NRs. 4,850/-")).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
+    expect(nprToWords("NPR 4850.50")).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
+    expect(nprToWords("रुपैयाँ १,२५,०००")).toBe("Nepalese Rupees One Lakh Twenty Five Thousand Only");
+    expect(nprToWords("..4850")).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
+    expect(nprToWords("")).toBe("");
+    expect(nprToWords("0")).toBe("");
+  });
+});
+
+describe("convertNepalArea", () => {
+  it("converts bare 3-part Terai tuples with Bigha-Kattha-Dhur math", () => {
+    // 1 Bigha, 2 Kattha, 5 Dhur = 6772.63 + 677.26 + 84.65 = 7534.54 sq. m
+    const byDistrictNe = convertNepalArea("१-२-५", { district: "झापा" });
+    expect(byDistrictNe).toBe("7534.54 sq. m (81101.0 sq. ft)");
+
+    const byDistrictEn = convertNepalArea("1-2-5", "Rupandehi");
+    expect(byDistrictEn).toBe("7534.54 sq. m (81101.0 sq. ft)");
+
+    const byRegion = convertNepalArea("0-2-10", { region: "terai" });
+    // 2*338.63 + 10*16.93 = 846.56 sq. m
+    expect(byRegion).toBe("846.56 sq. m (9112.3 sq. ft)");
+  });
+
+  it("converts 4-part tuples and Hill tuples with Ropani-Aana-Paisa-Dam math", () => {
+    // 0-4-2-0 -> 4*31.8 + 2*7.95 = 143.10 sq. m
+    expect(convertNepalArea("०-४-२-०", { district: "ललितपुर" })).toBe("143.10 sq. m (1540.3 sq. ft)");
+    // Even if district is Terai, 4-part tuple is Ropani-Aana-Paisa-Dam
+    expect(convertNepalArea("0-4-2-0", { district: "Jhapa" })).toBe("143.10 sq. m (1540.3 sq. ft)");
+    // Hill 3-part tuple defaults to Ropani-Aana-Paisa
+    expect(convertNepalArea("1-2-0", { district: "Kathmandu" })).toBe("572.32 sq. m (6160.4 sq. ft)");
+  });
+
+  it("converts explicit square-meter inputs directly to sq. m and sq. ft", () => {
+    expect(convertNepalArea("१२० वर्ग मिटर")).toBe("120.00 sq. m (1291.7 sq. ft)");
+    expect(convertNepalArea("250.5 व.मि.")).toBe("250.50 sq. m (2696.4 sq. ft)");
+    expect(convertNepalArea("100 sq.m")).toBe("100.00 sq. m (1076.4 sq. ft)");
+    expect(convertNepalArea("85.25 m²")).toBe("85.25 sq. m (917.6 sq. ft)");
   });
 });
