@@ -18,6 +18,7 @@ import {
   snapPersonName,
   transliterateDeva,
 } from "./lib/nepaliGazetteer";
+import { canvasToBlobUrl, collectBlobUrls, revokeRemovedBlobUrls } from "./lib/blobPreview";
 import { ocrClient, type LineResult, type TableResult } from "./lib/ocrClient";
 import { ScanCanvas } from "./components/ScanCanvas";
 import { FieldEditor } from "./components/FieldEditor";
@@ -58,8 +59,9 @@ const DOC_TYPES: DocType[] = ["citizenship", "lalpurja", "tax_receipt", "tax_cle
 async function renderPageToCanvas(
   file: File,
   pageNumber = 1
-): Promise<{ canvas: HTMLCanvasElement; url: string; w: number; h: number; pageCount: number }> {
+): Promise<{ rgba: ArrayBuffer; url: string; w: number; h: number; pageCount: number }> {
   let sourceCanvas: HTMLCanvasElement;
+  let ctx: CanvasRenderingContext2D | null;
   let pageCount = 1;
 
   if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
@@ -77,19 +79,38 @@ async function renderPageToCanvas(
     sourceCanvas = document.createElement("canvas");
     sourceCanvas.width = vp.width;
     sourceCanvas.height = vp.height;
-    await page.render({ canvasContext: sourceCanvas.getContext("2d")!, viewport: vp }).promise;
+    ctx = sourceCanvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) throw new Error("Failed to acquire 2D canvas context.");
+    await page.render({ canvasContext: ctx, viewport: vp }).promise;
   } else {
     const bmp = await createImageBitmap(file);
     const scale = Math.min(1, 2200 / Math.max(bmp.width, bmp.height));
     sourceCanvas = document.createElement("canvas");
     sourceCanvas.width = Math.round(bmp.width * scale);
     sourceCanvas.height = Math.round(bmp.height * scale);
-    sourceCanvas.getContext("2d")!.drawImage(bmp, 0, 0, sourceCanvas.width, sourceCanvas.height);
+    ctx = sourceCanvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) {
+      bmp.close();
+      throw new Error("Failed to acquire 2D canvas context.");
+    }
+    ctx.drawImage(bmp, 0, 0, sourceCanvas.width, sourceCanvas.height);
     bmp.close();
   }
 
-  const url = sourceCanvas.toDataURL("image/jpeg", 0.9);
-  return { canvas: sourceCanvas, url, w: sourceCanvas.width, h: sourceCanvas.height, pageCount };
+  const url = await canvasToBlobUrl(sourceCanvas, "image/jpeg", 0.9);
+  try {
+    const imgData = ctx.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
+    return {
+      rgba: imgData.data.buffer,
+      url,
+      w: sourceCanvas.width,
+      h: sourceCanvas.height,
+      pageCount,
+    };
+  } catch (err) {
+    URL.revokeObjectURL(url);
+    throw err;
+  }
 }
 
 function buildFieldPatch(f: ExtractedField, rawText: string): Partial<ExtractedField> {
@@ -143,6 +164,10 @@ export default function App() {
   const [copiedCode, setCopiedCode] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const packetRef = useRef<PacketDoc[]>(packet);
+  packetRef.current = packet;
+  const mountedRef = useRef(true);
+  const prevBlobUrlsRef = useRef<Set<string>>(new Set());
   const activeDoc = packet.find((d) => d.id === activeId) || packet[0] || null;
   const activePageCache = activeDoc ? activeDoc.pages[activeDoc.currentPage] ?? null : null;
 
@@ -163,6 +188,21 @@ export default function App() {
 
   useEffect(() => {
     return ocrClient.subscribeCache(() => {});
+  }, []);
+
+  useEffect(() => {
+    const currentUrls = collectBlobUrls(packet);
+    revokeRemovedBlobUrls(prevBlobUrlsRef.current, currentUrls);
+    prevBlobUrlsRef.current = currentUrls;
+  }, [packet]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      revokeRemovedBlobUrls(prevBlobUrlsRef.current, new Set());
+      prevBlobUrlsRef.current.clear();
+    };
   }, []);
 
   const updateDoc = useCallback((id: string, updater: (doc: PacketDoc) => PacketDoc) => {
@@ -188,7 +228,11 @@ export default function App() {
       }));
 
       try {
-        const { canvas, url, w, h, pageCount } = await renderPageToCanvas(file, pageNum);
+        const { rgba, url, w, h, pageCount } = await renderPageToCanvas(file, pageNum);
+        if (!mountedRef.current || !packetRef.current.some((d) => d.id === docId)) {
+          if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+          return;
+        }
         updateDoc(docId, (d) => ({
           ...d,
           pageCount,
@@ -202,7 +246,7 @@ export default function App() {
           const streamed: LineResult[] = [];
           const streamedTables: TableResult[] = [];
           ocrClient.run(
-            canvas,
+            { rgba, width: w, height: h, blurBoost: boost },
             notebook ? "notebook" : "auto",
             {
               onStatus: (text) => updateDoc(docId, (d) => ({ ...d, statusText: text })),
@@ -243,7 +287,12 @@ export default function App() {
         });
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
-        updateDoc(docId, (d) => ({ ...d, scanningPage: null, statusText: msg }));
+        updateDoc(docId, (d) => ({
+          ...d,
+          scanningPage: null,
+          liveImageUrl: d.pages[pageNum]?.imageUrl ?? d.liveImageUrl,
+          statusText: msg,
+        }));
       }
     },
     [updateDoc]

@@ -80,6 +80,7 @@ type WorkerIn =
       rgba: ArrayBuffer;
       width: number;
       height: number;
+      blurBoost?: boolean;
       mode: LayoutMode;
       options?: RunOptions;
     };
@@ -576,7 +577,7 @@ async function checkCached(baseUrl: string): Promise<boolean> {
     const denoise = options?.denoise ?? true;
     const suppressRed = shouldSuppressRed(mode, options?.suppressRed);
     const enableDeskew = options?.deskew ?? true;
-    const enableBlurBoost = options?.blurBoost ?? false;
+    const enableBlurBoost = options?.blurBoost ?? msg.blurBoost ?? false;
 
     try {
       if (!width || !height || rgba.length !== width * height * 4) {
