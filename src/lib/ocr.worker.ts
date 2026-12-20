@@ -7,6 +7,7 @@
 
 import * as ort from "onnxruntime-web/wasm";
 import {
+  applySoftBlurBoost,
   dbBoxes,
   dbInputSize,
   estimateSkewAngle,
@@ -15,17 +16,20 @@ import {
   readingOrder,
   resizeRegion,
   rotateRgba,
+  shouldSuppressRed,
   splitTallBoxes,
   splitWideBox,
   suppressRedMarks,
   unrotateBox,
   type Box,
 } from "./detect";
+import { orderRegions } from "./layout";
 import {
   keepLine,
   makeGroups,
   REVIEW_CONFIDENCE_THRESHOLD,
   scriptDecode,
+  selectRetryResult,
   stitchWideSegments,
   summarizePath,
   type Groups,
@@ -39,6 +43,7 @@ export type RunOptions = {
   denoise?: boolean;
   suppressRed?: boolean;
   deskew?: boolean;
+  blurBoost?: boolean;
 };
 export type TableCellResult = {
   row: number;
@@ -522,8 +527,7 @@ async function recognizeBox(
   if (r.conf < 0.94) {
     const px = h * 0.5, py = h * 0.25;
     const r2 = await runCrop(x - px, y - py, w + 2 * px, h + 2 * py);
-    r2.ms += r.ms;
-    r = r2.text.trim() && (!r.text.trim() || r2.score > r.score) ? r2 : { ...r, ms: r2.ms };
+    r = selectRetryResult(r, r2);
   }
   return {
     box,
@@ -570,8 +574,9 @@ async function checkCached(baseUrl: string): Promise<boolean> {
     latestJobId = jobId;
     const rgba = new Uint8ClampedArray(msg.rgba);
     const denoise = options?.denoise ?? true;
-    const shouldSuppressRed = options?.suppressRed ?? mode === "notebook";
+    const suppressRed = shouldSuppressRed(mode, options?.suppressRed);
     const enableDeskew = options?.deskew ?? true;
+    const enableBlurBoost = options?.blurBoost ?? false;
 
     try {
       if (!width || !height || rgba.length !== width * height * 4) {
@@ -605,13 +610,17 @@ async function checkCached(baseUrl: string): Promise<boolean> {
       const mapBox = (b: Box): Box =>
         appliedDeskew ? unrotateBox(b, width, height, appliedDeskew) : b;
 
-      const lum = suppressRedMarks(workRgba, width, height, shouldSuppressRed);
+      if (enableBlurBoost) {
+        workRgba = applySoftBlurBoost(workRgba);
+      }
+
+      const lum = suppressRedMarks(workRgba, width, height, suppressRed);
       const { fl: rawGray } = flatten(lum, width, height, denoise);
       if (latestJobId !== jobId) return;
 
       const results: LineResult[] = [];
       const tableResults: TableResult[] = [];
-      const docBlocks: { y: number; text: string }[] = [];
+      const docBlocks: { box: Box; text: string }[] = [];
 
       if (effectiveMode === "line") {
         const model = await pendingModel;
@@ -621,7 +630,7 @@ async function checkCached(baseUrl: string): Promise<boolean> {
         if (latestJobId !== jobId) return;
         if (line.text) {
           results.push(line);
-          docBlocks.push({ y: 0, text: line.text });
+          docBlocks.push({ box: line.box, text: line.text });
           post({ type: "line", jobId, line });
         }
       } else {
@@ -682,7 +691,7 @@ async function checkCached(baseUrl: string): Promise<boolean> {
           if (keepLine(rawLine)) {
             const line: LineResult = { ...rawLine, box: mapBox(rawLine.box) };
             results.push(line);
-            docBlocks.push({ y: rawLine.box[1], text: line.text });
+            docBlocks.push({ box: rawLine.box, text: line.text });
             post({ type: "line", jobId, line });
           }
         }
@@ -738,20 +747,22 @@ async function checkCached(baseUrl: string): Promise<boolean> {
             markdown,
           };
           tableResults.push(tRes);
-          docBlocks.push({ y: tbl.box[1], text: markdown });
+          docBlocks.push({ box: tbl.box, text: markdown });
           post({ type: "table", jobId, table: tRes });
         }
       }
 
       if (latestJobId !== jobId) return;
-      // Sort final document output in top-to-bottom reading order
-      docBlocks.sort((a, b) => a.y - b.y);
-      const plainText = docBlocks.map((b) => b.text).join("\n\n");
+      // Sort final document output in column-aware XY-cut reading order
+      const orderedLines = orderRegions(results);
+      const plainText = orderRegions(docBlocks)
+        .map((b) => b.text)
+        .join("\n\n");
 
       post({
         type: "done",
         jobId,
-        lines: results,
+        lines: orderedLines,
         tables: tableResults,
         plainText,
         totalMs: performance.now() - tStart,

@@ -1,0 +1,230 @@
+import { describe, expect, it } from "vitest";
+import { detectDocType, getDemoSample, parseDocument } from "../docParsers";
+import type { LineResult } from "../ocrClient";
+
+function makeLine(text: string, box: [number, number, number, number]): LineResult {
+  return { text, box, confidence: 0.95, ms: 5 };
+}
+
+function makeVerticalLines(texts: string[]): LineResult[] {
+  return texts.map((text, idx) => makeLine(text, [24, 24 + idx * 34, 420, 26]));
+}
+
+describe("detectDocType", () => {
+  it("classifies all four built-in document samples with zero cross-type misclassifications", () => {
+    const citizenshipLines = makeVerticalLines([
+      "नेपाल सरकार · गृह मन्त्रालय",
+      "जिल्ला प्रशासन कार्यालय, काठमान्डौ",
+      "नेपाली नागरिकताको प्रमाणपत्र",
+      "ना.प्र.नं.: २७-०१-७६-०४८२१",
+      "स्थायी बासस्थान: जिल्ला काठमान्डौ",
+    ]);
+    const lalpurjaLines = makeVerticalLines([
+      "नेपाल सरकार · मालपोत कार्यालय",
+      "जग्गाधनी दर्ता प्रमाण पुर्जा",
+      "जिल्ला: ललितपूर",
+      "नक्सा सिट नं.: १०२-११८५-१४",
+      "कित्ता नं.: ४८२",
+      "क्षेत्रफल: ०-४-२-०",
+    ]);
+    const taxReceiptLines = makeVerticalLines([
+      "गौरादह नगरपालिका · वडा नं. ५ कार्यालय",
+      "सम्पत्ति तथा भूमिकर रसिद",
+      "रसिद नं.: ०८१-०९४२१",
+      "आर्थिक वर्ष: २०८१/०८२",
+      "मिति: २०८१-०९-१५",
+      "करदाताको नाम: रमेश अधिकारि",
+      "जिल्ला: झापा",
+      "नगरपालिका: गौरादह नगरपालिका",
+      "कित्ता नं.: ११२४",
+      "जम्मा रकम रु.: ४८५०",
+    ]);
+    const taxClearanceLines = makeVerticalLines([
+      "काठमाडौं महानगरपालिका · वडा नं. १० कार्यालय",
+      "कर चुक्ता प्रमाणपत्र",
+      "प.सं.: २०८१/०८२",
+      "च.नं.: ४१९२",
+      "स्थायी लेखा नं.: ६०९८२१४५३",
+      "आर्थिक वर्ष: २०८०/०८१",
+    ]);
+
+    expect(detectDocType(citizenshipLines)).toBe("citizenship");
+    expect(detectDocType(lalpurjaLines)).toBe("lalpurja");
+    expect(detectDocType(taxReceiptLines)).toBe("tax_receipt");
+    expect(detectDocType(taxClearanceLines)).toBe("tax_clearance");
+  });
+
+  it("classifies real property tax receipts containing कित्ता नं. as tax_receipt", () => {
+    const receiptWithKitta = makeVerticalLines([
+      "बुटवल उपमहानगरपालिका · राजस्व शाखा",
+      "सम्पत्ति कर रसिद",
+      "रसिद नं.: ०८२-११२२",
+      "कित्ता नं.: ९४५",
+      "जम्मा: रु. ४८५०",
+    ]);
+    expect(detectDocType(receiptWithKitta)).toBe("tax_receipt");
+  });
+});
+
+describe("parseDocument — tax_receipt", () => {
+  it("auto-detects tax_receipt, preserves Sub-Metropolitan City tier, and converts रु. amounts to words", () => {
+    const lines = makeVerticalLines([
+      "बुटवल उपमहानगरपालिका · वडा नं. ४ कार्यालय",
+      "सम्पत्ति तथा भूमिकर रसिद",
+      "रसिद नं.: ०८१-५५४४",
+      "आर्थिक वर्ष: २०८१/०८२",
+      "मिति: २०८१-०९-१५",
+      "करदाताको नाम: रमेश अधिकारी",
+      "जिल्ला: रूपन्देही",
+      "उपमहानगरपालिका: बुटवल उपमहानगरपालिका",
+      "कित्ता नं.: ११२४",
+      "जम्मा: रु. ४८५०",
+    ]);
+
+    const parsed = parseDocument(lines);
+    expect(parsed.docType).toBe("tax_receipt");
+    expect(parsed.detectedAuto).toBe(true);
+
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+    expect(byKey.municipality.nepali).toBe("बुटवल उपमहानगरपालिका");
+    expect(byKey.municipality.english).toBe("Butwal Sub-Metropolitan City");
+    expect(byKey.district.english).toBe("Rupandehi");
+    expect(byKey.kittaNo.english).toBe("1124");
+    expect(byKey.amountWords.english).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
+  });
+
+  it("preserves Rural Municipality tier on tax receipts", () => {
+    const lines = makeVerticalLines([
+      "हतुवागढी गाउँपालिका · वडा नं. २ कार्यालय",
+      "भूमिकर रसिद",
+      "रसिद नं.: ०८१-००१२",
+      "जिल्ला: भोजपुर",
+      "गाउँपालिका: हतुवागढी गाउँपालिका",
+      "कित्ता नं.: ५५",
+      "जम्मा: Rs. 4,850",
+    ]);
+
+    const parsed = parseDocument(lines);
+    expect(parsed.docType).toBe("tax_receipt");
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+    expect(byKey.municipality.nepali).toBe("हतुवागढी गाउँपालिका");
+    expect(byKey.municipality.english).toBe("Hatuwagadhi Rural Municipality");
+    expect(byKey.amountWords.english).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
+  });
+
+  it("extracts valid municipality and amount words on the built-in tax_receipt demo sample", () => {
+    const demo = getDemoSample("tax_receipt");
+    const byKey = Object.fromEntries(demo.fields.map((f) => [f.key, f]));
+    expect(byKey.municipality.nepali).toBe("गौरादह नगरपालिका");
+    expect(byKey.municipality.english).toBe("Gauradaha Municipality");
+    expect(byKey.amountWords.english).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
+  });
+});
+
+describe("parseDocument — lalpurja", () => {
+  it("applies Bigha-Kattha-Dhur math to bare 3-part tuples in Terai districts", () => {
+    const lines = makeVerticalLines([
+      "नेपाल सरकार · मालपोत कार्यालय",
+      "जग्गाधनी दर्ता प्रमाण पुर्जा",
+      "जग्गाधनीको नाम थर: राम प्रसाद यादव",
+      "जिल्ला: झापा",
+      "न.पा.: गौरादह नगरपालिका",
+      "वडा नं.: ०५",
+      "कित्ता नं.: ३१२",
+      "क्षेत्रफल: ०-२-१०",
+      "किसिम: अब्बल",
+    ]);
+
+    const parsed = parseDocument(lines);
+    expect(parsed.docType).toBe("lalpurja");
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+    // 0*6772.63 + 2*338.63 + 10*16.93 = 846.56 sq. m
+    expect(byKey.area.english).toContain("846.56 sq. m");
+    expect(byKey.area.badge).toBe("Area Converted");
+  });
+
+  it("converts explicit square-meter area without applying Ropani math", () => {
+    const lines = makeVerticalLines([
+      "नेपाल सरकार · मालपोत कार्यालय",
+      "जग्गाधनी दर्ता प्रमाण पुर्जा",
+      "जिल्ला: झापा",
+      "न.पा.: दमक नगरपालिका",
+      "कित्ता नं.: ८८",
+      "क्षेत्रफल: १५० वर्ग मिटर",
+    ]);
+
+    const parsed = parseDocument(lines);
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+    expect(byKey.area.english).toContain("150.00 sq. m (1614.6 sq. ft)");
+  });
+
+  it("applies Ropani-Aana-Paisa-Dam math to 4-part Hill tuples", () => {
+    const demo = getDemoSample("lalpurja");
+    const byKey = Object.fromEntries(demo.fields.map((f) => [f.key, f]));
+    // 0-4-2-0 -> 4*31.8 + 2*7.95 = 143.10 sq. m
+    expect(byKey.area.english).toContain("143.10 sq. m");
+  });
+});
+
+describe("parseDocument — citizenship (office header, Western Rukum, multi-box findRightValue, VDC)", () => {
+  it("matches standard Unicode जिल्ला प्रशासन कार्यालय and snaps Western Rukum", () => {
+    const lines = makeVerticalLines([
+      "नेपाल सरकार · गृह मन्त्रालय",
+      "जिल्ला प्रशासन कार्यालय, रुकुम पश्चिम",
+      "नेपाली नागरिकताको प्रमाणपत्र",
+      "ना.प्र.नं.: ५९-०१-७७-०१२३४",
+      "नाम थर: कमल पुन",
+      "लिङ्ग: पुरुष",
+      "जन्म मिति: २०५५-०४-१०",
+      "स्थायी बासस्थान",
+      "न.पा.: मुसीकोट नगरपालिका",
+      "वडा नं.: ०१",
+    ]);
+
+    const parsed = parseDocument(lines);
+    expect(parsed.docType).toBe("citizenship");
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+    expect(byKey.issuingOffice.nepali).toBe("जिल्ला प्रशासन कार्यालय, रुकुम पश्चिम");
+    expect(byKey.issuingOffice.english).toBe("District Administration Office, Western Rukum");
+    expect(byKey.district.nepali).toBe("रुकुम पश्चिम");
+    expect(byKey.district.english).toBe("Western Rukum");
+    expect(byKey.district.badge).toBe("Karnali Province");
+  });
+
+  it("joins adjacent multi-box values on the same row and stops at next field label or wide column gap", () => {
+    const lines: LineResult[] = [
+      makeLine("नेपाली नागरिकताको प्रमाणपत्र", [20, 20, 320, 26]),
+      makeLine("जिल्ला प्रशासन कार्यालय, रुकुम पश्चिम", [20, 56, 360, 24]),
+      // Multi-box Full Name on same row followed by Sex label + value
+      makeLine("नाम थर:", [20, 100, 75, 24]),
+      makeLine("आभास", [105, 100, 60, 24]),
+      makeLine("बहादुर", [172, 101, 65, 24]),
+      makeLine("बस्नेत", [244, 100, 62, 24]),
+      makeLine("लिङ्ग:", [340, 100, 52, 24]),
+      makeLine("पुरुष", [400, 100, 50, 24]),
+      // Multi-box District on same row followed by a far-right column separated by a wide gap (> 84px)
+      makeLine("स्थायी बासस्थान", [20, 140, 160, 24]),
+      makeLine("जिल्ला:", [20, 176, 60, 24]),
+      makeLine("रुकुम", [90, 176, 55, 24]),
+      makeLine("पश्चिम", [152, 176, 65, 24]),
+      makeLine("अन्यकोलम", [380, 176, 80, 24]),
+      // Multi-box historical VDC
+      makeLine("गा.वि.स.:", [20, 214, 70, 24]),
+      makeLine("गोदावरी", [100, 214, 72, 24]),
+      makeLine("गा.वि.स.", [178, 214, 65, 24]),
+      makeLine("वडा नं.:", [270, 214, 65, 24]),
+      makeLine("०४", [345, 214, 30, 24]),
+    ];
+
+    const parsed = parseDocument(lines);
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+    expect(byKey.fullName.nepali).toBe("आभास बहादुर बस्नेत");
+    expect(byKey.fullName.english).toBe("Aavash Bahadur Basnet");
+    expect(byKey.sex.english).toBe("Male");
+    expect(byKey.district.nepali).toBe("रुकुम पश्चिम");
+    expect(byKey.district.english).toBe("Western Rukum");
+    expect(byKey.municipality.nepali).toBe("गोदावरी गा.वि.स.");
+    expect(byKey.municipality.english).toBe("Godawari VDC");
+    expect(byKey.wardNo.english).toBe("04");
+  });
+});
