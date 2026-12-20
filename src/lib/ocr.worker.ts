@@ -96,7 +96,7 @@ type WorkerOut =
   | { type: "status"; jobId: number; text: string; downloadPct?: number | null; cached?: boolean }
   | { type: "line"; jobId: number; line: LineResult }
   | { type: "table"; jobId: number; table: TableResult }
-  | { type: "done"; jobId: number; lines: LineResult[]; tables: TableResult[]; plainText: string; totalMs: number; cached: boolean }
+  | { type: "done"; jobId: number; lines: LineResult[]; droppedLines: LineResult[]; tables: TableResult[]; plainText: string; totalMs: number; cached: boolean }
   | { type: "error"; jobId: number; message: string };
 
 export const CACHE_NAME =
@@ -653,13 +653,26 @@ async function recognizeBox(
     const weightedConf =
       parts.reduce((n, part) => n + part.confidence * Array.from(part.text).length, 0) /
       Math.max(1, characters);
+    const weightedRawConf =
+      parts.reduce((n, part) => n + (part.rawConfidence ?? part.confidence) * Array.from(part.text).length, 0) /
+      Math.max(1, characters);
+    const usedPadTta = parts.some((part) => Boolean(part.usedPadTta));
+    const recBoxes = parts.map((part) => part.recognitionBox ?? part.box);
+    const rx0 = Math.min(...recBoxes.map((b) => b[0]));
+    const ry0 = Math.min(...recBoxes.map((b) => b[1]));
+    const rx1 = Math.max(...recBoxes.map((b) => b[0] + b[2]));
+    const ry1 = Math.max(...recBoxes.map((b) => b[1] + b[3]));
+    const recognitionBox: Box = [rx0, ry0, Math.max(0, rx1 - rx0), Math.max(0, ry1 - ry0)];
     return {
       box,
+      recognitionBox,
       text: stitchWideSegments(
         parts.map((part) => part.text),
         overlaps
       ),
       confidence: weightedConf,
+      rawConfidence: weightedRawConf,
+      usedPadTta,
       ms: parts.reduce((n, part) => n + part.ms, 0),
       isTableCell,
       review: parts.some((part) => part.review) || weightedConf < REVIEW_CONFIDENCE_THRESHOLD,
@@ -671,16 +684,33 @@ async function recognizeBox(
     return infer(m, resizeRegion(gray, W, H, bx, by, bw, bh, outW, geoH, 250), outW, isTableCell);
   };
   const [x, y, w, h] = box;
-  let r = await runCrop(x, y, w, h);
-  if (shouldRetryPadded(r.text, r.conf, prePadded)) {
+  const r1 = await runCrop(x, y, w, h);
+  const rawConfidence = r1.conf;
+  let r = r1;
+  let recognitionBox: Box = box;
+  let usedPadTta = false;
+  if (shouldRetryPadded(r1.text, r1.conf, prePadded)) {
     const px = h * 0.5, py = h * 0.25;
+    const px0 = Math.max(0, Math.round(x - px));
+    const py0 = Math.max(0, Math.round(y - py));
+    const px1 = Math.min(W, Math.round(x + w + px));
+    const py1 = Math.min(H, Math.round(y + h + py));
+    const paddedBox: Box = [px0, py0, Math.max(0, px1 - px0), Math.max(0, py1 - py0)];
     const r2 = await runCrop(x - px, y - py, w + 2 * px, h + 2 * py);
-    r = selectRetryResult(r, r2);
+    const chosen = selectRetryResult({ ...r1, usedPadTta: false }, { ...r2, usedPadTta: true });
+    r = chosen;
+    usedPadTta = chosen.usedPadTta;
+    if (usedPadTta) {
+      recognitionBox = paddedBox;
+    }
   }
   return {
     box,
+    recognitionBox,
     text: r.text.trim(),
     confidence: r.conf,
+    rawConfidence,
+    usedPadTta,
     ms: r.ms,
     isTableCell,
     review: r.conf < REVIEW_CONFIDENCE_THRESHOLD,
@@ -745,6 +775,9 @@ async function recognizeBoxes(
   }
 
   const leafResults: InferResult[] = new Array(leaves.length);
+  const leafRawConf: number[] = new Array(leaves.length);
+  const leafUsedPadTta: boolean[] = new Array(leaves.length).fill(false);
+  const leafRecognitionBox: Box[] = leaves.map((leaf) => leaf.box);
   const buckets = groupWidthBuckets(leaves, BATCH_MAX_SIZE, BATCH_MAX_WIDTH_RATIO);
   let completedLeaves = 0;
 
@@ -761,13 +794,15 @@ async function recognizeBoxes(
     const batchOut = await inferBatch(m, resized, bucket.width);
     if (latestJobId !== jobId) return null;
     for (let i = 0; i < bucket.items.length; i++) {
-      leafResults[bucket.items[i].leafIdx] = batchOut[i];
+      const idx = bucket.items[i].leafIdx;
+      leafResults[idx] = batchOut[i];
+      leafRawConf[idx] = batchOut[i].conf;
     }
     completedLeaves += bucket.items.length;
     onProgress?.(Math.min(inputs.length, Math.ceil((completedLeaves / leaves.length) * inputs.length)), inputs.length);
   }
 
-  const retryItems: { leaf: LeafCrop; bx: number; by: number; bw: number; bh: number; outW: number }[] = [];
+  const retryItems: { leaf: LeafCrop; bx: number; by: number; bw: number; bh: number; paddedBox: Box; outW: number }[] = [];
   for (let i = 0; i < leaves.length; i++) {
     const leaf = leaves[i];
     const r = leafResults[i];
@@ -777,12 +812,17 @@ async function recognizeBoxes(
       const py = h * 0.25;
       const bw = w + 2 * px;
       const bh = h + 2 * py;
+      const px0 = Math.max(0, Math.round(x - px));
+      const py0 = Math.max(0, Math.round(y - py));
+      const px1 = Math.min(W, Math.round(x + w + px));
+      const py1 = Math.min(H, Math.round(y + h + py));
       retryItems.push({
         leaf,
         bx: x - px,
         by: y - py,
         bw,
         bh,
+        paddedBox: [px0, py0, Math.max(0, px1 - px0), Math.max(0, py1 - py0)],
         outW: computeOutWidth(bw, bh, m.geo),
       });
     }
@@ -800,19 +840,32 @@ async function recognizeBoxes(
       const retryOut = await inferBatch(m, resized, bucket.width);
       if (latestJobId !== jobId) return null;
       for (let i = 0; i < bucket.items.length; i++) {
-        const idx = bucket.items[i].leaf.leafIdx;
-        leafResults[idx] = selectRetryResult(leafResults[idx], retryOut[i]);
+        const item = bucket.items[i];
+        const idx = item.leaf.leafIdx;
+        const chosen = selectRetryResult(
+          { ...leafResults[idx], usedPadTta: false },
+          { ...retryOut[i], usedPadTta: true }
+        );
+        leafResults[idx] = chosen;
+        leafUsedPadTta[idx] = chosen.usedPadTta;
+        if (chosen.usedPadTta) {
+          leafRecognitionBox[idx] = item.paddedBox;
+        }
       }
     }
   }
 
   return parents.map((parent) => {
     if (parent.leafIndices.length === 1) {
-      const r = leafResults[parent.leafIndices[0]];
+      const idx = parent.leafIndices[0];
+      const r = leafResults[idx];
       return {
         box: parent.box,
+        recognitionBox: leafRecognitionBox[idx],
         text: r.text.trim(),
         confidence: r.conf,
+        rawConfidence: leafRawConf[idx],
+        usedPadTta: leafUsedPadTta[idx],
         ms: r.ms,
         isTableCell: parent.isTableCell,
         review: r.conf < REVIEW_CONFIDENCE_THRESHOLD,
@@ -822,8 +875,11 @@ async function recognizeBoxes(
       const r = leafResults[idx];
       return {
         box: leaves[idx].box,
+        recognitionBox: leafRecognitionBox[idx],
         text: r.text.trim(),
         confidence: r.conf,
+        rawConfidence: leafRawConf[idx],
+        usedPadTta: leafUsedPadTta[idx],
         ms: r.ms,
         isTableCell: parent.isTableCell,
         review: r.conf < REVIEW_CONFIDENCE_THRESHOLD,
@@ -833,13 +889,19 @@ async function recognizeBoxes(
     const weightedConf =
       parts.reduce((n, part) => n + part.confidence * Array.from(part.text).length, 0) /
       Math.max(1, characters);
+    const weightedRawConf =
+      parts.reduce((n, part) => n + (part.rawConfidence ?? part.confidence) * Array.from(part.text).length, 0) /
+      Math.max(1, characters);
     return {
       box: parent.box,
+      recognitionBox: parent.box,
       text: stitchWideSegments(
         parts.map((part) => part.text),
         parent.overlaps
       ),
       confidence: weightedConf,
+      rawConfidence: weightedRawConf,
+      usedPadTta: parts.some((part) => Boolean(part.usedPadTta)),
       ms: parts.reduce((n, part) => n + part.ms, 0),
       isTableCell: parent.isTableCell,
       review: parts.some((part) => part.review) || weightedConf < REVIEW_CONFIDENCE_THRESHOLD,
@@ -932,8 +994,15 @@ if (typeof self !== "undefined") {
       if (latestJobId !== jobId) return;
 
       const results: LineResult[] = [];
+      const droppedLines: LineResult[] = [];
       const tableResults: TableResult[] = [];
       const docBlocks: { box: Box; text: string }[] = [];
+
+      const mapLine = (rawLine: LineResult): LineResult => ({
+        ...rawLine,
+        box: mapBox(rawLine.box),
+        recognitionBox: rawLine.recognitionBox ? mapBox(rawLine.recognitionBox) : undefined,
+      });
 
       if (effectiveMode === "line") {
         const model = await pendingModel;
@@ -941,10 +1010,12 @@ if (typeof self !== "undefined") {
         post({ type: "status", jobId, text: "Recognizing line…" });
         const line = await recognizeBox(model, rawGray, width, height, [0, 0, width, height], false);
         if (latestJobId !== jobId) return;
-        if (line.text) {
+        if (keepLine(line)) {
           results.push(line);
           docBlocks.push({ box: line.box, text: line.text });
           post({ type: "line", jobId, line });
+        } else {
+          droppedLines.push(line);
         }
       } else {
         // 1. Detect bordered tables and erase their gridlines cleanly before recognition
@@ -1013,11 +1084,13 @@ if (typeof self !== "undefined") {
           );
           if (!rawLines || latestJobId !== jobId) return;
           for (const rawLine of rawLines) {
+            const line = mapLine(rawLine);
             if (keepLine(rawLine)) {
-              const line: LineResult = { ...rawLine, box: mapBox(rawLine.box) };
               results.push(line);
               docBlocks.push({ box: rawLine.box, text: line.text });
               post({ type: "line", jobId, line });
+            } else {
+              droppedLines.push(line);
             }
           }
         }
@@ -1071,11 +1144,13 @@ if (typeof self !== "undefined") {
             const parts: string[] = [];
             for (let k = startIdx; k < endIdx; k++) {
               const rawLine = rawCellLines[k];
+              const line = mapLine(rawLine);
               if (keepLine(rawLine)) {
-                const line: LineResult = { ...rawLine, box: mapBox(rawLine.box) };
                 parts.push(line.text);
                 results.push(line);
                 post({ type: "line", jobId, line });
+              } else {
+                droppedLines.push(line);
               }
             }
             const text = parts.join(" ").trim();
@@ -1115,6 +1190,7 @@ if (typeof self !== "undefined") {
         type: "done",
         jobId,
         lines: orderedLines,
+        droppedLines,
         tables: tableResults,
         plainText,
         totalMs: performance.now() - tStart,
