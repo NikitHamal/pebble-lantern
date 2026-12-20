@@ -11,7 +11,6 @@ import {
   countDatasetExportItems,
   hasAnyRecordedBox,
   isReviewLine,
-  pageHasExportableItems,
   recordBoxKeys,
   resolveExportLabel,
   resolveTableCellExport,
@@ -53,6 +52,84 @@ export interface FieldEditDiff {
 
 export type SplitHint = "train" | "val" | "test";
 export type ConsentStatus = "user_consented" | "internal_only" | "unverified" | "commercial_approved";
+
+export const EXPORT_CONSENT_OPTIONS = [
+  "internal_only",
+  "user_consented",
+  "commercial_approved",
+] as const;
+
+export type SelectableConsentStatus = (typeof EXPORT_CONSENT_OPTIONS)[number];
+
+export const COMMERCIAL_CONSENT_STATUSES: ReadonlySet<ConsentStatus> = new Set([
+  "user_consented",
+  "commercial_approved",
+]);
+
+export const COMMERCIAL_ALLOWLIST_LICENSES = [
+  "proprietary-consented",
+  "CC-BY-4.0",
+  "CC0-1.0",
+  "CC-BY-3.0",
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unlicense",
+] as const;
+
+export type CommercialAllowlistLicense = (typeof COMMERCIAL_ALLOWLIST_LICENSES)[number];
+
+export const DEFAULT_EXPORT_CONSENT_STATUS: SelectableConsentStatus = "internal_only";
+export const DEFAULT_EXPORT_LICENSE_STATUS = "unspecified";
+
+export interface DatasetExportSelection {
+  consentStatus: SelectableConsentStatus;
+  licenseStatus: string;
+  commercialConsentConfirmed: boolean;
+}
+
+export function createDefaultExportSelection(): DatasetExportSelection {
+  return {
+    consentStatus: DEFAULT_EXPORT_CONSENT_STATUS,
+    licenseStatus: DEFAULT_EXPORT_LICENSE_STATUS,
+    commercialConsentConfirmed: false,
+  };
+}
+
+export function isCommercialConsentStatus(status: ConsentStatus): boolean {
+  return COMMERCIAL_CONSENT_STATUSES.has(status);
+}
+
+export function isAllowlistedCommercialLicense(license: string): boolean {
+  return (COMMERCIAL_ALLOWLIST_LICENSES as readonly string[]).includes(license);
+}
+
+export function validateExportSelection(selection: DatasetExportSelection): {
+  valid: boolean;
+  commercialEligible: boolean;
+  error?: string;
+} {
+  if (!isCommercialConsentStatus(selection.consentStatus)) {
+    return { valid: true, commercialEligible: false };
+  }
+  if (!isAllowlistedCommercialLicense(selection.licenseStatus)) {
+    return {
+      valid: false,
+      commercialEligible: false,
+      error: "Select an allowlisted commercial license (such as proprietary-consented or CC-BY-4.0).",
+    };
+  }
+  if (!selection.commercialConsentConfirmed) {
+    return {
+      valid: false,
+      commercialEligible: false,
+      error: "Confirm that you have rights and consent to export these crops for commercial retraining.",
+    };
+  }
+  return { valid: true, commercialEligible: true };
+}
 
 export interface ExportBundleOptions {
   modelVersion?: string;
@@ -119,6 +196,16 @@ function defaultModelAssetsSha256(): Record<string, string> {
   return out;
 }
 
+export interface ResolvedPageCanvas {
+  canvas: HTMLCanvasElement;
+  /** Defaults to true for lazily loaded canvases so they are zeroed in a finally block after cropping. */
+  temporary?: boolean;
+  /** Optional cleanup hook invoked in a finally block after cropping this page. */
+  release?: () => void;
+}
+
+export type PageCanvasLoader = () => Promise<HTMLCanvasElement | ResolvedPageCanvas | null>;
+
 export interface ExportPageInput {
   docId: string;
   docName: string;
@@ -130,8 +217,18 @@ export interface ExportPageInput {
   lines?: LineResult[];
   tables?: TableResult[];
   droppedLines: LineResult[];
-  rawCanvas: HTMLCanvasElement | null;
+  rawCanvas?: HTMLCanvasElement | null;
+  loadRawCanvas?: PageCanvasLoader;
   renderCanvas?: () => Promise<HTMLCanvasElement | null>;
+}
+
+export interface ExportPageFailure {
+  docId: string;
+  docName: string;
+  pageNumber: number;
+  reason: string;
+  skippedVerifiedCount: number;
+  skippedHardCropCount: number;
 }
 
 /**
@@ -179,6 +276,7 @@ export interface ExportBundleResult {
   hardCropCount: number;
   labelsCsv: string;
   metadataJsonl: string;
+  failedPages: ExportPageFailure[];
 }
 
 export type CropPngEncoder = (
@@ -267,27 +365,82 @@ export async function buildActiveLearningBundle(
 
   let verifiedIdx = 0;
   let hardIdx = 0;
+  const failedPages: ExportPageFailure[] = [];
 
   for (const page of pages) {
-    if (!pageHasExportableItems(page)) continue;
+    const pageCounts = countDatasetExportItems([page]);
+    if (pageCounts.verified === 0 && pageCounts.hard === 0) {
+      continue;
+    }
 
     let canvas: HTMLCanvasElement | null =
-      page.rawCanvas && page.rawCanvas.width > 0 && page.rawCanvas.height > 0
-        ? page.rawCanvas
-        : null;
-    let tempCanvas: HTMLCanvasElement | null = null;
-    if (!canvas && page.renderCanvas) {
-      tempCanvas = await page.renderCanvas();
-      if (tempCanvas && tempCanvas.width > 0 && tempCanvas.height > 0) {
-        canvas = tempCanvas;
-      }
-    }
+      page.rawCanvas && page.rawCanvas.width > 0 && page.rawCanvas.height > 0 ? page.rawCanvas : null;
+    let isTemporaryCanvas = false;
+    let releaseCanvas: (() => void) | undefined;
+
     if (!canvas) {
-      if (tempCanvas) {
-        tempCanvas.width = 0;
-        tempCanvas.height = 0;
+      const loader = page.loadRawCanvas ?? page.renderCanvas;
+      if (!loader) {
+        failedPages.push({
+          docId: page.docId,
+          docName: page.docName,
+          pageNumber: page.pageNumber,
+          reason: "missing_canvas",
+          skippedVerifiedCount: pageCounts.verified,
+          skippedHardCropCount: pageCounts.hard,
+        });
+        continue;
       }
-      continue;
+
+      try {
+        const loaded = await loader();
+        if (!loaded) {
+          failedPages.push({
+            docId: page.docId,
+            docName: page.docName,
+            pageNumber: page.pageNumber,
+            reason: "canvas_render_returned_null",
+            skippedVerifiedCount: pageCounts.verified,
+            skippedHardCropCount: pageCounts.hard,
+          });
+          continue;
+        }
+        if ("canvas" in loaded) {
+          canvas = loaded.canvas;
+          isTemporaryCanvas = loaded.temporary ?? true;
+          releaseCanvas = loaded.release;
+        } else {
+          canvas = loaded;
+          isTemporaryCanvas = true;
+        }
+      } catch (err) {
+        failedPages.push({
+          docId: page.docId,
+          docName: page.docName,
+          pageNumber: page.pageNumber,
+          reason: err instanceof Error && err.message ? err.message : String(err),
+          skippedVerifiedCount: pageCounts.verified,
+          skippedHardCropCount: pageCounts.hard,
+        });
+        continue;
+      }
+
+      if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
+        if (releaseCanvas) releaseCanvas();
+        if (isTemporaryCanvas && canvas) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+        failedPages.push({
+          docId: page.docId,
+          docName: page.docName,
+          pageNumber: page.pageNumber,
+          reason: "empty_canvas",
+          skippedVerifiedCount: pageCounts.verified,
+          skippedHardCropCount: pageCounts.hard,
+        });
+        continue;
+      }
     }
 
     const splitHint = computeSplitHint(`${page.docId}:${page.docName}`);
@@ -600,9 +753,12 @@ export async function buildActiveLearningBundle(
         metadataLines.push(JSON.stringify(meta));
       }
     } finally {
-      if (tempCanvas) {
-        tempCanvas.width = 0;
-        tempCanvas.height = 0;
+      if (releaseCanvas) {
+        releaseCanvas();
+      }
+      if (isTemporaryCanvas && canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
       }
     }
   }
@@ -620,6 +776,7 @@ export async function buildActiveLearningBundle(
     hardCropCount: hardIdx,
     labelsCsv,
     metadataJsonl,
+    failedPages,
   };
 }
 

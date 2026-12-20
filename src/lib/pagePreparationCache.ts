@@ -184,6 +184,33 @@ export function releasePreparedDocCanvases(
   }
 }
 
+export function evictOldestPreparedCanvases(
+  cache: Map<string, PreparedCanvasEntry>,
+  maxSize: number,
+  preserveKey?: string
+): number {
+  const limit = Math.max(0, maxSize);
+  let evicted = 0;
+  while (cache.size > limit) {
+    let oldestKey: string | undefined;
+    for (const key of cache.keys()) {
+      if (key !== preserveKey) {
+        oldestKey = key;
+        break;
+      }
+    }
+    if (!oldestKey) break;
+    const oldest = cache.get(oldestKey);
+    if (oldest) {
+      oldest.canvas.width = 0;
+      oldest.canvas.height = 0;
+    }
+    cache.delete(oldestKey);
+    evicted++;
+  }
+  return evicted;
+}
+
 export function releaseAllPreparedCanvases(cache: Map<string, PreparedCanvasEntry>): void {
   for (const entry of cache.values()) {
     entry.canvas.width = 0;

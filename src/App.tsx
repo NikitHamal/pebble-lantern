@@ -6,7 +6,12 @@ import {
   type DocType,
   type ExtractedField,
 } from "./lib/docMeta";
-import type { ExportPageInput, FieldEditDiff } from "./lib/datasetExport";
+import type {
+  DatasetExportSelection,
+  ExportPageFailure,
+  ExportPageInput,
+  FieldEditDiff,
+} from "./lib/datasetExport";
 import { countDatasetExportItems } from "./lib/datasetCounts";
 import type { TranslationProvider } from "./lib/translator";
 import {
@@ -28,6 +33,7 @@ import { ocrClient, type LineResult, type TableResult } from "./lib/ocrClient";
 import { boundedSize, LIMITS, validateFile } from "./lib/limits";
 import {
   PdfDocumentCache,
+  evictOldestPreparedCanvases,
   getMatchingPreparedCanvas,
   preparedCanvasKey,
   releaseAllPreparedCanvases,
@@ -51,6 +57,9 @@ const CertificatePreview = React.lazy(() =>
 );
 const TablePreview = React.lazy(() =>
   import("./components/TablePreview").then((m) => ({ default: m.TablePreview }))
+);
+const DatasetExportDialog = React.lazy(() =>
+  import("./components/DatasetExportDialog").then((m) => ({ default: m.DatasetExportDialog }))
 );
 
 const OFFLINE_PROVIDER_ID = "offline-glossary";
@@ -172,7 +181,7 @@ function hydrateTablesOffline(
   });
 }
 
-async function renderRotatedPageCanvas(
+async function renderPageCanvasOnly(
   docId: string,
   file: File,
   pdfCache: PdfDocumentCache,
@@ -180,6 +189,8 @@ async function renderRotatedPageCanvas(
   rotation: PageRotation = 0
 ): Promise<{
   canvas: HTMLCanvasElement;
+  w: number;
+  h: number;
   pageCount: number;
   rotation: PageRotation;
 }> {
@@ -236,9 +247,10 @@ async function renderRotatedPageCanvas(
     sourceCanvas.width = 0;
     sourceCanvas.height = 0;
   }
-
   return {
     canvas: rotatedCanvas,
+    w: rotatedCanvas.width,
+    h: rotatedCanvas.height,
     pageCount,
     rotation,
   };
@@ -259,7 +271,7 @@ async function renderPageToCanvas(
   pageCount: number;
   rotation: PageRotation;
 }> {
-  const { canvas: rotatedCanvas, pageCount } = await renderRotatedPageCanvas(
+  const { canvas: rotatedCanvas, pageCount } = await renderPageCanvasOnly(
     docId,
     file,
     pdfCache,
@@ -324,6 +336,8 @@ export default function App() {
   const [notebookMode, setNotebookMode] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [isExportingDataset, setIsExportingDataset] = useState(false);
+  const [showDatasetExportDialog, setShowDatasetExportDialog] = useState(false);
+  const [exportFailedPages, setExportFailedPages] = useState<ExportPageFailure[]>([]);
   const [exportScope, setExportScope] = useState<ExportScope>("all");
   const [batchScanningDocId, setBatchScanningDocId] = useState<string | null>(null);
   const [isPreparingExport, setIsPreparingExport] = useState(false);
@@ -471,16 +485,7 @@ export default function App() {
       rawCanvasesRef.current.delete(key);
       rawCanvasesRef.current.set(key, current);
     }
-    while (rawCanvasesRef.current.size > MAX_CACHED_RAW_CANVASES) {
-      const oldestKey = rawCanvasesRef.current.keys().next().value;
-      if (!oldestKey || oldestKey === key) break;
-      const oldest = rawCanvasesRef.current.get(oldestKey);
-      if (oldest) {
-        oldest.canvas.width = 0;
-        oldest.canvas.height = 0;
-      }
-      rawCanvasesRef.current.delete(oldestKey);
-    }
+    evictOldestPreparedCanvases(rawCanvasesRef.current, MAX_CACHED_RAW_CANVASES, key);
   }, []);
 
   const releaseDocCanvases = useCallback((docId: string) => {
@@ -1733,9 +1738,10 @@ export default function App() {
   );
   const totalExportItems = datasetItemCounts.verified + datasetItemCounts.hard;
 
-  const handleExportDataset = async () => {
+  const handleExportDataset = async (selection: DatasetExportSelection) => {
     if (isExportingDataset || packet.length === 0) return;
     setIsExportingDataset(true);
+    setExportFailedPages([]);
     try {
       const {
         applyDeskewRotationToCanvas,
@@ -1768,32 +1774,54 @@ export default function App() {
             tables: pg.tables,
             droppedLines: pg.droppedLines,
             rawCanvas: hasMatchingCanvas ? cached.canvas : null,
-            renderCanvas: hasMatchingCanvas
-              ? undefined
-              : async () => {
-                  const rendered = await renderRotatedPageCanvas(
-                    doc.id,
-                    doc.file,
-                    pdfCacheRef.current,
-                    pageNumber,
-                    pg.rotation
-                  );
-                  if (Math.abs(pg.deskewAngle) >= 0.5) {
-                    const deskewed = applyDeskewRotationToCanvas(rendered.canvas, pg.deskewAngle);
-                    if (deskewed !== rendered.canvas) {
-                      rendered.canvas.width = 0;
-                      rendered.canvas.height = 0;
-                    }
-                    return deskewed;
-                  }
-                  return rendered.canvas;
-                },
+            loadRawCanvas: async () => {
+              const liveCached = getMatchingPreparedCanvas(
+                rawCanvasesRef.current,
+                doc.id,
+                pageNumber,
+                pg.rotation
+              );
+              if (liveCached && Math.abs(liveCached.deskewAngle - pg.deskewAngle) < 0.01) {
+                return { canvas: liveCached.canvas, temporary: false };
+              }
+              evictOldestPreparedCanvases(
+                rawCanvasesRef.current,
+                MAX_CACHED_RAW_CANVASES - 1
+              );
+              const rendered = await renderPageCanvasOnly(
+                doc.id,
+                doc.file,
+                pdfCacheRef.current,
+                pageNumber,
+                pg.rotation
+              );
+              if (Math.abs(pg.deskewAngle) >= 0.5) {
+                const deskewed = applyDeskewRotationToCanvas(rendered.canvas, pg.deskewAngle);
+                if (deskewed !== rendered.canvas) {
+                  rendered.canvas.width = 0;
+                  rendered.canvas.height = 0;
+                }
+                return { canvas: deskewed, temporary: true };
+              }
+              return { canvas: rendered.canvas, temporary: true };
+            },
           });
         }
       }
-      const bundle = await buildActiveLearningBundle(pageInputs);
-      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-      downloadZipBytes(bundle.zipBytes, `pebble-lantern-dataset-${stamp}.zip`);
+      const bundle = await buildActiveLearningBundle(pageInputs, undefined, {
+        consentStatus: selection.consentStatus,
+        licenseStatus: selection.licenseStatus,
+      });
+      if (bundle.failedPages.length > 0) {
+        setExportFailedPages(bundle.failedPages);
+      }
+      if (bundle.verifiedCount > 0 || bundle.hardCropCount > 0 || bundle.failedPages.length === 0) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+        downloadZipBytes(bundle.zipBytes, `pebble-lantern-dataset-${stamp}.zip`);
+      }
+      if (bundle.failedPages.length === 0) {
+        setShowDatasetExportDialog(false);
+      }
     } finally {
       setIsExportingDataset(false);
     }
@@ -2074,7 +2102,10 @@ export default function App() {
               <button
                 type="button"
                 disabled={isExportingDataset || packet.length === 0}
-                onClick={handleExportDataset}
+                onClick={() => {
+                  setExportFailedPages([]);
+                  setShowDatasetExportDialog(true);
+                }}
                 title={
                   packet.length === 0
                     ? "Open and edit a document to export an active-learning dataset bundle"
@@ -2209,6 +2240,21 @@ export default function App() {
           </div>
         </section>
       </main>
+      {showDatasetExportDialog && (
+        <Suspense fallback={null}>
+          <DatasetExportDialog
+            open={showDatasetExportDialog}
+            verifiedCount={datasetItemCounts.verified}
+            hardCropCount={datasetItemCounts.hard}
+            isExporting={isExportingDataset}
+            failedPages={exportFailedPages}
+            onClose={() => setShowDatasetExportDialog(false)}
+            onConfirm={(selection) => {
+              void handleExportDataset(selection);
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
