@@ -2,6 +2,7 @@
    tall-box splitting, notebook row merging, DB-detector post-processing, and crop resampling. */
 
 import { orderRegions } from "./layout";
+import { boundedSize } from "./limits";
 
 export type Box = [number, number, number, number]; // x, y, w, h
 
@@ -556,6 +557,122 @@ export function estimateSkewAngle(
     return 0;
   }
   return Math.round(bestAngle * 10) / 10;
+}
+
+/** Downsamples an RGBA page to <= 360px, runs shadow flattening, and estimates skew in [-maxAngleDeg, +maxAngleDeg]. */
+export function estimateRgbaSkew(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  maxAngleDeg = 15
+): number {
+  if (w < 40 || h < 40) return 0;
+  const maxDim = 360;
+  const scale = Math.min(1, maxDim / Math.max(w, h));
+  const sw = Math.max(24, Math.round(w * scale));
+  const sh = Math.max(24, Math.round(h * scale));
+
+  const sx0 = new Int32Array(sw);
+  const sx1 = new Int32Array(sw);
+  for (let sx = 0; sx < sw; sx++) {
+    sx0[sx] = Math.min(w - 1, Math.floor(((sx + 0.25) * w) / sw));
+    sx1[sx] = Math.min(w - 1, Math.floor(((sx + 0.75) * w) / sw));
+  }
+
+  const gray = new Float32Array(sw * sh);
+  for (let sy = 0; sy < sh; sy++) {
+    const r0 = Math.min(h - 1, Math.floor(((sy + 0.25) * h) / sh)) * w;
+    const r1 = Math.min(h - 1, Math.floor(((sy + 0.75) * h) / sh)) * w;
+    const dst = sy * sw;
+    for (let sx = 0; sx < sw; sx++) {
+      const a = sx0[sx];
+      const b = sx1[sx];
+      const p00 = (r0 + a) * 4;
+      const p01 = (r0 + b) * 4;
+      const p10 = (r1 + a) * 4;
+      const p11 = (r1 + b) * 4;
+      const l00 = 0.299 * rgba[p00] + 0.587 * rgba[p00 + 1] + 0.114 * rgba[p00 + 2];
+      const l01 = 0.299 * rgba[p01] + 0.587 * rgba[p01 + 1] + 0.114 * rgba[p01 + 2];
+      const l10 = 0.299 * rgba[p10] + 0.587 * rgba[p10 + 1] + 0.114 * rgba[p10 + 2];
+      const l11 = 0.299 * rgba[p11] + 0.587 * rgba[p11 + 1] + 0.114 * rgba[p11 + 2];
+      gray[dst + sx] = (l00 + l01 + l10 + l11) * 0.25;
+    }
+  }
+
+  const { fl } = flatten(gray, sw, sh);
+  return estimateSkewAngle(fl, sw, sh, maxAngleDeg);
+}
+
+/** Rotates an RGBA image by `angleDeg` into expanded dimensions bounded by LIMITS.renderSide and LIMITS.renderPixels.
+ *  Preserves all 4 corners without clipping and fills out-of-bounds pixels with white (or `fill`). */
+export function rotateRgbaBounded(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  angleDeg: number,
+  fill = 255
+): { rgba: Uint8ClampedArray; width: number; height: number } {
+  if (Math.abs(angleDeg) < 1e-4) {
+    return { rgba: new Uint8ClampedArray(rgba), width: w, height: h };
+  }
+  const rad = (angleDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const rotW = Math.ceil(w * Math.abs(cos) + h * Math.abs(sin));
+  const rotH = Math.ceil(w * Math.abs(sin) + h * Math.abs(cos));
+  const bounded = boundedSize(rotW, rotH);
+  const outW = bounded.width;
+  const outH = bounded.height;
+  const drawScale = Math.min(1, outW / rotW, outH / rotH);
+  const invScale = 1 / drawScale;
+
+  const out = new Uint8ClampedArray(outW * outH * 4);
+  const srcCx = w * 0.5;
+  const srcCy = h * 0.5;
+  const dstCx = outW * 0.5;
+  const dstCy = outH * 0.5;
+  const maxX = w - 1;
+  const maxY = h - 1;
+
+  for (let y = 0; y < outH; y++) {
+    const uy = (y + 0.5 - dstCy) * invScale;
+    const rowOff = y * outW;
+    for (let x = 0; x < outW; x++) {
+      const ux = (x + 0.5 - dstCx) * invScale;
+      const sx = ux * cos + uy * sin + srcCx - 0.5;
+      const sy = -ux * sin + uy * cos + srcCy - 0.5;
+      const dst = (rowOff + x) * 4;
+      if (sx < -0.5 || sy < -0.5 || sx > maxX + 0.5 || sy > maxY + 0.5) {
+        out[dst] = fill;
+        out[dst + 1] = fill;
+        out[dst + 2] = fill;
+        out[dst + 3] = 255;
+        continue;
+      }
+      const csx = sx < 0 ? 0 : sx > maxX ? maxX : sx;
+      const csy = sy < 0 ? 0 : sy > maxY ? maxY : sy;
+      const x0 = csx | 0;
+      const y0 = csy | 0;
+      const x1 = x0 < maxX ? x0 + 1 : maxX;
+      const y1 = y0 < maxY ? y0 + 1 : maxY;
+      const wx = csx - x0;
+      const wy = csy - y0;
+      const w00 = (1 - wx) * (1 - wy);
+      const w10 = wx * (1 - wy);
+      const w01 = (1 - wx) * wy;
+      const w11 = wx * wy;
+      const i00 = (y0 * w + x0) * 4;
+      const i10 = (y0 * w + x1) * 4;
+      const i01 = (y1 * w + x0) * 4;
+      const i11 = (y1 * w + x1) * 4;
+      out[dst] = rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11;
+      out[dst + 1] = rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11;
+      out[dst + 2] = rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11;
+      out[dst + 3] = 255;
+    }
+  }
+
+  return { rgba: out, width: outW, height: outH };
 }
 
 /** Rotates a grayscale image by `angleDeg` (positive = clockwise, negative = counter-clockwise)
