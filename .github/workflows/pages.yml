@@ -29,6 +29,7 @@ jobs:
       - name: Install & Build
         run: |
           npm install
+          npm test
           npm run build
 
       - name: Copy ONNX Runtime Web WASM
@@ -46,6 +47,10 @@ jobs:
           curl -fsSL "$REL_OWN/glyph-core.int8.onnx" -o dist/models/glyph-core.int8.onnx || curl -fsSL "$REL_PUB/glyph-core.int8.onnx" -o dist/models/glyph-core.int8.onnx
           curl -fsSL "$REL_OWN/charset.json" -o dist/models/charset.json || curl -fsSL "$REL_PUB/charset.json" -o dist/models/charset.json
           curl -fsSL "$REL_PUB/det.onnx" -o dist/models/det.onnx
+          cp LICENSE dist/LICENSE
+          cp NOTICE dist/NOTICE
+          cp LICENSE dist/models/LICENSE
+          cp NOTICE dist/models/NOTICE
           touch dist/.nojekyll
 
       - name: Setup Pages

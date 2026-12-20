@@ -10,7 +10,14 @@ export interface RunCallbacks {
   onError: (message: string) => void;
 }
 
-class OcrClient {
+export interface OcrImageInput {
+  rgba: ArrayBuffer;
+  width: number;
+  height: number;
+  blurBoost?: boolean;
+}
+
+export class OcrClient {
   private worker: Worker | null = null;
   private jobCounter = 0;
   private activeJobId = 0;
@@ -56,7 +63,10 @@ class OcrClient {
         this.activeCallbacks = null;
         cb?.onError(e.message || "OCR worker encountered an error.");
       };
-      this.worker.postMessage({ type: "init", baseUrl: document.baseURI });
+      this.worker.postMessage({
+        type: "init",
+        baseUrl: typeof document !== "undefined" ? document.baseURI : "",
+      });
     }
     return this.worker;
   }
@@ -70,27 +80,30 @@ class OcrClient {
     };
   }
 
-  run(canvas: HTMLCanvasElement, mode: LayoutMode, callbacks: RunCallbacks, options?: RunOptions): number {
+  run(
+    input: OcrImageInput,
+    mode: LayoutMode,
+    callbacks: RunCallbacks,
+    options?: RunOptions
+  ): number {
     const w = this.ensureWorker();
     const jobId = ++this.jobCounter;
     this.activeJobId = jobId;
     this.activeCallbacks = callbacks;
 
-    const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
-    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const buf = imgData.data.buffer.slice(0);
     w.postMessage(
       {
         type: "run",
         jobId,
-        baseUrl: document.baseURI,
-        rgba: buf,
-        width: canvas.width,
-        height: canvas.height,
+        baseUrl: typeof document !== "undefined" ? document.baseURI : "",
+        rgba: input.rgba,
+        width: input.width,
+        height: input.height,
+        blurBoost: Boolean(input.blurBoost),
         mode,
         options,
       },
-      [buf]
+      [input.rgba]
     );
     return jobId;
   }
