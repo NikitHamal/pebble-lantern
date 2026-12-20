@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { computeAdaptiveInkThreshold, detectTables } from "../table";
+import { computeAdaptiveInkThreshold, detectTables, extractCellLineCrops } from "../table";
 
 function drawHLine(
   gray: Float32Array,
@@ -172,6 +172,103 @@ describe("detectTables adaptive & relaxed border detection", () => {
     expect(unclampedCell?.cropClampedY).toEqual([false]);
     expect(clampedCell?.cropBoxes).toHaveLength(1);
     expect(clampedCell?.cropClampedY).toEqual([true]);
+  });
+
+  it("extractCellLineCrops splits two stacked lines separated by a 3px gap", () => {
+    const W = 200,
+      H = 100;
+    const gray = new Float32Array(W * H).fill(250);
+    // Cell interior: x=10..180, y=10..80
+    // Line 1: y=20..33 (14px), 3px white gap: y=34..36, Line 2: y=37..50 (14px)
+    for (let y = 20; y <= 33; y++) {
+      for (let x = 25; x <= 155; x++) gray[y * W + x] = 30;
+    }
+    for (let y = 37; y <= 50; y++) {
+      for (let x = 25; x <= 155; x++) gray[y * W + x] = 30;
+    }
+
+    const { cropBoxes, cropClampedY } = extractCellLineCrops(gray, W, 10, 10, 180, 80, 195);
+    expect(cropBoxes).toHaveLength(2);
+    expect(cropClampedY).toEqual([false, false]);
+    expect(cropBoxes[0][1] + cropBoxes[0][3]).toBeLessThanOrEqual(42);
+    expect(cropBoxes[1][1]).toBeGreaterThanOrEqual(32);
+  });
+
+  it("extractCellLineCrops splits two stacked lines bridged by one stray dark pixel", () => {
+    const W = 200,
+      H = 100;
+    const gray = new Float32Array(W * H).fill(250);
+    // Line 1: y=18..31 (14px), 4px gap: y=32..35 with a single stray dark pixel at (90, 33), Line 2: y=36..49 (14px)
+    for (let y = 18; y <= 31; y++) {
+      for (let x = 20; x <= 160; x++) gray[y * W + x] = 30;
+    }
+    for (let y = 36; y <= 49; y++) {
+      for (let x = 20; x <= 160; x++) gray[y * W + x] = 30;
+    }
+    // Single stray dark pixel right in the middle of the gap
+    gray[33 * W + 90] = 20;
+
+    const { cropBoxes } = extractCellLineCrops(gray, W, 10, 10, 180, 80, 195);
+    expect(cropBoxes).toHaveLength(2);
+    expect(cropBoxes[0][3]).toBeLessThan(26);
+    expect(cropBoxes[1][3]).toBeLessThan(26);
+  });
+
+  it("splits tall table cell crops without a pure white gap via soft-valley fallback and preserves cropClampedY", () => {
+    const W = 400,
+      H = 220;
+    const gray = new Float32Array(W * H).fill(250);
+    const ys = [20, 106, 180];
+    const xs = [40, 220, 360];
+    for (const y of ys) drawHLine(gray, W, y, xs[0], xs[2], 30);
+    for (const x of xs) drawVLine(gray, W, x, ys[0], ys[2], 30);
+
+    // Row 0, Col 0 spans y=20..106 (interior y=22..104):
+    // Line 1: y=24..45 (22px, tight to top border -> clampedY = true)
+    // Soft valley (no pure white gap): y=46..50 with 10px-wide touching descender strokes (above minRowInk!)
+    // Line 2: y=51..74 (24px, plenty of room to bottom border y=104 -> clampedY = false)
+    for (let y = 24; y <= 45; y++) {
+      for (let x = 60; x <= 200; x++) {
+        if ((x - 60) % 6 < 3) gray[y * W + x] = 30;
+      }
+    }
+    for (let y = 46; y <= 50; y++) {
+      for (let x = 110; x <= 119; x++) gray[y * W + x] = 45;
+    }
+    for (let y = 51; y <= 74; y++) {
+      for (let x = 60; x <= 200; x++) {
+        if ((x - 60) % 6 < 3) gray[y * W + x] = 30;
+      }
+    }
+
+    const { tables } = detectTables(gray, W, H);
+    expect(tables).toHaveLength(1);
+    const tallCell = tables[0].cells.find((c) => c.row === 0 && c.col === 0)!;
+    expect(tallCell.cropBoxes).toHaveLength(2);
+    // First line is close to the top border (clamped), second line has ample vertical room (unclamped)
+    expect(tallCell.cropClampedY).toEqual([true, false]);
+    expect(tallCell.cropBoxes[0][3]).toBeLessThan(40);
+    expect(tallCell.cropBoxes[1][3]).toBeLessThan(40);
+  });
+
+  it("keeps single-line Devanagari table cells with floating top matras and descenders intact", () => {
+    const W = 220,
+      H = 100;
+    const gray = new Float32Array(W * H).fill(250);
+    // Floating top matra (5px, y=22..26), 3px gap (y=27..29), main line body (22px, y=30..51),
+    // 3px gap (y=52..54), lower vowel sign (5px, y=55..59) => total 38px > 34px soft-valley check
+    for (let y = 22; y <= 26; y++) {
+      for (let x = 65; x <= 82; x++) gray[y * W + x] = 30;
+    }
+    for (let y = 30; y <= 51; y++) {
+      for (let x = 24; x <= 190; x++) gray[y * W + x] = 30;
+    }
+    for (let y = 55; y <= 59; y++) {
+      for (let x = 100; x <= 116; x++) gray[y * W + x] = 30;
+    }
+
+    const { cropBoxes } = extractCellLineCrops(gray, W, 10, 10, 205, 85, 195);
+    expect(cropBoxes).toHaveLength(1);
   });
 
   it("extracts faint handwritten ink inside a table cell on a wide-spread tinted scan while keeping blank cells empty", () => {
