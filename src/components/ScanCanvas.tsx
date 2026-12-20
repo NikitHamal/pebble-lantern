@@ -171,6 +171,11 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
               <Upload className="w-5 h-5" />
             </div>
             <div className="text-sm font-semibold text-[#1B365D]">Open Image or PDF</div>
+            {!isRunning && statusText && (
+              <div className="text-xs font-medium text-[#B84228]" role="alert">
+                {statusText}
+              </div>
+            )}
           </div>
         ) : (
           <div
