@@ -876,6 +876,13 @@ export type TableCellResult = {
   text: string;
   english?: string;
   englishOverridden?: boolean;
+  cropBoxes?: Box[];
+  recognitionBox?: Box;
+  confidence?: number;
+  rawConfidence?: number;
+  usedPadTta?: boolean;
+  initialRawOcr?: string;
+  userEdited?: boolean;
 };
 
 export type TableResult = {
@@ -889,6 +896,10 @@ export type TableResult = {
   englishMarkdown?: string;
 };
 
+function cloneBox(b: Box): Box {
+  return [b[0], b[1], b[2], b[3]];
+}
+
 /** Returns structured table cells, synthesizing 1x1 cells from grid when cells is empty. */
 export function ensureTableCells(table: TableResult): TableCellResult[] {
   if (table.cells && table.cells.length > 0) {
@@ -900,6 +911,13 @@ export function ensureTableCells(table: TableResult): TableCellResult[] {
       text: c.text ?? "",
       ...(c.english !== undefined ? { english: c.english } : {}),
       ...(c.englishOverridden ? { englishOverridden: true } : {}),
+      ...(c.cropBoxes !== undefined ? { cropBoxes: c.cropBoxes.map(cloneBox) } : {}),
+      ...(c.recognitionBox !== undefined ? { recognitionBox: cloneBox(c.recognitionBox) } : {}),
+      ...(c.confidence !== undefined ? { confidence: c.confidence } : {}),
+      ...(c.rawConfidence !== undefined ? { rawConfidence: c.rawConfidence } : {}),
+      ...(c.usedPadTta !== undefined ? { usedPadTta: c.usedPadTta } : {}),
+      ...(c.initialRawOcr !== undefined ? { initialRawOcr: c.initialRawOcr } : {}),
+      ...(c.userEdited !== undefined ? { userEdited: c.userEdited } : {}),
     }));
   }
   const rows = Math.max(table.rows || 0, table.grid.length);
@@ -975,18 +993,27 @@ export function updateTableCell(
   table: TableResult,
   row: number,
   col: number,
-  patch: { text?: string; english?: string; englishOverridden?: boolean }
+  patch: { text?: string; english?: string; englishOverridden?: boolean; userEdited?: boolean }
 ): TableResult {
   const baseCells = ensureTableCells(table);
   let matched = false;
   const nextCells = baseCells.map((cell) => {
     if (cell.row !== row || cell.col !== col) return cell;
     matched = true;
+    const isTextChanged = patch.text !== undefined && patch.text !== cell.text;
     const next: TableCellResult = {
       ...cell,
       ...(patch.text !== undefined ? { text: patch.text } : {}),
       ...(patch.english !== undefined ? { english: patch.english } : {}),
     };
+    if (patch.text !== undefined && next.initialRawOcr === undefined) {
+      next.initialRawOcr = cell.text;
+    }
+    if (patch.userEdited !== undefined) {
+      next.userEdited = patch.userEdited;
+    } else if (isTextChanged) {
+      next.userEdited = true;
+    }
     if (patch.englishOverridden !== undefined) {
       if (patch.englishOverridden) {
         next.englishOverridden = true;
@@ -1008,6 +1035,12 @@ export function updateTableCell(
       rowSpan: 1,
       colSpan: 1,
       text: patch.text ?? "",
+      ...(patch.text !== undefined ? { initialRawOcr: "" } : {}),
+      ...(patch.userEdited !== undefined
+        ? { userEdited: patch.userEdited }
+        : patch.text !== undefined && patch.text !== ""
+          ? { userEdited: true }
+          : {}),
       ...(patch.english !== undefined ? { english: patch.english } : {}),
       ...(patch.englishOverridden || (patch.english !== undefined && patch.text === undefined)
         ? { englishOverridden: true }
