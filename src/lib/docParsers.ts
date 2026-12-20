@@ -6,7 +6,6 @@
 */
 
 import type { LineResult, TableResult } from "./ocrClient";
-import { toMarkdownTable } from "./table";
 import {
   bsToAd,
   convertNepalArea,
@@ -538,39 +537,7 @@ export function parseDocument(
   return { docType, detectedAuto: !forcedType, fields, snappedCount, avgConfidence };
 }
 
-/** Formats extracted fields, detected tables, and raw OCR lines into clean GitHub-Flavored Markdown. */
-export function buildMarkdown(
-  docName: string,
-  pageNum: number,
-  docType: DocType,
-  fields: ExtractedField[],
-  lines: LineResult[],
-  tables: TableResult[] = []
-): string {
-  const filled = fields.filter((f) => f.english.trim() || f.nepali.trim());
-  const tableRows = filled.map((f) => `| ${f.label} | ${f.nepali || "—"} | ${f.english || "—"} |`).join("\n");
-  const rawLines = lines
-    .map((l) => `- ${l.text}${l.review ? " _(review)_" : ""}`)
-    .join("\n");
-
-  const sections: string[] = [
-    `# ${DOC_META[docType].title} — ${docName} (Page ${pageNum})`,
-    "",
-    "| Field | Nepali | English |",
-    "| :--- | :--- | :--- |",
-    tableRows || "| — | — | — |",
-  ];
-
-  const renderedTables = tables
-    .map((t) => (t.markdown && t.markdown.trim() ? t.markdown.trim() : toMarkdownTable(t.grid)))
-    .filter(Boolean);
-  if (renderedTables.length > 0) {
-    sections.push("", "## Detected Tables", "", renderedTables.join("\n\n"));
-  }
-
-  sections.push("", "## Raw OCR Lines", rawLines || "_No text detected._");
-  return sections.join("\n");
-}
+export { buildMarkdown } from "./export";
 
 /** Realistic instant demo samples for all 4 document types (shows intentional blurry OCR typos getting auto-snapped!). */
 export function getDemoSample(docType: DocType): ParsedDocument {
