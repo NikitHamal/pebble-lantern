@@ -6,6 +6,24 @@
 
 import rawPalikas from "./data/nepalPalikas.json";
 
+import {
+  HISTORICAL_VDC_ALIASES,
+  LOCAL_LEVEL_TYPE_LABELS,
+  NEPAL_LOCAL_LEVELS,
+  type HistoricalVdcAlias,
+  type LocalLevelEntry,
+  type LocalLevelType,
+} from "./nepalLocalLevels";
+
+export {
+  HISTORICAL_VDC_ALIASES,
+  LOCAL_LEVEL_TYPE_LABELS,
+  NEPAL_LOCAL_LEVELS,
+  type HistoricalVdcAlias,
+  type LocalLevelEntry,
+  type LocalLevelType,
+};
+
 export interface SnapResult {
   original: string;
   nepali: string;
@@ -130,6 +148,7 @@ export const NEPAL_DISTRICTS: DistrictEntry[] = [
 
 export const NEPAL_PALIKAS: readonly PalikaEntry[] = rawPalikas as PalikaEntry[];
 
+/** Complete map of all 753 official Nepali local levels + spelling variants + historical VDC aliases. */
 export const NEPAL_MUNICIPALITIES: Record<string, string> = (() => {
   const map: Record<string, string> = {};
   for (const p of NEPAL_PALIKAS) {
@@ -137,6 +156,14 @@ export const NEPAL_MUNICIPALITIES: Record<string, string> = (() => {
     if (p.aliases) {
       for (const a of p.aliases) {
         if (!map[a]) map[a] = p.en;
+      }
+    }
+  }
+  for (const vdc of HISTORICAL_VDC_ALIASES) {
+    if (!map[vdc.ne]) map[vdc.ne] = vdc.en;
+    if (vdc.aliases) {
+      for (const a of vdc.aliases) {
+        if (!map[a]) map[a] = vdc.en;
       }
     }
   }
@@ -169,6 +196,9 @@ function normEnKey(s: string): string {
 const PALIKA_BY_NORM_NE = new Map<string, PalikaEntry[]>();
 const PALIKA_BY_NORM_EN = new Map<string, PalikaEntry[]>();
 const PALIKAS_BY_DISTRICT = new Map<string, PalikaEntry[]>();
+const VDC_BY_NORM_NE = new Map<string, HistoricalVdcAlias[]>();
+const VDC_BY_NORM_EN = new Map<string, HistoricalVdcAlias[]>();
+const VDCS_BY_DISTRICT = new Map<string, HistoricalVdcAlias[]>();
 
 for (const p of NEPAL_PALIKAS) {
   const addNe = (key: string) => {
@@ -200,6 +230,38 @@ for (const p of NEPAL_PALIKAS) {
     PALIKAS_BY_DISTRICT.set(distK, distArr);
   }
   distArr.push(p);
+}
+
+for (const vdc of HISTORICAL_VDC_ALIASES) {
+  const addVdcNe = (key: string) => {
+    const k = normDevaKey(key);
+    let arr = VDC_BY_NORM_NE.get(k);
+    if (!arr) {
+      arr = [];
+      VDC_BY_NORM_NE.set(k, arr);
+    }
+    if (!arr.includes(vdc)) arr.push(vdc);
+  };
+  addVdcNe(vdc.ne);
+  if (vdc.aliases) {
+    for (const a of vdc.aliases) addVdcNe(a);
+  }
+
+  const enK = normEnKey(vdc.en);
+  let enArr = VDC_BY_NORM_EN.get(enK);
+  if (!enArr) {
+    enArr = [];
+    VDC_BY_NORM_EN.set(enK, enArr);
+  }
+  if (!enArr.includes(vdc)) enArr.push(vdc);
+
+  const distK = vdc.district.toLowerCase();
+  let distArr = VDCS_BY_DISTRICT.get(distK);
+  if (!distArr) {
+    distArr = [];
+    VDCS_BY_DISTRICT.set(distK, distArr);
+  }
+  distArr.push(vdc);
 }
 
 export const NEPAL_CASTES: Record<string, string> = {
@@ -397,13 +459,23 @@ const INDEXED_DISTRICTS: IndexedDistrict[] = NEPAL_DISTRICTS.map((entry) => ({
   })),
 }));
 
-const INDEXED_MUNICIPALITIES: IndexedNameEntry[] = Object.entries(NEPAL_MUNICIPALITIES).map(
-  ([ne, en]) => ({ ne, en, norm: normalizeDeva(ne) }),
-);
-
 const INDEXED_CASTES: IndexedNameEntry[] = Object.entries(NEPAL_CASTES).map(
   ([ne, en]) => ({ ne, en, norm: normalizeDeva(ne) }),
 );
+
+const PALIKA_LENGTH_BUCKETS = new Map<number, Array<{ norm: string; entry: PalikaEntry }>>();
+for (const p of NEPAL_PALIKAS) {
+  const names = p.aliases ? [p.ne, ...p.aliases] : [p.ne];
+  for (const name of names) {
+    const norm = normalizeDeva(name);
+    let bucket = PALIKA_LENGTH_BUCKETS.get(norm.length);
+    if (!bucket) {
+      bucket = [];
+      PALIKA_LENGTH_BUCKETS.set(norm.length, bucket);
+    }
+    bucket.push({ norm, entry: p });
+  }
+}
 
 let dpBuf = new Int32Array(64);
 
@@ -589,7 +661,12 @@ export function snapDistrict(raw: string): SnapResult {
   return { original: raw, nepali: clean, english: transliterateDeva(clean), snapped: false };
 }
 
-/** Snap a raw OCR Municipality / VDC name against all 753 official Nepali Palikas & suffixes. */
+/**
+ * Snap a raw OCR Municipality / Rural Municipality / Historical VDC name against all
+ * 753 official Nepali Palikas + historical VDC aliases.
+ * Supports optional `districtHint` (Nepali or English) to disambiguate identically named
+ * local levels and pre-filters fuzzy candidates by district or token length before running `devaDistance`.
+ */
 export function snapMunicipality(raw: string, districtHint?: string): SnapResult {
   const clean = raw.trim();
   if (!clean) return { original: raw, nepali: "", english: "", snapped: false };
@@ -604,7 +681,7 @@ export function snapMunicipality(raw: string, districtHint?: string): SnapResult
   const SMC_RE = /(?:उपमहानगरपालिका|(?:^|\s)उ\.?\s*म\.?\s*न\.?\s*पा\.?(?=$|\s|[:：,.])|उ\.\s*म\.\s*न\.\s*पा\.?|\bsub-?metropolitan(?:\s*city)?\b)/i;
   const MC_RE = /(?:महानगरपालिका|(?:^|\s)म\.?\s*न\.?\s*पा\.?(?=$|\s|[:：,.])|म\.\s*न\.\s*पा\.?|\bmetropolitan(?:\s*city)?\b)/i;
   const RM_RE = /(?:गाउँपालिका|(?:^|\s)गा\.?\s*पा\.?(?=$|\s|[:：,.])|गा\.\s*पा\.?|\brural\s*municipality\b)/i;
-  const VDC_RE = /(?:(?:^|\s)गा\.?\s*[बव]ि\.?\s*स\.?(?=$|\s|[:：,.])|गा\.\s*[बव]ि\.\s*स\.?|\bv\.?\s*d\.?\s*c\.?\b)/i;
+  const VDC_RE = /(?:गाउँ\s*विकास\s*समिति|(?:^|\s)गा\.?\s*[बव]ि\.?\s*स\.?(?=$|\s|[:：,.])|गा\.\s*[बव]ि\.\s*स\.?|\bv\.?\s*d\.?\s*c\.?\b)/i;
   const M_RE = /(?:नगरपालिका|(?:^|\s)न\.?\s*पा\.?(?=$|\s|[:：,.])|न\.\s*पा\.?|\bmunicipality\b)/i;
 
   if (SMC_RE.test(clean)) {
@@ -631,7 +708,7 @@ export function snapMunicipality(raw: string, districtHint?: string): SnapResult
 
   const base = clean
     .replace(
-      /(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|(?:^|\s)(?:उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)(?=$|\s|[:：,.])|उ\.\s*म\.\s*न\.\s*पा\.?|म\.\s*न\.\s*पा\.?|न\.\s*पा\.?|गा\.\s*[बव]ि\.\s*स\.?|गा\.\s*पा\.?|\bsub-?metropolitan(?:\s*city)?\b|\bmetropolitan(?:\s*city)?\b|\brural\s*municipality\b|\bmunicipality\b|\bv\.?\s*d\.?\s*c\.?\b)/gi,
+      /(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|गाउँ\s*विकास\s*समिति|(?:^|\s)(?:उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)(?=$|\s|[:：,.])|उ\.\s*म\.\s*न\.\s*पा\.?|म\.\s*न\.\s*पा\.?|न\.\s*पा\.?|गा\.\s*[बव]ि\.\s*स\.?|गा\.\s*पा\.?|\bsub-?metropolitan(?:\s*city)?\b|\bmetropolitan(?:\s*city)?\b|\brural\s*municipality\b|\bmunicipality\b|\bv\.?\s*d\.?\s*c\.?\b)/gi,
       " "
     )
     .replace(/[:：,.\s]+/g, " ")
@@ -661,6 +738,14 @@ export function snapMunicipality(raw: string, districtHint?: string): SnapResult
     return pool[0];
   };
 
+  const pickBestVdc = (cands: HistoricalVdcAlias[]): HistoricalVdcAlias => {
+    if (districtEn) {
+      const inDist = cands.filter((v) => v.district.toLowerCase() === districtEn.toLowerCase());
+      if (inDist.length > 0) return inDist[0];
+    }
+    return cands[0];
+  };
+
   const formatEntry = (entry: PalikaEntry, wasSnapped: boolean): SnapResult => {
     const suffixNe = isVdc ? " गा.वि.स." : PALIKA_TIER_SUFFIX[entry.tier].ne;
     const suffixEn = isVdc ? " VDC" : PALIKA_TIER_SUFFIX[entry.tier].en;
@@ -673,25 +758,69 @@ export function snapMunicipality(raw: string, districtHint?: string): SnapResult
     };
   };
 
-  // Step 1: O(1) normalized hash-map lookup (Nepali & English)
+  const formatVdc = (vdc: HistoricalVdcAlias, wasSnapped: boolean): SnapResult => ({
+    original: raw,
+    nepali: vdc.ne + fallbackSuffixNe,
+    english: vdc.en + fallbackSuffixEn,
+    snapped: wasSnapped,
+    meta: vdc.district,
+  });
+
+  // Step 1: O(1) normalized hash-map lookup (Nepali & English) across official 753 Palikas
   const normNe = normDevaKey(base);
   const exactNe = PALIKA_BY_NORM_NE.get(normNe);
   if (exactNe && exactNe.length > 0) {
+    const hasInDist = districtEn && exactNe.some((p) => p.district === districtEn);
+    if (!hasInDist && districtEn) {
+      const distPool = PALIKAS_BY_DISTRICT.get(districtEn.toLowerCase());
+      if (distPool && distPool.length > 0) {
+        const baseNormQuick = normalizeDeva(base);
+        let bestInDist: PalikaEntry | null = null;
+        let bestInDistD = 2;
+        for (const p of distPool) {
+          const names = p.aliases ? [p.ne, ...p.aliases] : [p.ne];
+          for (const name of names) {
+            const d = devaDistance(baseNormQuick, normalizeDeva(name), 1);
+            if (d < bestInDistD) {
+              bestInDistD = d;
+              bestInDist = p;
+            }
+          }
+        }
+        if (bestInDist && bestInDistD <= 1) {
+          const tierMismatch = !isVdc && explicitTier !== undefined && explicitTier !== bestInDist.tier;
+          return formatEntry(bestInDist, base !== bestInDist.ne || tierMismatch);
+        }
+      }
+    }
     const chosen = pickBest(exactNe);
     const tierMismatch = !isVdc && explicitTier !== undefined && explicitTier !== chosen.tier;
     return formatEntry(chosen, base !== chosen.ne || tierMismatch);
   }
 
+  // Historical VDC exact Nepali lookup
+  const exactVdcNe = VDC_BY_NORM_NE.get(normNe);
+  if (exactVdcNe && exactVdcNe.length > 0) {
+    const chosen = pickBestVdc(exactVdcNe);
+    return formatVdc(chosen, base !== chosen.ne);
+  }
+
   if (/^[A-Za-z0-9\s\-'.]+$/.test(base)) {
-    const exactEn = PALIKA_BY_NORM_EN.get(normEnKey(base));
+    const enK = normEnKey(base);
+    const exactEn = PALIKA_BY_NORM_EN.get(enK);
     if (exactEn && exactEn.length > 0) {
       const chosen = pickBest(exactEn);
       const tierMismatch = !isVdc && explicitTier !== undefined && explicitTier !== chosen.tier;
       return formatEntry(chosen, base.toLowerCase() !== chosen.en.toLowerCase() || tierMismatch);
     }
+    const exactVdcEn = VDC_BY_NORM_EN.get(enK);
+    if (exactVdcEn && exactVdcEn.length > 0) {
+      const chosen = pickBestVdc(exactVdcEn);
+      return formatVdc(chosen, base.toLowerCase() !== chosen.en.toLowerCase());
+    }
   }
 
-  // Step 2: Bounded edit-distance fallback (preferring Palikas within the snapped district first)
+  // Step 2: Bounded edit-distance fallback (district-scoped first, then length-bucketed global search)
   const baseNorm = normalizeDeva(base);
   const threshold = base.length <= 4 ? 1 : 2;
   const searchPool = (pool: readonly PalikaEntry[]): { entry: PalikaEntry | null; dist: number } => {
@@ -722,9 +851,29 @@ export function snapMunicipality(raw: string, districtHint?: string): SnapResult
     }
   }
 
-  const globalRes = searchPool(NEPAL_PALIKAS);
-  if (globalRes.entry && globalRes.dist <= threshold) {
-    return formatEntry(globalRes.entry, true);
+  let bestGlobal: PalikaEntry | null = null;
+  let bestGlobalD = threshold + 1;
+  const minLen = Math.max(1, baseNorm.length - threshold);
+  const maxLen = baseNorm.length + threshold;
+  for (let len = minLen; len <= maxLen; len++) {
+    const bucket = PALIKA_LENGTH_BUCKETS.get(len);
+    if (!bucket) continue;
+    for (const { norm, entry } of bucket) {
+      const maxDist = Math.min(bestGlobalD, threshold);
+      const d = devaDistance(baseNorm, norm, maxDist);
+      if (
+        d < bestGlobalD ||
+        (d === bestGlobalD && bestGlobal && explicitTier && entry.tier === explicitTier && bestGlobal.tier !== explicitTier)
+      ) {
+        bestGlobalD = d;
+        bestGlobal = entry;
+        if (bestGlobalD === 0) break;
+      }
+    }
+    if (bestGlobalD === 0) break;
+  }
+  if (bestGlobal && bestGlobalD <= threshold) {
+    return formatEntry(bestGlobal, true);
   }
 
   return {

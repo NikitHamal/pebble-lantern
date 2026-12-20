@@ -1,0 +1,119 @@
+import { describe, expect, it, vi } from "vitest";
+import { getDemoSample } from "../docParsers";
+import {
+  collectEntitiesFromFields,
+  defaultOfflineTranslator,
+  protectEntities,
+  restoreEntities,
+  translateTextWithProtection,
+  type TranslationProvider,
+} from "../translator";
+
+describe("Pluggable TranslationProvider with entity protection and offline fallback", () => {
+  it("translates standard headers and clauses offline without external calls", async () => {
+    const input = [
+      "नेपाल सरकार · गृह मन्त्रालय",
+      "जिल्ला प्रशासन कार्यालय",
+      "नेपाली नागरिकताको प्रमाणपत्र",
+      "नेपाल नागरिकता ऐन, २०६३ बमोजिम यो प्रमाणपत्र जारी गरिएको छ।",
+    ].join("\n");
+
+    const res = await translateTextWithProtection(input, defaultOfflineTranslator);
+    expect(res.providerId).toBe("offline-glossary");
+    expect(res.usedFallback).toBe(false);
+    expect(res.text).toContain("Government of Nepal");
+    expect(res.text).toContain("Ministry of Home Affairs");
+    expect(res.text).toContain("District Administration Office");
+    expect(res.text).toContain("Nepali Citizenship Certificate");
+    expect(res.text).toContain("pursuant to the Nepal Citizenship Act, 2063 (2006)");
+    expect(res.text).toContain("this certificate has been issued.");
+  });
+
+  it("protects snapped districts, local levels, person names, B.S. dates, and NPR amounts when calling an external provider", async () => {
+    const receivedInputs: string[] = [];
+    const mockProvider: TranslationProvider = {
+      id: "mock-neural",
+      name: "Mock Neural Translator",
+      isOffline: false,
+      translate: vi.fn(async (maskedText: string) => {
+        receivedInputs.push(maskedText);
+        // Simulate a neural translator translating surrounding Nepali prose while
+        // slightly altering placeholder casing/spacing to test resilient restoration.
+        return maskedText
+          .replace("निवासी", "residing in")
+          .replace("ले मिति", "paid on")
+          .replace("मा कर बापत", "for tax the sum of")
+          .replace("बुझाएको प्रमाणित गरिन्छ।", "is hereby certified.")
+          .replace("__ENT_0__", "__ent_0__")
+          .replace("__ENT_1__", "__ ENT_1 __");
+      }),
+    };
+
+    const clause =
+      "बूढानीलकण्ठ नगरपालिका, काठमाडौं निवासी आभास बस्नेत ले मिति २०८१-०९-१५ मा कर बापत रु. ४,८५० बुझाएको प्रमाणित गरिन्छ।";
+
+    const res = await translateTextWithProtection(clause, mockProvider, {
+      entities: [
+        { source: "बूढानीलकण्ठ नगरपालिका", replacement: "Budhanilkantha Municipality", kind: "local_level" },
+        { source: "काठमाडौं", replacement: "Kathmandu", kind: "district" },
+        { source: "आभास बस्नेत", replacement: "Aavash Basnet", kind: "person" },
+      ],
+    });
+
+    expect(res.providerId).toBe("mock-neural");
+    expect(res.usedFallback).toBe(false);
+
+    // Ensure raw snapped entities, B.S. date, and NPR amount were masked before leaving the browser
+    expect(receivedInputs).toHaveLength(1);
+    expect(receivedInputs[0]).not.toContain("बूढानीलकण्ठ");
+    expect(receivedInputs[0]).not.toContain("आभास बस्नेत");
+    expect(receivedInputs[0]).not.toContain("२०८१-०९-१५");
+    expect(receivedInputs[0]).not.toContain("४,८५०");
+
+    // Ensure all protected entities were restored verbatim in the translated output
+    expect(res.text).toContain("Budhanilkantha Municipality");
+    expect(res.text).toContain("Kathmandu");
+    expect(res.text).toContain("Aavash Basnet");
+    expect(res.text).toContain("2081-09-15 B.S. (December 30, 2024 A.D.)");
+    expect(res.text).toContain("NPR 4,850");
+    expect(res.text).toContain("residing in");
+    expect(res.text).toContain("is hereby certified.");
+  });
+
+  it("falls back cleanly to the offline glossary when an external provider fails", async () => {
+    const failingProvider: TranslationProvider = {
+      id: "failing-http",
+      name: "Failing Endpoint",
+      isOffline: false,
+      translate: vi.fn(async () => {
+        throw new Error("Network timeout");
+      }),
+    };
+
+    const input = "जिल्ला प्रशासन कार्यालय, काठमाडौं — यो प्रमाणपत्र जारी गरिएको छ।";
+    const res = await translateTextWithProtection(input, failingProvider, {
+      entities: [{ source: "काठमाडौं", replacement: "Kathmandu", kind: "district" }],
+    });
+
+    expect(res.usedFallback).toBe(true);
+    expect(res.providerId).toBe("offline-glossary");
+    expect(res.error).toContain("Network timeout");
+    expect(res.text).toContain("District Administration Office");
+    expect(res.text).toContain("Kathmandu");
+    expect(res.text).toContain("this certificate has been issued.");
+  });
+
+  it("collects snapped entities from parsed document fields for automatic locking", () => {
+    const sample = getDemoSample("tax_receipt");
+    const entities = collectEntitiesFromFields(sample.fields);
+
+    expect(entities.some((e) => e.kind === "district" && e.replacement === "Jhapa")).toBe(true);
+    expect(entities.some((e) => e.kind === "local_level" && e.replacement === "Gauradaha Municipality")).toBe(true);
+    expect(entities.some((e) => e.kind === "person" && e.replacement === "Ramesh Adhikari")).toBe(true);
+    expect(entities.some((e) => e.kind === "amount" && e.replacement === "NPR 4850")).toBe(true);
+
+    const { maskedText, spans } = protectEntities("गौरादह नगरपालिका, झापा", entities);
+    expect(maskedText).toContain("__ENT_");
+    expect(restoreEntities(maskedText, spans)).toBe("Gauradaha Municipality, Jhapa");
+  });
+});

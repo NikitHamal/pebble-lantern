@@ -10,6 +10,8 @@ export interface ExportJsonInput {
   fields: ExtractedField[];
   tables: TableResult[];
   lines: LineResult[];
+  translationProvider?: string;
+  translatedText?: string;
 }
 
 export interface ExportJsonPayload {
@@ -17,7 +19,9 @@ export interface ExportJsonPayload {
   page: number;
   pageCount: number;
   documentType: DocType;
+  translationProvider?: string;
   fields: Record<string, { nepali: string; english: string }>;
+  translatedText?: string;
   tables: Array<{
     box: TableResult["box"];
     rows: number;
@@ -41,14 +45,15 @@ export interface ExportJsonPayload {
   }>;
 }
 
-/** Formats extracted fields, detected tables, and raw OCR lines into clean GitHub-Flavored Markdown. */
+/** Formats extracted fields, translated text, detected tables, and raw OCR lines into clean GitHub-Flavored Markdown. */
 export function buildMarkdown(
   docName: string,
   pageNum: number,
   docType: DocType,
   fields: ExtractedField[],
   lines: LineResult[],
-  tables: TableResult[] = []
+  tables: TableResult[] = [],
+  translatedText = ""
 ): string {
   const filled = fields.filter((f) => f.english.trim() || f.nepali.trim());
   const tableRows = filled
@@ -72,6 +77,10 @@ export function buildMarkdown(
     tableRows || "| — | — | — |",
   ];
 
+  if (translatedText.trim()) {
+    sections.push("", "## Translated Text", "", translatedText.trim());
+  }
+
   const renderedTables = tables
     .map((t) => (t.markdown && t.markdown.trim() ? t.markdown.trim() : toMarkdownTable(t.grid)))
     .filter(Boolean);
@@ -90,9 +99,13 @@ export function buildExportPayload(input: ExportJsonInput): ExportJsonPayload {
     page: input.page,
     pageCount: input.pageCount,
     documentType: input.documentType,
+    ...(input.translationProvider !== undefined
+      ? { translationProvider: input.translationProvider }
+      : {}),
     fields: Object.fromEntries(
       input.fields.map((f) => [f.key, { nepali: f.nepali, english: f.english }])
     ),
+    ...(input.translatedText !== undefined ? { translatedText: input.translatedText } : {}),
     tables: input.tables.map((t) => ({
       box: t.box,
       rows: t.rows,
