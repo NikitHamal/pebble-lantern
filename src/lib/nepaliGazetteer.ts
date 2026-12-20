@@ -15,13 +15,22 @@ import {
   type LocalLevelType,
 } from "./nepalLocalLevels";
 
+import {
+  NEPAL_DISTRICTS,
+  type DistrictEntry,
+  type NepalRegion,
+} from "./nepalDistricts";
+
 export {
   HISTORICAL_VDC_ALIASES,
   LOCAL_LEVEL_TYPE_LABELS,
+  NEPAL_DISTRICTS,
   NEPAL_LOCAL_LEVELS,
+  type DistrictEntry,
   type HistoricalVdcAlias,
   type LocalLevelEntry,
   type LocalLevelType,
+  type NepalRegion,
 };
 
 export interface SnapResult {
@@ -30,16 +39,6 @@ export interface SnapResult {
   english: string;
   snapped: boolean;
   meta?: string;
-}
-
-export type NepalRegion = "hill" | "terai";
-
-export interface DistrictEntry {
-  ne: string;
-  en: string;
-  province: string;
-  region: NepalRegion;
-  aliases?: string[];
 }
 
 export type PalikaTier = "MC" | "SMC" | "M" | "RM";
@@ -59,97 +58,12 @@ export const PALIKA_TIER_SUFFIX: Record<PalikaTier, { ne: string; en: string }> 
   RM: { ne: " गाउँपालिका", en: " Rural Municipality" },
 };
 
-export const NEPAL_DISTRICTS: DistrictEntry[] = [
-  // Koshi Province
-  { ne: "ताप्लेजुङ", en: "Taplejung", province: "Koshi", region: "hill", aliases: ["ताप्लेजुङ्ग"] },
-  { ne: "पाँचथर", en: "Panchthar", province: "Koshi", region: "hill" },
-  { ne: "इलाम", en: "Ilam", province: "Koshi", region: "hill", aliases: ["ईलाम"] },
-  { ne: "झापा", en: "Jhapa", province: "Koshi", region: "terai" },
-  { ne: "मोरङ", en: "Morang", province: "Koshi", region: "terai", aliases: ["मोरङ्ग"] },
-  { ne: "सुनसरी", en: "Sunsari", province: "Koshi", region: "terai" },
-  { ne: "धनकुटा", en: "Dhankuta", province: "Koshi", region: "hill" },
-  { ne: "तेह्रथुम", en: "Terhathum", province: "Koshi", region: "hill", aliases: ["तेह्रथुम्"] },
-  { ne: "संखुवासभा", en: "Sankhuwasabha", province: "Koshi", region: "hill", aliases: ["सङ्खुवासभा"] },
-  { ne: "भोजपुर", en: "Bhojpur", province: "Koshi", region: "hill" },
-  { ne: "सोलुखुम्बु", en: "Solukhumbu", province: "Koshi", region: "hill" },
-  { ne: "ओखलढुङ्गा", en: "Okhaldhunga", province: "Koshi", region: "hill", aliases: ["ओखलढुंगा"] },
-  { ne: "खोटाङ", en: "Khotang", province: "Koshi", region: "hill", aliases: ["खोटाङ्ग"] },
-  { ne: "उदयपुर", en: "Udayapur", province: "Koshi", region: "hill" },
-  // Madhesh Province
-  { ne: "सप्तरी", en: "Saptari", province: "Madhesh", region: "terai" },
-  { ne: "सिराहा", en: "Siraha", province: "Madhesh", region: "terai", aliases: ["सिरहा"] },
-  { ne: "धनुषा", en: "Dhanusha", province: "Madhesh", region: "terai", aliases: ["धनुसा"] },
-  { ne: "महोत्तरी", en: "Mahottari", province: "Madhesh", region: "terai" },
-  { ne: "सर्लाही", en: "Sarlahi", province: "Madhesh", region: "terai" },
-  { ne: "रौतहट", en: "Rautahat", province: "Madhesh", region: "terai" },
-  { ne: "बारा", en: "Bara", province: "Madhesh", region: "terai" },
-  { ne: "पर्सा", en: "Parsa", province: "Madhesh", region: "terai" },
-  // Bagmati Province
-  { ne: "दोलखा", en: "Dolakha", province: "Bagmati", region: "hill" },
-  { ne: "सिन्धुपाल्चोक", en: "Sindhupalchok", province: "Bagmati", region: "hill", aliases: ["सिन्धुपाल्चौक"] },
-  { ne: "रसुवा", en: "Rasuwa", province: "Bagmati", region: "hill" },
-  { ne: "धादिङ", en: "Dhading", province: "Bagmati", region: "hill", aliases: ["धादिङ्ग"] },
-  { ne: "नुवाकोट", en: "Nuwakot", province: "Bagmati", region: "hill" },
-  { ne: "काठमाडौं", en: "Kathmandu", province: "Bagmati", region: "hill", aliases: ["काठमाण्डौ", "काठमाण्डौं", "काठमाडौ", "काठमान्डौ"] },
-  { ne: "भक्तपुर", en: "Bhaktapur", province: "Bagmati", region: "hill" },
-  { ne: "ललितपुर", en: "Lalitpur", province: "Bagmati", region: "hill" },
-  { ne: "काभ्रेपलाञ्चोक", en: "Kavrepalanchok", province: "Bagmati", region: "hill", aliases: ["काभ्रे", "काभ्रेपलांचोक"] },
-  { ne: "रामेछाप", en: "Ramechhap", province: "Bagmati", region: "hill" },
-  { ne: "सिन्धुली", en: "Sindhuli", province: "Bagmati", region: "hill" },
-  { ne: "मकवानपुर", en: "Makwanpur", province: "Bagmati", region: "hill" },
-  { ne: "चितवन", en: "Chitwan", province: "Bagmati", region: "terai", aliases: ["चितौन"] },
-  // Gandaki Province
-  { ne: "गोरखा", en: "Gorkha", province: "Gandaki", region: "hill" },
-  { ne: "मनाङ", en: "Manang", province: "Gandaki", region: "hill" },
-  { ne: "मुस्ताङ", en: "Mustang", province: "Gandaki", region: "hill" },
-  { ne: "म्याग्दी", en: "Myagdi", province: "Gandaki", region: "hill" },
-  { ne: "कास्की", en: "Kaski", province: "Gandaki", region: "hill" },
-  { ne: "लमजुङ", en: "Lamjung", province: "Gandaki", region: "hill", aliases: ["लमजुङ्ग"] },
-  { ne: "तनहुँ", en: "Tanahun", province: "Gandaki", region: "hill", aliases: ["तनहु"] },
-  { ne: "नवलपुर", en: "Nawalpur", province: "Gandaki", region: "terai", aliases: ["नवलपरासी पूर्व"] },
-  { ne: "स्याङ्जा", en: "Syangja", province: "Gandaki", region: "hill", aliases: ["स्यांजा"] },
-  { ne: "पर्वत", en: "Parbat", province: "Gandaki", region: "hill" },
-  { ne: "बागलुङ", en: "Baglung", province: "Gandaki", region: "hill", aliases: ["वागलुङ", "बाग्लुङ"] },
-  // Lumbini Province
-  { ne: "रुकुम पूर्व", en: "Eastern Rukum", province: "Lumbini", region: "hill", aliases: ["रुकुम", "पूर्वी रुकुम", "पूर्वी रूकुम", "रूकुम पूर्व"] },
-  { ne: "रोल्पा", en: "Rolpa", province: "Lumbini", region: "hill" },
-  { ne: "प्यूठान", en: "Pyuthan", province: "Lumbini", region: "hill", aliases: ["प्युठान"] },
-  { ne: "गुल्मी", en: "Gulmi", province: "Lumbini", region: "hill" },
-  { ne: "अर्घाखाँची", en: "Arghakhanchi", province: "Lumbini", region: "hill" },
-  { ne: "पाल्पा", en: "Palpa", province: "Lumbini", region: "hill" },
-  { ne: "नवलपरासी", en: "Nawalparasi", province: "Lumbini", region: "terai", aliases: ["नवलपरासी पश्चिम", "परासी"] },
-  { ne: "रूपन्देही", en: "Rupandehi", province: "Lumbini", region: "terai", aliases: ["रुपन्देही"] },
-  { ne: "कपिलवस्तु", en: "Kapilvastu", province: "Lumbini", region: "terai" },
-  { ne: "दाङ", en: "Dang", province: "Lumbini", region: "terai", aliases: ["दाङ्ग"] },
-  { ne: "बाँके", en: "Banke", province: "Lumbini", region: "terai", aliases: ["बांके"] },
-  { ne: "बर्दिया", en: "Bardiya", province: "Lumbini", region: "terai" },
-  // Karnali Province
-  { ne: "डोल्पा", en: "Dolpa", province: "Karnali", region: "hill" },
-  { ne: "मुगु", en: "Mugu", province: "Karnali", region: "hill" },
-  { ne: "हुम्ला", en: "Humla", province: "Karnali", region: "hill" },
-  { ne: "जुम्ला", en: "Jumla", province: "Karnali", region: "hill" },
-  { ne: "कालिकोट", en: "Kalikot", province: "Karnali", region: "hill" },
-  { ne: "दैलेख", en: "Dailekh", province: "Karnali", region: "hill" },
-  { ne: "जाजरकोट", en: "Jajarkot", province: "Karnali", region: "hill" },
-  { ne: "रुकुम पश्चिम", en: "Western Rukum", province: "Karnali", region: "hill", aliases: ["पश्चिम रुकुम", "पश्चिमी रुकुम", "रूकुम पश्चिम"] },
-  { ne: "सल्यान", en: "Salyan", province: "Karnali", region: "hill" },
-  { ne: "सुर्खेत", en: "Surkhet", province: "Karnali", region: "hill" },
-  // Sudurpashchim Province
-  { ne: "बाजुरा", en: "Bajura", province: "Sudurpashchim", region: "hill" },
-  { ne: "बझाङ", en: "Bajhang", province: "Sudurpashchim", region: "hill" },
-  { ne: "दार्चुला", en: "Darchula", province: "Sudurpashchim", region: "hill" },
-  { ne: "बैतडी", en: "Baitadi", province: "Sudurpashchim", region: "hill" },
-  { ne: "डडेल्धुरा", en: "Dadeldhura", province: "Sudurpashchim", region: "hill" },
-  { ne: "डोटी", en: "Doti", province: "Sudurpashchim", region: "hill" },
-  { ne: "अछाम", en: "Achham", province: "Sudurpashchim", region: "hill" },
-  { ne: "कैलाली", en: "Kailali", province: "Sudurpashchim", region: "terai" },
-  { ne: "कञ्चनपुर", en: "Kanchanpur", province: "Sudurpashchim", region: "terai", aliases: ["कंचनपुर"] },
-];
-
 export const NEPAL_PALIKAS: readonly PalikaEntry[] = rawPalikas as PalikaEntry[];
 
-/** Complete map of all 753 official Nepali local levels + spelling variants + historical VDC aliases. */
-export const NEPAL_MUNICIPALITIES: Record<string, string> = (() => {
+let nepalMunicipalitiesCache: Record<string, string> | null = null;
+
+function getNepalMunicipalities(): Record<string, string> {
+  if (nepalMunicipalitiesCache) return nepalMunicipalitiesCache;
   const map: Record<string, string> = {};
   for (const p of NEPAL_PALIKAS) {
     if (!map[p.ne]) map[p.ne] = p.en;
@@ -167,12 +81,36 @@ export const NEPAL_MUNICIPALITIES: Record<string, string> = (() => {
       }
     }
   }
+  nepalMunicipalitiesCache = map;
   return map;
-})();
+}
 
-const DISTRICT_BY_EN = new Map<string, DistrictEntry>(
-  NEPAL_DISTRICTS.map((d) => [d.en.toLowerCase(), d])
-);
+/** Complete map of all 753 official Nepali local levels + spelling variants + historical VDC aliases (lazily built on first access). */
+export const NEPAL_MUNICIPALITIES: Record<string, string> = new Proxy({} as Record<string, string>, {
+  get(_target, prop, receiver) {
+    return Reflect.get(getNepalMunicipalities(), prop, receiver);
+  },
+  has(_target, prop) {
+    return Reflect.has(getNepalMunicipalities(), prop);
+  },
+  ownKeys() {
+    return Reflect.ownKeys(getNepalMunicipalities());
+  },
+  getOwnPropertyDescriptor(_target, prop) {
+    return Reflect.getOwnPropertyDescriptor(getNepalMunicipalities(), prop);
+  },
+});
+
+let districtByEnCache: Map<string, DistrictEntry> | null = null;
+
+function getDistrictByEn(): Map<string, DistrictEntry> {
+  if (!districtByEnCache) {
+    districtByEnCache = new Map<string, DistrictEntry>(
+      NEPAL_DISTRICTS.map((d) => [d.en.toLowerCase(), d])
+    );
+  }
+  return districtByEnCache;
+}
 
 function normDevaKey(s: string): string {
   return s
@@ -193,75 +131,100 @@ function normEnKey(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
-const PALIKA_BY_NORM_NE = new Map<string, PalikaEntry[]>();
-const PALIKA_BY_NORM_EN = new Map<string, PalikaEntry[]>();
-const PALIKAS_BY_DISTRICT = new Map<string, PalikaEntry[]>();
-const VDC_BY_NORM_NE = new Map<string, HistoricalVdcAlias[]>();
-const VDC_BY_NORM_EN = new Map<string, HistoricalVdcAlias[]>();
-const VDCS_BY_DISTRICT = new Map<string, HistoricalVdcAlias[]>();
-
-for (const p of NEPAL_PALIKAS) {
-  const addNe = (key: string) => {
-    const k = normDevaKey(key);
-    let arr = PALIKA_BY_NORM_NE.get(k);
-    if (!arr) {
-      arr = [];
-      PALIKA_BY_NORM_NE.set(k, arr);
-    }
-    if (!arr.includes(p)) arr.push(p);
-  };
-  addNe(p.ne);
-  if (p.aliases) {
-    for (const a of p.aliases) addNe(a);
-  }
-
-  const enK = normEnKey(p.en);
-  let enArr = PALIKA_BY_NORM_EN.get(enK);
-  if (!enArr) {
-    enArr = [];
-    PALIKA_BY_NORM_EN.set(enK, enArr);
-  }
-  if (!enArr.includes(p)) enArr.push(p);
-
-  const distK = p.district.toLowerCase();
-  let distArr = PALIKAS_BY_DISTRICT.get(distK);
-  if (!distArr) {
-    distArr = [];
-    PALIKAS_BY_DISTRICT.set(distK, distArr);
-  }
-  distArr.push(p);
+interface PalikaLookupIndexes {
+  palikaByNormNe: Map<string, PalikaEntry[]>;
+  palikaByNormEn: Map<string, PalikaEntry[]>;
+  palikasByDistrict: Map<string, PalikaEntry[]>;
+  vdcByNormNe: Map<string, HistoricalVdcAlias[]>;
+  vdcByNormEn: Map<string, HistoricalVdcAlias[]>;
+  vdcsByDistrict: Map<string, HistoricalVdcAlias[]>;
 }
 
-for (const vdc of HISTORICAL_VDC_ALIASES) {
-  const addVdcNe = (key: string) => {
-    const k = normDevaKey(key);
-    let arr = VDC_BY_NORM_NE.get(k);
-    if (!arr) {
-      arr = [];
-      VDC_BY_NORM_NE.set(k, arr);
+let palikaIndexesCache: PalikaLookupIndexes | null = null;
+
+function getPalikaIndexes(): PalikaLookupIndexes {
+  if (palikaIndexesCache) return palikaIndexesCache;
+
+  const palikaByNormNe = new Map<string, PalikaEntry[]>();
+  const palikaByNormEn = new Map<string, PalikaEntry[]>();
+  const palikasByDistrict = new Map<string, PalikaEntry[]>();
+  const vdcByNormNe = new Map<string, HistoricalVdcAlias[]>();
+  const vdcByNormEn = new Map<string, HistoricalVdcAlias[]>();
+  const vdcsByDistrict = new Map<string, HistoricalVdcAlias[]>();
+
+  for (const p of NEPAL_PALIKAS) {
+    const addNe = (key: string) => {
+      const k = normDevaKey(key);
+      let arr = palikaByNormNe.get(k);
+      if (!arr) {
+        arr = [];
+        palikaByNormNe.set(k, arr);
+      }
+      if (!arr.includes(p)) arr.push(p);
+    };
+    addNe(p.ne);
+    if (p.aliases) {
+      for (const a of p.aliases) addNe(a);
     }
-    if (!arr.includes(vdc)) arr.push(vdc);
+
+    const enK = normEnKey(p.en);
+    let enArr = palikaByNormEn.get(enK);
+    if (!enArr) {
+      enArr = [];
+      palikaByNormEn.set(enK, enArr);
+    }
+    if (!enArr.includes(p)) enArr.push(p);
+
+    const distK = p.district.toLowerCase();
+    let distArr = palikasByDistrict.get(distK);
+    if (!distArr) {
+      distArr = [];
+      palikasByDistrict.set(distK, distArr);
+    }
+    distArr.push(p);
+  }
+
+  for (const vdc of HISTORICAL_VDC_ALIASES) {
+    const addVdcNe = (key: string) => {
+      const k = normDevaKey(key);
+      let arr = vdcByNormNe.get(k);
+      if (!arr) {
+        arr = [];
+        vdcByNormNe.set(k, arr);
+      }
+      if (!arr.includes(vdc)) arr.push(vdc);
+    };
+    addVdcNe(vdc.ne);
+    if (vdc.aliases) {
+      for (const a of vdc.aliases) addVdcNe(a);
+    }
+
+    const enK = normEnKey(vdc.en);
+    let enArr = vdcByNormEn.get(enK);
+    if (!enArr) {
+      enArr = [];
+      vdcByNormEn.set(enK, enArr);
+    }
+    if (!enArr.includes(vdc)) enArr.push(vdc);
+
+    const distK = vdc.district.toLowerCase();
+    let distArr = vdcsByDistrict.get(distK);
+    if (!distArr) {
+      distArr = [];
+      vdcsByDistrict.set(distK, distArr);
+    }
+    distArr.push(vdc);
+  }
+
+  palikaIndexesCache = {
+    palikaByNormNe,
+    palikaByNormEn,
+    palikasByDistrict,
+    vdcByNormNe,
+    vdcByNormEn,
+    vdcsByDistrict,
   };
-  addVdcNe(vdc.ne);
-  if (vdc.aliases) {
-    for (const a of vdc.aliases) addVdcNe(a);
-  }
-
-  const enK = normEnKey(vdc.en);
-  let enArr = VDC_BY_NORM_EN.get(enK);
-  if (!enArr) {
-    enArr = [];
-    VDC_BY_NORM_EN.set(enK, enArr);
-  }
-  if (!enArr.includes(vdc)) enArr.push(vdc);
-
-  const distK = vdc.district.toLowerCase();
-  let distArr = VDCS_BY_DISTRICT.get(distK);
-  if (!distArr) {
-    distArr = [];
-    VDCS_BY_DISTRICT.set(distK, distArr);
-  }
-  distArr.push(vdc);
+  return palikaIndexesCache;
 }
 
 export const NEPAL_CASTES: Record<string, string> = {
@@ -450,31 +413,52 @@ interface IndexedNameEntry {
   norm: string;
 }
 
-const INDEXED_DISTRICTS: IndexedDistrict[] = NEPAL_DISTRICTS.map((entry) => ({
-  entry,
-  enLower: entry.en.toLowerCase(),
-  candidates: [entry.ne, ...(entry.aliases || [])].map((raw) => ({
-    raw,
-    norm: normalizeDeva(raw),
-  })),
-}));
-
-const INDEXED_CASTES: IndexedNameEntry[] = Object.entries(NEPAL_CASTES).map(
-  ([ne, en]) => ({ ne, en, norm: normalizeDeva(ne) }),
-);
-
-const PALIKA_LENGTH_BUCKETS = new Map<number, Array<{ norm: string; entry: PalikaEntry }>>();
-for (const p of NEPAL_PALIKAS) {
-  const names = p.aliases ? [p.ne, ...p.aliases] : [p.ne];
-  for (const name of names) {
-    const norm = normalizeDeva(name);
-    let bucket = PALIKA_LENGTH_BUCKETS.get(norm.length);
-    if (!bucket) {
-      bucket = [];
-      PALIKA_LENGTH_BUCKETS.set(norm.length, bucket);
-    }
-    bucket.push({ norm, entry: p });
+let indexedDistrictsCache: IndexedDistrict[] | null = null;
+function getIndexedDistricts(): IndexedDistrict[] {
+  if (!indexedDistrictsCache) {
+    indexedDistrictsCache = NEPAL_DISTRICTS.map((entry) => ({
+      entry,
+      enLower: entry.en.toLowerCase(),
+      candidates: [entry.ne, ...(entry.aliases || [])].map((raw) => ({
+        raw,
+        norm: normalizeDeva(raw),
+      })),
+    }));
   }
+  return indexedDistrictsCache;
+}
+
+let indexedCastesCache: IndexedNameEntry[] | null = null;
+function getIndexedCastes(): IndexedNameEntry[] {
+  if (!indexedCastesCache) {
+    indexedCastesCache = Object.entries(NEPAL_CASTES).map(([ne, en]) => ({
+      ne,
+      en,
+      norm: normalizeDeva(ne),
+    }));
+  }
+  return indexedCastesCache;
+}
+
+let palikaLengthBucketsCache: Map<number, Array<{ norm: string; entry: PalikaEntry }>> | null = null;
+function getPalikaLengthBuckets(): Map<number, Array<{ norm: string; entry: PalikaEntry }>> {
+  if (!palikaLengthBucketsCache) {
+    const buckets = new Map<number, Array<{ norm: string; entry: PalikaEntry }>>();
+    for (const p of NEPAL_PALIKAS) {
+      const names = p.aliases ? [p.ne, ...p.aliases] : [p.ne];
+      for (const name of names) {
+        const norm = normalizeDeva(name);
+        let bucket = buckets.get(norm.length);
+        if (!bucket) {
+          bucket = [];
+          buckets.set(norm.length, bucket);
+        }
+        bucket.push({ norm, entry: p });
+      }
+    }
+    palikaLengthBucketsCache = buckets;
+  }
+  return palikaLengthBucketsCache;
 }
 
 let dpBuf = new Int32Array(64);
@@ -659,8 +643,10 @@ export function snapDistrict(raw: string): SnapResult {
   if (!clean) return { original: raw, nepali: "", english: "", snapped: false };
   const cleanLower = clean.toLowerCase();
 
+  const indexedDistricts = getIndexedDistricts();
+
   // Pass 1: Exact match across all 77 districts (Nepali canonical, aliases, or English)
-  for (const d of INDEXED_DISTRICTS) {
+  for (const d of indexedDistricts) {
     if (clean === d.entry.ne) {
       return {
         original: raw,
@@ -693,7 +679,7 @@ export function snapDistrict(raw: string): SnapResult {
   // Pass 2: Longest substring match across all 77 districts
   let bestSub: DistrictEntry | null = null;
   let bestSubLen = 0;
-  for (const d of INDEXED_DISTRICTS) {
+  for (const d of indexedDistricts) {
     for (const c of d.candidates) {
       if (clean.includes(c.raw) && c.raw.length > bestSubLen) {
         bestSub = d.entry;
@@ -720,7 +706,7 @@ export function snapDistrict(raw: string): SnapResult {
   const threshold = clean.length <= 4 ? 1 : 2;
   let best: DistrictEntry | null = null;
   let bestD = threshold + 1;
-  for (const d of INDEXED_DISTRICTS) {
+  for (const d of indexedDistricts) {
     for (const c of d.candidates) {
       if (bestD > 0) {
         const dist = devaDistance(cleanNorm, c.norm, bestD - 1);
@@ -849,12 +835,19 @@ export function snapMunicipality(raw: string, districtHint?: string): SnapResult
   });
 
   // Step 1: O(1) normalized hash-map lookup (Nepali & English) across official 753 Palikas
+  const {
+    palikaByNormNe,
+    palikaByNormEn,
+    palikasByDistrict,
+    vdcByNormNe,
+    vdcByNormEn,
+  } = getPalikaIndexes();
   const normNe = normDevaKey(base);
-  const exactNe = PALIKA_BY_NORM_NE.get(normNe);
+  const exactNe = palikaByNormNe.get(normNe);
   if (exactNe && exactNe.length > 0) {
     const hasInDist = districtEn && exactNe.some((p) => p.district === districtEn);
     if (!hasInDist && districtEn) {
-      const distPool = PALIKAS_BY_DISTRICT.get(districtEn.toLowerCase());
+      const distPool = palikasByDistrict.get(districtEn.toLowerCase());
       if (distPool && distPool.length > 0) {
         const baseNormQuick = normalizeDeva(base);
         let bestInDist: PalikaEntry | null = null;
@@ -881,7 +874,7 @@ export function snapMunicipality(raw: string, districtHint?: string): SnapResult
   }
 
   // Historical VDC exact Nepali lookup
-  const exactVdcNe = VDC_BY_NORM_NE.get(normNe);
+  const exactVdcNe = vdcByNormNe.get(normNe);
   if (exactVdcNe && exactVdcNe.length > 0) {
     const chosen = pickBestVdc(exactVdcNe);
     return formatVdc(chosen, base !== chosen.ne);
@@ -889,13 +882,13 @@ export function snapMunicipality(raw: string, districtHint?: string): SnapResult
 
   if (/^[A-Za-z0-9\s\-'.]+$/.test(base)) {
     const enK = normEnKey(base);
-    const exactEn = PALIKA_BY_NORM_EN.get(enK);
+    const exactEn = palikaByNormEn.get(enK);
     if (exactEn && exactEn.length > 0) {
       const chosen = pickBest(exactEn);
       const tierMismatch = !isVdc && explicitTier !== undefined && explicitTier !== chosen.tier;
       return formatEntry(chosen, base.toLowerCase() !== chosen.en.toLowerCase() || tierMismatch);
     }
-    const exactVdcEn = VDC_BY_NORM_EN.get(enK);
+    const exactVdcEn = vdcByNormEn.get(enK);
     if (exactVdcEn && exactVdcEn.length > 0) {
       const chosen = pickBestVdc(exactVdcEn);
       return formatVdc(chosen, base.toLowerCase() !== chosen.en.toLowerCase());
@@ -924,7 +917,7 @@ export function snapMunicipality(raw: string, districtHint?: string): SnapResult
   };
 
   if (districtEn) {
-    const distPool = PALIKAS_BY_DISTRICT.get(districtEn.toLowerCase());
+    const distPool = palikasByDistrict.get(districtEn.toLowerCase());
     if (distPool && distPool.length > 0) {
       const localRes = searchPool(distPool);
       if (localRes.entry && localRes.dist <= threshold) {
@@ -937,8 +930,9 @@ export function snapMunicipality(raw: string, districtHint?: string): SnapResult
   let bestGlobalD = threshold + 1;
   const minLen = Math.max(1, baseNorm.length - threshold);
   const maxLen = baseNorm.length + threshold;
+  const palikaLengthBuckets = getPalikaLengthBuckets();
   for (let len = minLen; len <= maxLen; len++) {
-    const bucket = PALIKA_LENGTH_BUCKETS.get(len);
+    const bucket = palikaLengthBuckets.get(len);
     if (!bucket) continue;
     for (const { norm, entry } of bucket) {
       const maxDist = Math.min(bestGlobalD, threshold);
@@ -993,7 +987,7 @@ export function snapPersonName(raw: string): SnapResult {
       let bestNe = "";
       let bestEn = "";
       let bestD = threshold + 1;
-      for (const c of INDEXED_CASTES) {
+      for (const c of getIndexedCastes()) {
         const d = devaDistance(partNorm, c.norm, bestD - 1);
         if (d < bestD) {
           bestD = d;
@@ -1466,13 +1460,13 @@ function isTeraiAreaContext(context?: NepalAreaContext): boolean {
     if (low === "hill") return false;
     const dist = snapDistrict(context);
     if (!dist.meta) return false;
-    return DISTRICT_BY_EN.get(dist.english.toLowerCase())?.region === "terai";
+    return getDistrictByEn().get(dist.english.toLowerCase())?.region === "terai";
   }
   if (context.region) return context.region === "terai";
   if (context.district) {
     const dist = snapDistrict(context.district);
     if (!dist.meta) return false;
-    return DISTRICT_BY_EN.get(dist.english.toLowerCase())?.region === "terai";
+    return getDistrictByEn().get(dist.english.toLowerCase())?.region === "terai";
   }
   return false;
 }

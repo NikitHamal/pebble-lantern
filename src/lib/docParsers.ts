@@ -16,30 +16,14 @@ import {
 } from "./nepaliGazetteer";
 import { normalizeFieldValue } from "./fieldNormalizer";
 
-export type DocType = "citizenship" | "lalpurja" | "tax_receipt" | "tax_clearance";
+import {
+  DOC_META,
+  createEmptyFields,
+  type DocType,
+  type ExtractedField,
+} from "./docMeta";
 
-export interface ExtractedField {
-  key: string;
-  label: string;
-  labelNe: string;
-  nepali: string;
-  english: string;
-  snapped?: boolean;
-  rawOcr?: string;
-  initialRawOcr?: string;
-  sourceBox?: Box;
-  sourceRecognitionBox?: Box;
-  sourceConfidence?: number;
-  sourceRawConfidence?: number;
-  sourceUsedPadTta?: boolean;
-  sourceLineText?: string;
-  sourcePrefixStripped?: boolean;
-  sourceSuffixStripped?: boolean;
-  userEdited?: boolean;
-  englishUserEdited?: boolean;
-  badge?: string;
-  group: "identity" | "address" | "family" | "property" | "financial" | "office";
-}
+export { DOC_META, createEmptyFields, type DocType, type ExtractedField };
 
 export interface MatchedValue {
   value: string;
@@ -57,61 +41,6 @@ export interface ParsedDocument {
   snappedCount: number;
   avgConfidence: number;
 }
-
-export const DOC_META: Record<
-  DocType,
-  {
-    id: DocType;
-    title: string;
-    titleNe: string;
-    short: string;
-    subtitle: string;
-    headerTop: string;
-    headerSub: string;
-    certTitle: string;
-  }
-> = {
-  citizenship: {
-    id: "citizenship",
-    title: "Citizenship Certificate",
-    titleNe: "नेपाली नागरिकताको प्रमाणपत्र",
-    short: "Citizenship",
-    subtitle: "77-District, 753-Palika & Caste auto-snap + B.S. → A.D. DOB (incl. handwritten months)",
-    headerTop: "GOVERNMENT OF NEPAL",
-    headerSub: "MINISTRY OF HOME AFFAIRS · DISTRICT ADMINISTRATION OFFICE",
-    certTitle: "NEPALI CITIZENSHIP CERTIFICATE",
-  },
-  lalpurja: {
-    id: "lalpurja",
-    title: "Land Ownership (Lalpurja)",
-    titleNe: "जग्गाधनी दर्ता प्रमाण पुर्जा",
-    short: "Lalpurja",
-    subtitle: "Kitta, Map Sheet, Ropani/Bigha → Sq.m & Land Revenue Office",
-    headerTop: "GOVERNMENT OF NEPAL",
-    headerSub: "MINISTRY OF LAND MANAGEMENT, COOPERATIVES AND POVERTY ALLEVIATION",
-    certTitle: "LAND OWNERSHIP REGISTRATION CERTIFICATE",
-  },
-  tax_receipt: {
-    id: "tax_receipt",
-    title: "Property / Land Tax Receipt",
-    titleNe: "सम्पत्ति / मालपोत कर रसिद",
-    short: "Tax Receipt",
-    subtitle: "Fiscal year, valuation, NPR → legal English words & receipt details",
-    headerTop: "LOCAL GOVERNMENT OF NEPAL",
-    headerSub: "OFFICE OF THE MUNICIPAL EXECUTIVE · REVENUE SECTION",
-    certTitle: "PROPERTY & LAND REVENUE TAX RECEIPT",
-  },
-  tax_clearance: {
-    id: "tax_clearance",
-    title: "Tax Clearance Certificate",
-    titleNe: "कर चुक्ता प्रमाणपत्र",
-    short: "Tax Clearance",
-    subtitle: "Ref/Dispatch No., PAN, fiscal year clearance & authority block",
-    headerTop: "GOVERNMENT OF NEPAL",
-    headerSub: "OFFICE OF THE MUNICIPAL / WARD / INLAND REVENUE AUTHORITY",
-    certTitle: "TAX CLEARANCE CERTIFICATE",
-  },
-};
 
 /** Auto-detect which of the 4 official document types the OCR lines belong to. */
 export function detectDocType(lines: LineResult[]): DocType {

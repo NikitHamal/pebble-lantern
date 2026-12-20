@@ -97,19 +97,8 @@ function getDateLocalContext(text: string, matchIndex: number, matchLength: numb
 }
 
 /** Validates that a user-configured external translation endpoint is a complete http(s) URL. */
-export function isValidHttpUrl(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  try {
-    const url = new URL(trimmed);
-    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
-    const host = url.hostname;
-    if (!host || host.endsWith(".")) return false;
-    return host === "localhost" || host.includes(".") || url.port.length > 0 || host.startsWith("[");
-  } catch {
-    return false;
-  }
-}
+import { collectEntitiesFromFields, isValidHttpUrl } from "./translationGate";
+export { collectEntitiesFromFields, isValidHttpUrl };
 
 /**
  * Automatically detects B.S. dates and NPR amounts in free-form text and combines them
@@ -184,47 +173,6 @@ export function restoreEntities(translatedText: string, spans: readonly LockedSp
   return out;
 }
 
-/** Collects snapped districts, local levels, person names, dates, and NPR amounts from extracted fields. */
-export function collectEntitiesFromFields(fields: readonly ExtractedField[]): ProtectedEntity[] {
-  const entities: ProtectedEntity[] = [];
-  const seen = new Set<string>();
-
-  const pushEntity = (source: string | undefined, replacement: string | undefined, kind: ProtectedEntityKind) => {
-    const s = source?.trim();
-    const r = replacement?.trim();
-    if (!s || !r || s.length < 2) return;
-    const key = `${s}=>${r}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    entities.push({ source: s, replacement: r, kind });
-  };
-
-  for (const f of fields) {
-    if (!f.english?.trim()) continue;
-    let kind: ProtectedEntityKind | null = null;
-    if (f.key === "district" || f.key === "birthDistrict") kind = "district";
-    else if (f.key === "municipality" || f.key === "birthMunicipality") kind = "local_level";
-    else if (
-      ["fullName", "fatherName", "motherName", "spouseName", "issuingOfficer", "ownerName", "taxpayerName", "applicantName"].includes(
-        f.key
-      )
-    ) {
-      kind = "person";
-    } else if (["dateOfBirth", "issueDate", "paymentDate"].includes(f.key)) {
-      kind = "date";
-    } else if (["totalPaid", "taxableIncome", "taxPaid"].includes(f.key)) {
-      kind = "amount";
-    }
-    if (!kind) continue;
-
-    pushEntity(f.nepali, f.english, kind);
-    if (f.rawOcr && f.rawOcr !== f.nepali) {
-      pushEntity(f.rawOcr, f.english, kind);
-    }
-  }
-
-  return entities;
-}
 
 /** Default 100% offline translator backed by the legal glossary and 753-level gazetteer. */
 export class OfflineGlossaryTranslator implements TranslationProvider {

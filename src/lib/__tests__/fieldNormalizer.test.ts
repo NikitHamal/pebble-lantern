@@ -2,12 +2,12 @@ import { describe, expect, it } from "vitest";
 import { getDemoSample, type ExtractedField } from "../docParsers";
 import {
   applyFieldNormalization,
+  buildNepaliEditUpdates,
   getDependentFieldPatches,
   getDistrictContextForField,
   normalizeFieldValue,
   toCleanEnglish,
 } from "../fieldNormalizer";
-import { buildNepaliEditUpdates } from "../../components/FieldEditor";
 
 function applyUpdates(fields: ExtractedField[], updates: ReturnType<typeof buildNepaliEditUpdates>): ExtractedField[] {
   return updates.reduce(

@@ -356,6 +356,70 @@ export function getDependentFieldPatches(
   return patches;
 }
 
+export type NepaliEditMode = "live" | "commit" | "revert";
+
+export interface FieldUpdateEntry {
+  key: string;
+  patch: Partial<ExtractedField>;
+}
+
+/**
+ * Computes the field updates to dispatch for a Nepali input edit, commit (blur/Enter), or revert.
+ * - "live": keeps raw `val` in `nepali` (preserving trailing spaces and partial prefixes) while
+ *   updating live `english`, `badge`, `derivedPatches`, and dependent district fields.
+ * - "commit": applies canonical trimmed/snapped `patch.nepali` and `patch.snapped` once editing ends.
+ * - "revert": restores raw OCR text with `snapped: false` and updates derived/dependent fields.
+ */
+export function buildNepaliEditUpdates(
+  fields: readonly ExtractedField[],
+  field: ExtractedField,
+  val: string,
+  mode: NepaliEditMode
+): FieldUpdateEntry[] {
+  const initialRawOcr = field.initialRawOcr ?? field.rawOcr ?? field.nepali;
+  const ctx = getDistrictContextForField(fields, field.key);
+  const { patch, derivedPatches } = normalizeFieldValue(field.key, val, ctx);
+  const updates: FieldUpdateEntry[] = [];
+
+  if (mode === "commit") {
+    const primaryChanged =
+      patch.nepali !== field.nepali ||
+      patch.english !== field.english ||
+      patch.snapped !== Boolean(field.snapped) ||
+      patch.badge !== field.badge;
+    if (primaryChanged) {
+      updates.push({
+        key: field.key,
+        patch: { ...patch, userEdited: true, ...(initialRawOcr ? { initialRawOcr } : {}) },
+      });
+    }
+  } else {
+    updates.push({
+      key: field.key,
+      patch: {
+        ...patch,
+        nepali: val,
+        snapped: false,
+        userEdited: true,
+        ...(initialRawOcr ? { initialRawOcr } : {}),
+      },
+    });
+  }
+
+  if (derivedPatches) {
+    for (const [derivedKey, derivedPatch] of Object.entries(derivedPatches)) {
+      updates.push({ key: derivedKey, patch: derivedPatch });
+    }
+  }
+
+  const dependentPatches = getDependentFieldPatches(fields, field.key, patch);
+  for (const [depKey, depPatch] of Object.entries(dependentPatches)) {
+    updates.push({ key: depKey, patch: depPatch });
+  }
+
+  return updates;
+}
+
 /**
  * Convenience helper that normalizes a field value and returns the updated `ExtractedField[]`
  * with the primary patch, derived patches (such as `amountWords`), and dependent district
