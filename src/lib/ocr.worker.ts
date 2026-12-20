@@ -707,6 +707,14 @@ export async function inferBatch(
   }
 }
 
+function unionBoxes(boxes: Box[]): Box {
+  const rx0 = Math.min(...boxes.map((b) => b[0]));
+  const ry0 = Math.min(...boxes.map((b) => b[1]));
+  const rx1 = Math.max(...boxes.map((b) => b[0] + b[2]));
+  const ry1 = Math.max(...boxes.map((b) => b[1] + b[3]));
+  return [rx0, ry0, Math.max(0, rx1 - rx0), Math.max(0, ry1 - ry0)];
+}
+
 async function recognizeBox(
   m: LoadedModel,
   gray: ArrayLike<number>,
@@ -734,12 +742,7 @@ async function recognizeBox(
       parts.reduce((n, part) => n + (part.rawConfidence ?? part.confidence) * Array.from(part.text).length, 0) /
       Math.max(1, characters);
     const usedPadTta = parts.some((part) => Boolean(part.usedPadTta));
-    const recBoxes = parts.map((part) => part.recognitionBox ?? part.box);
-    const rx0 = Math.min(...recBoxes.map((b) => b[0]));
-    const ry0 = Math.min(...recBoxes.map((b) => b[1]));
-    const rx1 = Math.max(...recBoxes.map((b) => b[0] + b[2]));
-    const ry1 = Math.max(...recBoxes.map((b) => b[1] + b[3]));
-    const recognitionBox: Box = [rx0, ry0, Math.max(0, rx1 - rx0), Math.max(0, ry1 - ry0)];
+    const recognitionBox = unionBoxes(parts.map((part) => part.recognitionBox ?? part.box));
     return {
       box,
       recognitionBox,
@@ -977,9 +980,10 @@ export async function recognizeBoxes(
     const weightedRawConf =
       parts.reduce((n, part) => n + (part.rawConfidence ?? part.confidence) * Array.from(part.text).length, 0) /
       Math.max(1, characters);
+    const recognitionBox = unionBoxes(parts.map((part) => part.recognitionBox ?? part.box));
     return {
       box: parent.box,
-      recognitionBox: parent.box,
+      recognitionBox,
       text: stitchWideSegments(
         parts.map((part) => part.text),
         parent.overlaps

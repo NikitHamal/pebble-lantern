@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
+import manifest from "../../../models.lock.json";
+import { parseDocument } from "../docParsers";
 import {
   buildActiveLearningBundle,
   clampBox,
   computeSplitHint,
+  resolveExportLabel,
   type CropPngEncoder,
   type DatasetMetadataEntry,
   type ExportPageInput,
@@ -132,6 +135,19 @@ describe("buildActiveLearningBundle", () => {
     expect(verifiedMeta.suppressRedMarks).toBe(false);
     expect(verifiedMeta.docType).toBe("citizenship");
     expect(["train", "val", "test"]).toContain(verifiedMeta.splitHint);
+    expect(verifiedMeta.modelVersion).toBe(manifest.release);
+    expect(verifiedMeta.modelAssetsSha256["glyph-core.int8.onnx"]).toBe(
+      manifest.assets.find((a) => a.name === "glyph-core.int8.onnx")?.sha256
+    );
+    expect(verifiedMeta.modelAssetsSha256["charset.json"]).toBe(
+      manifest.assets.find((a) => a.name === "charset.json")?.sha256
+    );
+    expect(verifiedMeta.modelAssetsSha256["det.onnx"]).toBe(
+      manifest.assets.find((a) => a.name === "det.onnx")?.sha256
+    );
+    expect(verifiedMeta.consentStatus).toBe("unverified");
+    expect(verifiedMeta.licenseStatus).toBe("unspecified");
+    expect(verifiedMeta.train_only).toBe(true);
 
     const droppedMeta = metaEntries[1];
     expect(droppedMeta.kind).toBe("dropped_line");
@@ -143,6 +159,134 @@ describe("buildActiveLearningBundle", () => {
     expect(droppedMeta.confidence).toBeCloseTo(0.42, 5);
     expect(droppedMeta.rawConfidence).toBeCloseTo(0.35, 5);
     expect(droppedMeta.usedPadTta).toBe(true);
+    expect(droppedMeta.modelVersion).toBe(manifest.release);
+    expect(droppedMeta.train_only).toBe(true);
+  });
+
+  it("reconstructs full-line labels for unambiguous inline prefix-stripped edits and routes ambiguous splits to hard_crops/", async () => {
+    const fakeCanvas = { width: 1000, height: 1400 } as HTMLCanvasElement;
+    const parsed = parseDocument(
+      [
+        { box: [20, 10, 300, 28], text: "नेपाली नागरिकताको प्रमाणपत्र", confidence: 0.97, ms: 8 },
+        {
+          box: [20, 90, 280, 28],
+          recognitionBox: [6, 83, 308, 42],
+          text: "नाम थर: आभास वसनेत",
+          confidence: 0.91,
+          rawConfidence: 0.82,
+          usedPadTta: true,
+          ms: 12,
+        },
+        {
+          box: [20, 130, 380, 28],
+          text: "स्थायी बासस्थान: जिल्ला काठमान्डौ वडा नं. ०८",
+          confidence: 0.92,
+          ms: 11,
+        },
+      ],
+      "citizenship"
+    );
+
+    const fullName = parsed.fields.find((f) => f.key === "fullName")!;
+    const district = parsed.fields.find((f) => f.key === "district")!;
+
+    // User corrects inline prefix-stripped fullName ("आभास वसनेत" -> "आभास बस्नेत")
+    fullName.nepali = "आभास बस्नेत";
+    fullName.userEdited = true;
+
+    // User edits district from a suffix-stripped multi-field line ("... जिल्ला काठमान्डौ वडा नं. ०८")
+    district.nepali = "काठमाडौं";
+    district.userEdited = true;
+
+    // Also add an ambiguous repeated-token inline field
+    const repeatedField = {
+      key: "motherName",
+      label: "Mother's Full Name",
+      labelNe: "आमाको नाम थर",
+      nepali: "सीता देवी",
+      english: "Sita Devi",
+      initialRawOcr: "सीता",
+      sourceLineText: "आमाको नाम सीता थर सीता",
+      sourcePrefixStripped: true,
+      sourceSuffixStripped: false,
+      sourceBox: [20, 180, 300, 28] as [number, number, number, number],
+      sourceConfidence: 0.89,
+      userEdited: true,
+      group: "family" as const,
+    };
+
+    const page: ExportPageInput = {
+      docId: "doc-2",
+      docName: "citizenship_inline.png",
+      pageNumber: 1,
+      docType: "citizenship",
+      blurBoost: false,
+      suppressRedMarks: true,
+      rawCanvas: fakeCanvas,
+      fields: [fullName, district, repeatedField],
+      droppedLines: [],
+    };
+
+    const bundle = await buildActiveLearningBundle([page], mockEncoder, {
+      consentStatus: "user_consented",
+      licenseStatus: "CC-BY-4.0",
+      trainOnly: true,
+    });
+
+    expect(bundle.verifiedCount).toBe(1);
+    expect(bundle.hardCropCount).toBe(2);
+
+    const csvLines = bundle.labelsCsv.trim().split("\n");
+    expect(csvLines).toHaveLength(2);
+    expect(csvLines[0]).toBe("image,label");
+    expect(csvLines[1]).toBe("crops/citizenship_inline_p1_fullName_0001.png,नाम थर: आभास बस्नेत");
+    expect(bundle.labelsCsv).not.toContain("काठमाडौं");
+    expect(bundle.labelsCsv).not.toContain("सीता");
+
+    const metaEntries: DatasetMetadataEntry[] = bundle.metadataJsonl
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(metaEntries).toHaveLength(3);
+
+    expect(metaEntries[0].kind).toBe("verified_field");
+    expect(metaEntries[0].correctedText).toBe("नाम थर: आभास बस्नेत");
+    expect(metaEntries[0].sourceLineText).toBe("नाम थर: आभास वसनेत");
+    expect(metaEntries[0].labelReconstructed).toBe(true);
+    expect(metaEntries[0].consentStatus).toBe("user_consented");
+    expect(metaEntries[0].licenseStatus).toBe("CC-BY-4.0");
+    expect(metaEntries[0].train_only).toBe(true);
+
+    expect(metaEntries[1].kind).toBe("ambiguous_field");
+    expect(metaEntries[1].crop.folder).toBe("hard_crops");
+    expect(metaEntries[1].correctedText).toBeNull();
+    expect(metaEntries[1].partialEdit).toBe("काठमाडौं");
+    expect(metaEntries[1].ambiguityReason).toBe("suffix_stripped_split");
+
+    expect(metaEntries[2].kind).toBe("ambiguous_field");
+    expect(metaEntries[2].crop.folder).toBe("hard_crops");
+    expect(metaEntries[2].correctedText).toBeNull();
+    expect(metaEntries[2].ambiguityReason).toBe("multiple_value_occurrences_in_line");
+  });
+
+  it("resolveExportLabel avoids duplicating prefix if operator already typed the full line", () => {
+    const res = resolveExportLabel({
+      key: "fullName",
+      label: "Full Name",
+      labelNe: "नाम थर",
+      nepali: "नाम थर: आभास बस्नेत",
+      english: "Aabhas Basnet",
+      initialRawOcr: "आभास वसनेत",
+      sourceLineText: "नाम थर: आभास वसनेत",
+      sourcePrefixStripped: true,
+      sourceSuffixStripped: false,
+      group: "identity",
+    });
+    expect(res).toEqual({
+      status: "verified",
+      label: "नाम थर: आभास बस्नेत",
+      reconstructed: true,
+    });
   });
 
   it("computes deterministic split hints", () => {

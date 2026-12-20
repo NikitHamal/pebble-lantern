@@ -411,6 +411,128 @@ describe("pebble-lantern ocr.worker overlapped model loading", () => {
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it("unions segment recognitionBox bounds with pad-TTA margins on multi-segment wide lines in recognizeBoxes", async () => {
+    const WIDE_W = 1800;
+    const WIDE_H = 600;
+    const { cachesApi } = makeFakeCaches();
+    vi.stubGlobal("caches", cachesApi);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("det.onnx")) return new Response(DEFAULT_DET_BYTES);
+        if (url.endsWith("glyph-core.int8.onnx")) return new Response(DEFAULT_MODEL_BYTES);
+        return new Response(CHARSET_JSON);
+      })
+    );
+
+    // Build a wide single-line RGBA page with ink spanning x=160..1640, y=290..308 (h=18 -> aspect > 25 even after DB unclip)
+    const rgba = new Uint8ClampedArray(WIDE_W * WIDE_H * 4);
+    rgba.fill(255);
+    for (let y = 290; y < 308; y++) {
+      for (let x = 160; x < 1640; x++) {
+        const idx = (y * WIDE_W + x) * 4;
+        rgba[idx] = 20;
+        rgba[idx + 1] = 20;
+        rgba[idx + 2] = 20;
+      }
+    }
+
+    const detSession = {
+      inputNames: ["x"],
+      outputNames: ["prob"],
+      run: vi.fn(async (feeds: Record<string, { dims: number[] }>) => {
+        const [, , nh, nw] = feeds.x.dims;
+        const prob = new Float32Array(nh * nw);
+        const y0 = Math.floor(nh * (290 / WIDE_H));
+        const y1 = Math.ceil(nh * (308 / WIDE_H));
+        const x0 = Math.floor(nw * (160 / WIDE_W));
+        const x1 = Math.ceil(nw * (1640 / WIDE_W));
+        for (let y = y0; y < y1; y++) {
+          for (let x = x0; x < x1; x++) {
+            prob[y * nw + x] = 0.95;
+          }
+        }
+        return { prob: { dims: [1, 1, nh, nw], data: prob } };
+      }),
+    };
+
+    // First pass returns low-confidence logits so shouldRetryPadded triggers; retry pass returns high-confidence logits.
+    let callCount = 0;
+    const seenBatches: number[] = [];
+    const recSession = {
+      inputNames: ["input", "widths"],
+      outputNames: ["output"],
+      run: vi.fn(async (feeds: Record<string, { dims: number[] }>) => {
+        callCount++;
+        const batch = feeds.input.dims[0];
+        seenBatches.push(batch);
+        const steps = 2;
+        const classes = 4;
+        const data = new Float32Array(batch * steps * classes);
+        const isFirstPass = callCount <= 2;
+        for (let b = 0; b < batch; b++) {
+          const base = b * steps * classes;
+          if (isFirstPass) {
+            // Near-uniform logits -> low confidence (~0.40) triggers pad-TTA retry
+            data[base + 0] = 0.1;
+            data[base + 1] = 0.4;
+            data[base + 2] = 0.2;
+            data[base + 3] = 0.1;
+            data[base + 4] = 0.4;
+            data[base + 5] = 0.1;
+            data[base + 6] = 0.1;
+            data[base + 7] = 0.1;
+          } else {
+            // High-confidence logits -> pad-TTA retry wins
+            data[base + 0] = -5;
+            data[base + 1] = 6;
+            data[base + 2] = -5;
+            data[base + 3] = -5;
+            data[base + 4] = 6;
+            data[base + 5] = -5;
+            data[base + 6] = -5;
+            data[base + 7] = -5;
+          }
+        }
+        return { output: { dims: [batch, steps, classes], data } };
+      }),
+    };
+
+    createSessionImpl = async (buffer) =>
+      new Uint8Array(buffer)[0] === 2 ? detSession : recSession;
+
+    const { posted, dispatch } = await loadWorker();
+    await dispatch({
+      type: "run",
+      jobId: 1,
+      baseUrl: "https://example.test/",
+      rgba: rgba.buffer,
+      width: WIDE_W,
+      height: WIDE_H,
+      mode: "scene",
+      options: { deskew: false, denoise: false },
+    });
+
+    const done = posted.find((m) => m.type === "done") as
+      | { lines?: Array<{ box: number[]; recognitionBox?: number[]; usedPadTta?: boolean }> }
+      | undefined;
+    expect(done).toBeDefined();
+    expect(done?.lines?.length).toBeGreaterThanOrEqual(1);
+    // Verify the wide line was split into >= 2 segments in recognizeBoxes
+    expect(Math.max(...seenBatches)).toBeGreaterThanOrEqual(2);
+
+    const wideLine = done!.lines![0];
+    expect(wideLine.usedPadTta).toBe(true);
+    expect(wideLine.recognitionBox).toBeDefined();
+    const [bx, by, bw, bh] = wideLine.box;
+    const [rx, ry, rw, rh] = wideLine.recognitionBox!;
+    // Unioned pad-TTA recognitionBox must expand beyond parent.box on all sides
+    expect(rx).toBeLessThan(bx);
+    expect(ry).toBeLessThan(by);
+    expect(rx + rw).toBeGreaterThan(bx + bw);
+    expect(ry + rh).toBeGreaterThan(by + bh);
+  });
 });
 
 describe("finalizeDocumentOrder under worker deskew", () => {
