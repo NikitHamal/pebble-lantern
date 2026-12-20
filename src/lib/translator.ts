@@ -8,8 +8,9 @@
 import type { ExtractedField } from "./docParsers";
 import {
   bsToAd,
-  convertNepalArea,
   formatBsDateWithAd,
+  formatNepalAreaEnglish,
+  formatNprAmount,
   isLikelyBsDate,
   neDigitsToAscii,
   parseBsDate,
@@ -326,7 +327,7 @@ const FOUR_PART_AREA_CELL_RE =
 const THREE_PART_AREA_CELL_RE =
   /^[०-९0-9]+\s*[-/.]\s*[०-९0-9]+\s*[-/.]\s*[०-९0-9]+$/;
 const NPR_AMOUNT_CELL_RE =
-  /^(?:रु\.?|रू\.?|NPR|Rs\.?)\s*[०-९0-9][०-९0-9,]*(?:\.[०-९0-9]{1,2})?(?:\/-)?$/i;
+  /^(?:रुपैयाँ|रुपैया|रु\.?|रू\.?|NRs\.?|Rs\.?|NPR\.?)\s*[०-९0-9][०-९0-9,]*(?:\.[०-९0-9]{1,2})?(?:\/-)?$/i;
 const DEVANAGARI_LETTER_RE = /[\u0900-\u0963\u0970-\u097F]/;
 
 function tryNormalizeDeterministicCell(
@@ -349,19 +350,18 @@ function tryNormalizeDeterministicCell(
     FOUR_PART_AREA_CELL_RE.test(trimmed) ||
     (isAreaHeader && THREE_PART_AREA_CELL_RE.test(trimmed))
   ) {
-    const conv = convertNepalArea(trimmed, context?.district ? { district: context.district } : undefined);
-    if (conv) {
-      return `${neDigitsToAscii(trimmed)} (${conv})`;
+    const formatted = formatNepalAreaEnglish(trimmed, context?.district ? { district: context.district } : undefined);
+    if (formatted) {
+      return formatted;
     }
   }
 
   // 3. Explicit NPR amount
   if (NPR_AMOUNT_CELL_RE.test(trimmed)) {
-    const numPart = neDigitsToAscii(trimmed)
-      .replace(/^(?:रु\.?|रू\.?|NPR|Rs\.?)\s*/i, "")
-      .replace(/\/-$/, "")
-      .trim();
-    return `NPR ${numPart}`;
+    const formatted = formatNprAmount(trimmed);
+    if (formatted) {
+      return formatted;
+    }
   }
 
   // 4. Pure numeric / code / punctuation cell without Devanagari letters (e.g. plot no, sheet no, fiscal year, amount)

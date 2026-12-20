@@ -1406,10 +1406,23 @@ export function formatBsDateWithAd(bsInput: string, adOverride?: string): string
   return /[\u0900-\u097F]/.test(ascii) ? transliterateDeva(ascii) : ascii;
 }
 
+const NPR_PREFIX_RE = /(?:रुपैयाँ|रुपैया|रु\.?|रू\.?|NRs\.?|Rs\.?|NPR\.?)/gi;
+
+/** Format an NPR amount string into canonical "NPR <amount>" without duplicate prefixes or trailing "/-". */
+export function formatNprAmount(amountStr: string): string {
+  const cleaned = neDigitsToAscii(amountStr)
+    .replace(NPR_PREFIX_RE, "")
+    .replace(/\/-.*$/, "")
+    .replace(/^[\s:]+/, "")
+    .trim();
+  if (!cleaned || !/\d/.test(cleaned)) return "";
+  return `NPR ${cleaned}`;
+}
+
 /** Convert NPR numeric amount to official English legal words. */
 export function nprToWords(amountStr: string): string {
   const stripped = neDigitsToAscii(amountStr)
-    .replace(/(?:रुपैयाँ|रुपैया|रु\.?|NRs\.?|Rs\.?|NPR\.?)/gi, "")
+    .replace(NPR_PREFIX_RE, "")
     .replace(/\/-.*$/, "")
     .replace(/,/g, "")
     .trim();
@@ -1471,6 +1484,64 @@ function isTeraiAreaContext(context?: NepalAreaContext): boolean {
   return false;
 }
 
+const SQM_AREA_RE = /वर्ग\s*मि(?:टर|\.)?|व\.?\s*मि\.?|sq\.?\s*m(?:eters?|etres?)?\b|m²|m2\b/i;
+const BIGHA_UNIT_PATTERN = "बिघा|विघा|कट्ठा|कठ्ठा|धुर|(?<![A-Za-z])(?:bigha|kattha|katha|dhur)\\b";
+const ROPANI_UNIT_PATTERN = "रोपनी|आना|पैसा|दाम|(?<![A-Za-z])(?:ropani|aana|ana|paisa|dam)\\b";
+const BIGHA_SYSTEM_RE = new RegExp(BIGHA_UNIT_PATTERN, "i");
+const ROPANI_SYSTEM_RE = new RegExp(ROPANI_UNIT_PATTERN, "i");
+
+function formatSqmOutput(sqm: number): string {
+  const sqft = sqm * 10.7639;
+  return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
+}
+
+function parseAreaUnitPairs<T extends string>(
+  asciiStr: string,
+  unitPattern: string,
+  classifyUnit: (rawUnit: string) => T | null,
+  createInitial: () => Record<T, number>
+): { values: Record<T, number>; count: number } {
+  // Match "<number> <unit>" while skipping numbers that are part of a preceding hyphen/slash/dot tuple.
+  const numBeforeRe = new RegExp(
+    `(?<!\\d\\s*[-/.]\\s*)(\\d+(?:\\.\\d+)?)\\s*[-]?\\s*(${unitPattern})`,
+    "gi"
+  );
+  // Match "<unit> <number>" while skipping numbers that start a hyphen/slash/dot tuple (e.g. "रोपनी 0-4-2-0").
+  const unitBeforeRe = new RegExp(
+    `(${unitPattern})\\s*[:\\-]?\\s*(\\d+(?:\\.\\d+)?)(?!\\s*[-/.]\\s*\\d)`,
+    "gi"
+  );
+
+  const numBeforeValues = createInitial();
+  let numBeforeCount = 0;
+  for (const m of asciiStr.matchAll(numBeforeRe)) {
+    const num = Number(m[1]);
+    const key = classifyUnit(m[2]);
+    if (key && Number.isFinite(num)) {
+      numBeforeValues[key] += num;
+      numBeforeCount++;
+    }
+  }
+
+  const unitBeforeValues = createInitial();
+  let unitBeforeCount = 0;
+  for (const m of asciiStr.matchAll(unitBeforeRe)) {
+    const key = classifyUnit(m[1]);
+    const num = Number(m[2]);
+    if (key && Number.isFinite(num)) {
+      unitBeforeValues[key] += num;
+      unitBeforeCount++;
+    }
+  }
+
+  if (numBeforeCount === 0 && unitBeforeCount === 0) {
+    return { values: createInitial(), count: 0 };
+  }
+  return numBeforeCount >= unitBeforeCount
+    ? { values: numBeforeValues, count: numBeforeCount }
+    : { values: unitBeforeValues, count: unitBeforeCount };
+}
+
 /** Convert Nepal Ropani-Aana-Paisa-Dam, Bigha-Kattha-Dhur, OR Square Meter inputs into Sq. Meters & Sq. Feet. */
 export function convertNepalArea(areaStr: string, context?: NepalAreaContext): string {
   const s = neDigitsToAscii(areaStr);
@@ -1478,43 +1549,97 @@ export function convertNepalArea(areaStr: string, context?: NepalAreaContext): s
   if (!nums.length) return "";
 
   // Explicit square-meter inputs (वर्ग मिटर, व.मि., sq.m, m², m2)
-  if (/वर्ग\s*मि(?:टर|\.)?|व\.?\s*मि\.?|sq\.?\s*m(?:eters?|etres?)?\b|m²|m2\b/i.test(areaStr)) {
+  if (SQM_AREA_RE.test(areaStr)) {
     const sqm = nums[0];
     if (!Number.isFinite(sqm) || sqm < 0) return "";
-    const sqft = sqm * 10.7639;
-    return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
+    return formatSqmOutput(sqm);
   }
 
-  // Explicit Bigha-Kattha-Dhur unit keywords
-  if (/बिघा|विघा|कट्ठा|कठ्ठा|धुर|bigha|kattha|katha|dhur/i.test(areaStr)) {
+  const hasBighaKeyword = BIGHA_SYSTEM_RE.test(areaStr);
+  const hasRopaniKeyword = ROPANI_SYSTEM_RE.test(areaStr);
+
+  // Explicit Bigha-Kattha-Dhur unit keywords (unit-matched)
+  if (hasBighaKeyword) {
+    const parsed = parseAreaUnitPairs<"b" | "k" | "d">(
+      s,
+      BIGHA_UNIT_PATTERN,
+      (rawUnit) => {
+        const low = rawUnit.toLowerCase();
+        if (low === "बिघा" || low === "विघा" || low === "bigha") return "b";
+        if (low === "कट्ठा" || low === "कठ्ठा" || low === "kattha" || low === "katha") return "k";
+        if (low === "धुर" || low === "dhur") return "d";
+        return null;
+      },
+      () => ({ b: 0, k: 0, d: 0 })
+    );
+    if (parsed.count > 0) {
+      const { b, k, d } = parsed.values;
+      return formatSqmOutput(b * 6772.63 + k * 338.63 + d * 16.93);
+    }
+  }
+
+  // Explicit Ropani-Aana-Paisa-Dam unit keywords (unit-matched)
+  if (hasRopaniKeyword) {
+    const parsed = parseAreaUnitPairs<"r" | "a" | "p" | "dm">(
+      s,
+      ROPANI_UNIT_PATTERN,
+      (rawUnit) => {
+        const low = rawUnit.toLowerCase();
+        if (low === "रोपनी" || low === "ropani") return "r";
+        if (low === "आना" || low === "aana" || low === "ana") return "a";
+        if (low === "पैसा" || low === "paisa") return "p";
+        if (low === "दाम" || low === "dam") return "dm";
+        return null;
+      },
+      () => ({ r: 0, a: 0, p: 0, dm: 0 })
+    );
+    if (parsed.count > 0) {
+      const { r, a, p, dm } = parsed.values;
+      return formatSqmOutput(r * 508.72 + a * 31.8 + p * 7.95 + dm * 1.99);
+    }
+  }
+
+  // Bare 3-part Terai tuples (or Bigha-labeled 3-part tuples) -> Bigha-Kattha-Dhur
+  if (nums.length === 3 && (hasBighaKeyword || (!hasRopaniKeyword && isTeraiAreaContext(context)))) {
     const [b = 0, k = 0, d = 0] = nums;
-    const sqm = b * 6772.63 + k * 338.63 + d * 16.93;
-    const sqft = sqm * 10.7639;
-    return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
-  }
-
-  // Explicit Ropani-Aana-Paisa-Dam unit keywords
-  if (/रोपनी|आना|पैसा|दाम|ropani|aana|ana|paisa|dam/i.test(areaStr)) {
-    const [r = 0, a = 0, p = 0, dm = 0] = nums;
-    const sqm = r * 508.72 + a * 31.8 + p * 7.95 + dm * 1.99;
-    const sqft = sqm * 10.7639;
-    return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
-  }
-
-  // Bare 3-part Terai tuples -> Bigha-Kattha-Dhur
-  if (nums.length === 3 && isTeraiAreaContext(context)) {
-    const [b = 0, k = 0, d = 0] = nums;
-    const sqm = b * 6772.63 + k * 338.63 + d * 16.93;
-    const sqft = sqm * 10.7639;
-    return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
+    return formatSqmOutput(b * 6772.63 + k * 338.63 + d * 16.93);
   }
 
   // Default Ropani-Aana-Paisa-Dam (4-part tuples or non-Terai tuples)
   if (nums.length >= 2) {
     const [r = 0, a = 0, p = 0, dm = 0] = nums;
-    const sqm = r * 508.72 + a * 31.8 + p * 7.95 + dm * 1.99;
-    const sqft = sqm * 10.7639;
-    return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
+    return formatSqmOutput(r * 508.72 + a * 31.8 + p * 7.95 + dm * 1.99);
   }
   return "";
+}
+
+/** Format a Nepal land area string into clean English with converted sq. m and sq. ft values. */
+export function formatNepalAreaEnglish(areaStr: string, context?: NepalAreaContext): string {
+  const trimmed = areaStr.trim();
+  if (!trimmed) return "";
+
+  const conv = convertNepalArea(trimmed, context);
+  if (!conv) return "";
+
+  // Explicit square-meter inputs already express the area in sq. m; return the canonical conversion directly
+  // so "sq. m" is never repeated twice (e.g. "१२० वर्ग मिटर" -> "120.00 sq. m (1291.7 sq. ft)").
+  if (SQM_AREA_RE.test(trimmed)) {
+    return conv;
+  }
+
+  const label = neDigitsToAscii(trimmed)
+    .replace(/वर्ग\s*मि(?:टर|\.)?/g, "sq. m")
+    .replace(/व\.?\s*मि\.?/g, "sq. m")
+    .replace(/रोपनी/g, "Ropani")
+    .replace(/आना/g, "Aana")
+    .replace(/पैसा/g, "Paisa")
+    .replace(/दाम/g, "Dam")
+    .replace(/[बव]िघा/g, "Bigha")
+    .replace(/क(?:ट्ठ|ठ्ठ)ा/g, "Kattha")
+    .replace(/धुर/g, "Dhur")
+    .replace(/(\d)(?=(?:Ropani|Aana|Paisa|Dam|Bigha|Kattha|Dhur)\b)/g, "$1 ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return `${label} (${conv})`;
 }

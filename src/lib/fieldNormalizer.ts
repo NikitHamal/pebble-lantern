@@ -6,8 +6,9 @@
 import type { ExtractedField } from "./docParsers";
 import {
   bsToAd,
-  convertNepalArea,
   formatBsDateWithAd,
+  formatNepalAreaEnglish,
+  formatNprAmount,
   isLikelyBsDate,
   neDigitsToAscii,
   nprToWords,
@@ -204,14 +205,14 @@ export function normalizeFieldValue(
   }
 
   if (fieldKey === "area") {
-    const conv = convertNepalArea(val, context?.district ? { district: context.district } : undefined);
-    patch.english = conv ? `${neDigitsToAscii(val)} (${conv})` : toCleanEnglish(val);
-    patch.badge = conv ? "Area Converted" : undefined;
+    const formatted = formatNepalAreaEnglish(val, context?.district ? { district: context.district } : undefined);
+    patch.english = formatted || toCleanEnglish(val);
+    patch.badge = formatted ? "Area Converted" : undefined;
     return { patch };
   }
 
   if (fieldKey === "totalPaid") {
-    patch.english = `NPR ${neDigitsToAscii(val)}`;
+    patch.english = formatNprAmount(val);
     const words = nprToWords(val);
     return {
       patch,
@@ -225,7 +226,7 @@ export function normalizeFieldValue(
   }
 
   if (fieldKey === "taxableIncome" || fieldKey === "taxPaid") {
-    patch.english = `NPR ${neDigitsToAscii(val)}`;
+    patch.english = formatNprAmount(val);
     return { patch };
   }
 
