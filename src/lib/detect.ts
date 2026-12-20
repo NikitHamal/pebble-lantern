@@ -1124,6 +1124,15 @@ export function splitWideBox(
 /** Converts a DB probability map into bounding boxes in original image coordinates. */
 export function dbBoxes(pm: ArrayLike<number>, nh: number, nw: number, W: number, H: number): Box[] {
   const sx = nw / W, sy = nh / H;
+  const downX = Math.min(1, sx);
+  const downY = Math.min(1, sy);
+  const minBw = Math.max(2, Math.round(3 * downX));
+  const minBh = Math.max(2, Math.round(3 * downY));
+  const scaledMinArea = Math.max(6, Math.round(12 * downX * downY));
+  const largeFaintArea = Math.max(20, Math.round(40 * downX * downY));
+  const compactBoxThresh = 0.72;
+  const faintBoxThresh = 0.42;
+
   const lab = new Int32Array(nh * nw), queue = new Int32Array(nh * nw);
   const boxes: Box[] = [];
   let id = 0;
@@ -1153,7 +1162,15 @@ export function dbBoxes(pm: ArrayLike<number>, nh: number, nw: number, W: number
       }
     }
     const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
-    if (bw < 3 || bh < 3 || area < 12 || sum / area < DB.boxThresh) continue;
+    if (bw < minBw || bh < minBh || area < scaledMinArea) continue;
+    const meanProb = sum / area;
+    const isCompact = bw < 3 || bh < 3 || area < 12;
+    const minProb = isCompact
+      ? compactBoxThresh
+      : area >= largeFaintArea
+        ? faintBoxThresh
+        : DB.boxThresh;
+    if (meanProb < minProb) continue;
     const dd = (area * DB.unclip) / (2 * (bw + bh));
     const ax0 = Math.max(0, Math.floor((x0 - dd) / sx)), ay0 = Math.max(0, Math.floor((y0 - dd) / sy));
     const ax1 = Math.min(W, Math.ceil((x0 + bw + dd) / sx)), ay1 = Math.min(H, Math.ceil((y0 + bh + dd) / sy));

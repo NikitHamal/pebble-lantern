@@ -270,4 +270,58 @@ describe("detectTables adaptive & relaxed border detection", () => {
     const { cropBoxes } = extractCellLineCrops(gray, W, 10, 10, 205, 85, 195);
     expect(cropBoxes).toHaveLength(1);
   });
+
+  it("extracts faint handwritten ink inside a table cell on a wide-spread tinted scan while keeping blank cells empty", () => {
+    const W = 500;
+    const H = 400;
+    const gray = new Float32Array(W * H);
+
+    // Wide-spread tinted scan: >50% shaded outer region (~175) pushes p50 down while p85/p90 stay bright (~236),
+    // so page-wide computeAdaptiveInkThreshold lowers inkThr (~176) below faint cell ink (~196)
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if (y < 210) {
+          gray[y * W + x] = 175;
+        } else {
+          // Subtle ±4 paper grain around 236 inside the table area
+          const grain = ((x * 7 + y * 13) % 9) - 4;
+          gray[y * W + x] = 236 + grain;
+        }
+      }
+    }
+
+    // 2x2 bordered table in the lower region (y=230..360, x=40..460)
+    const ys = [230, 295, 360];
+    const xs = [40, 250, 460];
+    for (const y of ys) drawHLine(gray, W, y, xs[0], xs[2], 35);
+    for (const x of xs) drawVLine(gray, W, x, ys[0], ys[2], 35);
+
+    const { inkThr } = computeAdaptiveInkThreshold(gray);
+    const pageCellThr = Math.min(220, inkThr + 10);
+    // Faint handwritten ink at luminance 196 is lighter than pageCellThr (~186), so page-wide threshold alone misses it
+    const faintInkLum = 196;
+    expect(faintInkLum).toBeGreaterThan(pageCellThr);
+    expect(236 - faintInkLum).toBeGreaterThanOrEqual(30);
+
+    // Row 0, Col 0: faint handwritten entry
+    for (let y = 256; y <= 268; y++) {
+      for (let x = 90; x <= 180; x++) {
+        if ((x + y) % 3 !== 0) gray[y * W + x] = faintInkLum;
+      }
+    }
+    // Row 0, Col 1 & Row 1, Col 0 & Row 1, Col 1: truly blank (only ±4 paper grain)
+
+    const { tables } = detectTables(gray, W, H);
+    expect(tables).toHaveLength(1);
+
+    const faintCell = tables[0].cells.find((c) => c.row === 0 && c.col === 0);
+    const blankCell1 = tables[0].cells.find((c) => c.row === 0 && c.col === 1);
+    const blankCell2 = tables[0].cells.find((c) => c.row === 1 && c.col === 0);
+    const blankCell3 = tables[0].cells.find((c) => c.row === 1 && c.col === 1);
+
+    expect(faintCell?.cropBoxes).toHaveLength(1);
+    expect(blankCell1?.cropBoxes).toHaveLength(0);
+    expect(blankCell2?.cropBoxes).toHaveLength(0);
+    expect(blankCell3?.cropBoxes).toHaveLength(0);
+  });
 });

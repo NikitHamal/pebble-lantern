@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { resizeRegion, type Box } from "../detect";
 import {
+  borderMedianGrey,
   computeRetryCrop,
+  computeSegmentOverlaps,
   decodeAndSummarize,
+  DEFAULT_BORDER_FILL,
   groupWidthBuckets,
   keepLine,
   makeGroups,
@@ -433,5 +437,132 @@ describe("computeRetryCrop per-axis expansion and clamping", () => {
     expect(spec.bh).toBeCloseTo(33);
     expect(spec.paddedBox).toEqual([40, 80, 80, 24]);
     expect(spec.clipBounds).toEqual([30, 80, 100, 24]);
+  });
+
+  it("clips non-table retry sampling to the source box and fills outer margins with border median grey", () => {
+    const W = 120;
+    const H = 80;
+    // Neighboring dark lines above/below/beside the source box (intensity 15)
+    const gray = new Uint8Array(W * H).fill(15);
+    const box: Box = [30, 30, 40, 20];
+    // Fill source box interior with shaded paper background (196) and a dark ink bar in the middle
+    for (let y = 30; y < 50; y++) {
+      for (let x = 30; x < 70; x++) {
+        gray[y * W + x] = 196;
+      }
+    }
+    for (let y = 36; y < 44; y++) {
+      for (let x = 40; x < 60; x++) {
+        gray[y * W + x] = 20;
+      }
+    }
+
+    const spec = computeRetryCrop(box, W, H, UNPADDED_CROP, box);
+    expect(spec.clipBounds).toEqual(box);
+    expect(spec.paddedBox).toEqual(box);
+
+    const fill = borderMedianGrey(gray, W, H, spec.clipBounds!);
+    expect(fill).toBe(196);
+
+    const outW = 60;
+    const outH = 30;
+    const resized = resizeRegion(gray, W, H, spec.bx, spec.by, spec.bw, spec.bh, outW, outH, fill, spec.clipBounds);
+    // Outer top, bottom, left, and right padded margins must reflect border median grey (196/255),
+    // never sampling the dark 15/255 neighboring lines outside `box`.
+    for (let u = 0; u < outW; u++) {
+      expect(resized[u]).toBeCloseTo(196 / 255, 2);
+      expect(resized[(outH - 1) * outW + u]).toBeCloseTo(196 / 255, 2);
+    }
+    for (let v = 0; v < outH; v++) {
+      expect(resized[v * outW]).toBeCloseTo(196 / 255, 2);
+      expect(resized[v * outW + (outW - 1)]).toBeCloseTo(196 / 255, 2);
+    }
+  });
+
+  it("falls back to 250 in borderMedianGrey for degenerate or out-of-bounds crops", () => {
+    const gray = new Uint8Array(20 * 20).fill(180);
+    expect(borderMedianGrey(gray, 20, 20, [5, 5, 0, 10])).toBe(DEFAULT_BORDER_FILL);
+    expect(borderMedianGrey(gray, 20, 20, [5, 5, 10, 0])).toBe(DEFAULT_BORDER_FILL);
+    expect(borderMedianGrey(gray, 20, 20, [25, 25, 10, 10])).toBe(DEFAULT_BORDER_FILL);
+    expect(borderMedianGrey(gray, 0, 20, [0, 0, 5, 5])).toBe(DEFAULT_BORDER_FILL);
+  });
+});
+
+describe("unbiased blank-padding scoring for short tokens", () => {
+  const chars = "०८क";
+  const groups = makeGroups(chars);
+  const K = Array.from(chars).length + 1;
+
+  it("does not decrease decodeAndSummarize or summarizePath score when adding uniform blank padding to 1-char and 2-char tokens", () => {
+    // Moderate-confidence blank frame (logit 3 vs 0 -> p_blank ≈ 0.87, lp_blank ≈ -0.14)
+    // Under the old total-logp / nonBlank formula, adding 8 blanks penalized a 1-char token by -1.12!
+    const blank = [3, 0, 0, 0];
+    const tok1 = [0, 3.2, 0, 0]; // '०'
+    const tok2 = [0, 0, 3.2, 0]; // '८'
+
+    // 1-character token: unpadded (1 blank + 1 char + 1 blank) vs padded (5 blanks + 1 char + 5 blanks)
+    const unpadded1 = new Float32Array([...blank, ...tok1, ...blank]);
+    const padded1 = new Float32Array([
+      ...blank, ...blank, ...blank, ...blank, ...blank,
+      ...tok1,
+      ...blank, ...blank, ...blank, ...blank, ...blank,
+    ]);
+    const u1Dec = decodeAndSummarize(unpadded1, 3, K, groups, chars, false);
+    const p1Dec = decodeAndSummarize(padded1, 11, K, groups, chars, false);
+    const u1Sum = summarizePath(unpadded1, 3, K, new Int32Array([0, 1, 0]), chars);
+    const p1Sum = summarizePath(padded1, 11, K, new Int32Array([0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]), chars);
+
+    expect(u1Dec.text).toBe("०");
+    expect(p1Dec.text).toBe("०");
+    expect(p1Dec.score).toBeGreaterThanOrEqual(u1Dec.score - 1e-6);
+    expect(p1Sum.score).toBeGreaterThanOrEqual(u1Sum.score - 1e-6);
+    expect(p1Dec.score).toBeCloseTo(u1Dec.score, 6);
+
+    // 2-character token: unpadded vs padded with identical emissions
+    const unpadded2 = new Float32Array([...blank, ...tok1, ...tok2, ...blank]);
+    const padded2 = new Float32Array([
+      ...blank, ...blank, ...blank, ...blank,
+      ...tok1, ...tok2,
+      ...blank, ...blank, ...blank, ...blank,
+    ]);
+    const u2Dec = decodeAndSummarize(unpadded2, 4, K, groups, chars, false);
+    const p2Dec = decodeAndSummarize(padded2, 10, K, groups, chars, false);
+    const u2Sum = summarizePath(unpadded2, 4, K, new Int32Array([0, 1, 2, 0]), chars);
+    const p2Sum = summarizePath(padded2, 10, K, new Int32Array([0, 0, 0, 0, 1, 2, 0, 0, 0, 0]), chars);
+
+    expect(u2Dec.text).toBe("०८");
+    expect(p2Dec.text).toBe("०८");
+    expect(p2Dec.score).toBeGreaterThanOrEqual(u2Dec.score - 1e-6);
+    expect(p2Sum.score).toBeGreaterThanOrEqual(u2Sum.score - 1e-6);
+    expect(p2Dec.score).toBeCloseTo(u2Dec.score, 6);
+
+    // Slightly improved padded 1-char token must beat unpadded primary in selectRetryResult
+    const improvedTok1 = [0, 3.6, 0, 0];
+    const improvedPadded1 = new Float32Array([
+      ...blank, ...blank, ...blank, ...blank, ...blank,
+      ...improvedTok1,
+      ...blank, ...blank, ...blank, ...blank, ...blank,
+    ]);
+    const improved = decodeAndSummarize(improvedPadded1, 11, K, groups, chars, false);
+    const chosen = selectRetryResult({ ...u1Dec, ms: 5 }, { ...improved, ms: 6 });
+    expect(chosen.score).toBeCloseTo(improved.score, 6);
+  });
+});
+
+describe("computeSegmentOverlaps for wide-line stitching", () => {
+  it("recomputes overlap flags from final recognition boxes so overlapping pieces deduplicate seams", () => {
+    const nonOverlapping: Box[] = [
+      [10, 20, 200, 24],
+      [220, 20, 200, 24],
+    ];
+    expect(computeSegmentOverlaps(nonOverlapping)).toEqual([false, false]);
+
+    const overlappingAfterRetry: Box[] = [
+      [10, 20, 215, 24],
+      [210, 20, 200, 24],
+    ];
+    const overlaps = computeSegmentOverlaps(overlappingAfterRetry);
+    expect(overlaps).toEqual([false, true]);
+    expect(stitchWideSegments(["नेपाली नागरिक", "रिकता"], overlaps)).toBe("नेपाली नागरिकता");
   });
 });

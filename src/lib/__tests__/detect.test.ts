@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   applySoftBlurBoost,
+  dbBoxes,
+  dbInputSize,
   estimateSkewAngle,
   flatten,
   mergeBoxes,
@@ -722,5 +724,66 @@ describe("mergeRows union-height cap against baseline drift", () => {
     for (const r of tighter) {
       expect(r[3]).toBeLessThanOrEqual(28);
     }
+  });
+});
+
+describe("dbBoxes scale-aware kernel filtering", () => {
+  function paintKernel(
+    pm: Float32Array,
+    nw: number,
+    x0: number,
+    y0: number,
+    bw: number,
+    bh: number,
+    prob: number
+  ) {
+    for (let y = y0; y < y0 + bh; y++) {
+      for (let x = x0; x < x0 + bw; x++) {
+        pm[y * nw + x] = prob;
+      }
+    }
+  }
+
+  it("retains compact 1-character high-confidence kernels (2x5 and 3x3 at 0.85) on 1681x2378 A4 mapped to 896x1280 while rejecting low-probability speckles", () => {
+    const W = 1681;
+    const H = 2378;
+    const { nw, nh } = dbInputSize(W, H);
+    expect(nw).toBe(896);
+    expect(nh).toBe(1280);
+
+    const pm = new Float32Array(nh * nw);
+
+    // Compact high-confidence 1-char kernels (e.g. single-digit ward number)
+    paintKernel(pm, nw, 100, 100, 2, 5, 0.85); // 2x5, area=10, prob=0.85 -> retain
+    paintKernel(pm, nw, 300, 100, 3, 3, 0.85); // 3x3, area=9, prob=0.85 -> retain
+    paintKernel(pm, nw, 500, 100, 2, 3, 0.85); // 2x3, area=6, prob=0.85 -> retain
+
+    // Larger faint handwritten component
+    paintKernel(pm, nw, 100, 300, 8, 4, 0.46); // 8x4, area=32, prob=0.46 -> retain
+
+    // Low-probability speckles and sub-minimum noise that must be rejected
+    paintKernel(pm, nw, 100, 500, 2, 5, 0.5); // compact but low prob -> reject
+    paintKernel(pm, nw, 300, 500, 3, 3, 0.55); // compact but below compact floor -> reject
+    paintKernel(pm, nw, 500, 500, 3, 4, 0.45); // small standard component below DB.boxThresh -> reject
+    paintKernel(pm, nw, 700, 500, 2, 2, 0.95); // tiny 2x2 noise (area=4 < 6) -> reject
+
+    const boxes = dbBoxes(pm, nh, nw, W, H);
+    expect(boxes).toHaveLength(4);
+
+    // Verify each retained kernel maps near its expected original A4 coordinates
+    const hasBoxNear = (origX: number, origY: number) =>
+      boxes.some(
+        ([x, y, w, h]) =>
+          x <= origX + 10 && x + w >= origX - 10 && y <= origY + 10 && y + h >= origY - 10
+      );
+
+    expect(hasBoxNear(Math.round((100 / nw) * W), Math.round((100 / nh) * H))).toBe(true);
+    expect(hasBoxNear(Math.round((300 / nw) * W), Math.round((100 / nh) * H))).toBe(true);
+    expect(hasBoxNear(Math.round((500 / nw) * W), Math.round((100 / nh) * H))).toBe(true);
+    expect(hasBoxNear(Math.round((100 / nw) * W), Math.round((300 / nh) * H))).toBe(true);
+
+    // Ensure none of the y=500 speckle row components survived
+    const speckleRowY = Math.round((500 / nh) * H);
+    expect(boxes.some(([, y, , h]) => y <= speckleRowY && y + h >= speckleRowY)).toBe(false);
   });
 });
