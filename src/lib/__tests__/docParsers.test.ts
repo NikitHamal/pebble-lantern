@@ -59,12 +59,33 @@ describe("docParsers provenance tracking", () => {
     expect(fullName.sourceRawConfidence).toBeCloseTo(0.82, 5);
     expect(fullName.sourceUsedPadTta).toBe(true);
     expect(fullName.initialRawOcr).toBe("आभास वसनेत");
+    expect(fullName.sourceLineText).toBe("नाम थर: आभास वसनेत");
+    expect(fullName.sourcePrefixStripped).toBe(true);
+    expect(fullName.sourceSuffixStripped).toBe(false);
 
     expect(district.sourceBox).toEqual([20, 130, 240, 26]);
     expect(district.sourceConfidence).toBeCloseTo(0.93, 5);
     expect(district.initialRawOcr).toBe("काठमान्डौ");
+    expect(district.sourceLineText).toBe("स्थायी बासस्थान: जिल्ला काठमान्डौ");
+    expect(district.sourcePrefixStripped).toBe(true);
+    expect(district.sourceSuffixStripped).toBe(false);
     expect(district.snapped).toBe(true);
     expect(district.nepali).toBe("काठमाडौं");
+  });
+
+  it("records sourceSuffixStripped when cutRegex splits a trailing field from the same OCR line", () => {
+    const lines: LineResult[] = [
+      { box: [20, 10, 300, 28], text: "नेपाली नागरिकताको प्रमाणपत्र", confidence: 0.96, ms: 10 },
+      { box: [20, 90, 420, 28], text: "नाम थर: आभास वसनेत लिङ्ग: पुरुष", confidence: 0.92, ms: 12 },
+    ];
+
+    const parsed = parseDocument(lines, "citizenship");
+    const fullName = parsed.fields.find((f) => f.key === "fullName")!;
+
+    expect(fullName.initialRawOcr).toBe("आभास वसनेत");
+    expect(fullName.sourceLineText).toBe("नाम थर: आभास वसनेत लिङ्ग: पुरुष");
+    expect(fullName.sourcePrefixStripped).toBe(true);
+    expect(fullName.sourceSuffixStripped).toBe(true);
   });
 
   it("attaches the right-hand value line box and confidence when findRightValue matches", () => {
@@ -92,6 +113,9 @@ describe("docParsers provenance tracking", () => {
     expect(kitta.sourceRawConfidence).toBeCloseTo(0.78, 5);
     expect(kitta.sourceUsedPadTta).toBe(true);
     expect(kitta.initialRawOcr).toBe("४८२");
+    expect(kitta.sourceLineText).toBe("४८२");
+    expect(kitta.sourcePrefixStripped).toBe(false);
+    expect(kitta.sourceSuffixStripped).toBe(false);
   });
 
   it("populates provenance across all four document types", () => {
