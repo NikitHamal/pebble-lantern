@@ -203,4 +203,240 @@ describe("orderRegions (recursive XY-cut layout)", () => {
       expect(fromReadingOrder).toEqual(fromOrderRegions);
     }
   });
+
+  it("keeps 5-row key-value forms in row-by-row order when a value splits into multiple boxes", () => {
+    // Multi-word handwritten value on row 2 splits into V2a and V2b (gap = 24 < gutter = 100)
+    // Also uses a wide gutter (100 >= 4.5 * 20) and symmetric widths to ensure sub-bands don't scramble.
+    const items: Block[] = [
+      mk("V4", 300, 180, 180, 20),
+      mk("L2", 20, 100, 180, 20),
+      mk("V2b", 394, 96, 86, 26),
+      mk("L5", 20, 220, 180, 20),
+      mk("V1", 300, 60, 180, 20),
+      mk("L1", 20, 60, 180, 20),
+      mk("V2a", 300, 100, 70, 20),
+      mk("L3", 20, 140, 180, 20),
+      mk("V5", 300, 220, 180, 20),
+      mk("L4", 20, 180, 180, 20),
+      mk("V3", 300, 140, 180, 20),
+    ];
+
+    const snapshot = items.map((item) => ({ id: item.id, box: [...item.box] }));
+    const ordered = orderRegions(items).map((b) => b.id);
+    expect(ordered).toEqual([
+      "L1",
+      "V1",
+      "L2",
+      "V2a",
+      "V2b",
+      "L3",
+      "V3",
+      "L4",
+      "V4",
+      "L5",
+      "V5",
+    ]);
+
+    // Verify readingOrder matches and inputs were not mutated
+    expect(readingOrder(items.map((item) => item.box))).toEqual(
+      orderRegions(items).map((item) => item.box)
+    );
+    expect(items).toEqual(snapshot);
+  });
+
+  it("keeps 6-row key-value forms in row-by-row order when two or three optional values are blank", () => {
+    // 6-row form with 2 blank right-hand fields (rows 3 and 5)
+    const twoBlank: Block[] = [
+      mk("L6", 20, 260, 140, 20),
+      mk("V2", 240, 100, 180, 20),
+      mk("L1", 20, 60, 140, 20),
+      mk("V4", 240, 180, 180, 20),
+      mk("L3", 20, 140, 140, 20),
+      mk("V1", 240, 60, 180, 20),
+      mk("L5", 20, 220, 140, 20),
+      mk("L2", 20, 100, 140, 20),
+      mk("V6", 240, 260, 180, 20),
+      mk("L4", 20, 180, 140, 20),
+    ];
+
+    expect(orderRegions(twoBlank).map((b) => b.id)).toEqual([
+      "L1",
+      "V1",
+      "L2",
+      "V2",
+      "L3",
+      "L4",
+      "V4",
+      "L5",
+      "L6",
+      "V6",
+    ]);
+
+    // 6-row form with 3 blank right-hand fields (rows 2, 4, and 5) and taller handwritten values
+    const threeBlank: Block[] = [
+      mk("V6", 240, 252, 190, 34),
+      mk("L3", 20, 140, 130, 20),
+      mk("L1", 20, 60, 130, 20),
+      mk("V1", 240, 52, 180, 34),
+      mk("L5", 20, 220, 130, 20),
+      mk("L2", 20, 100, 130, 20),
+      mk("V3", 240, 132, 200, 34),
+      mk("L6", 20, 260, 130, 20),
+      mk("L4", 20, 180, 130, 20),
+    ];
+
+    const orderedThreeBlank = orderRegions(threeBlank);
+    expect(orderedThreeBlank.map((b) => b.id)).toEqual([
+      "L1",
+      "V1",
+      "L2",
+      "L3",
+      "V3",
+      "L4",
+      "L5",
+      "L6",
+      "V6",
+    ]);
+    expect(readingOrder(threeBlank.map((item) => item.box))).toEqual(
+      orderedThreeBlank.map((item) => item.box)
+    );
+  });
+
+  it("separates full-width header and sparse form band horizontally before splitting an independent two-column block vertically", () => {
+    // Header-to-form gap (50px) > form-to-columns gap (40px), so after cutting HEADER,
+    // [form band + two-column block] share a vertical X-gutter and require Y-first form-band separation.
+    const items: Block[] = [
+      mk("HEADER", 20, 10, 480, 24),
+      // Sparse 5-row form band (2 blank optional values: F2 and F4)
+      mk("F1L", 20, 84, 150, 20),
+      mk("F1V", 260, 84, 180, 20),
+      mk("F2L", 20, 120, 150, 20),
+      mk("F3L", 20, 156, 150, 20),
+      mk("F3Va", 260, 156, 80, 20),
+      mk("F3Vb", 360, 156, 80, 20),
+      mk("F4L", 20, 192, 150, 20),
+      mk("F5L", 20, 228, 150, 20),
+      mk("F5V", 260, 228, 180, 20),
+      // Independent two-column block below (gap = 288 - 248 = 40px)
+      mk("CL1", 20, 288, 180, 20),
+      mk("CL2", 20, 323, 180, 20),
+      mk("CL3", 20, 358, 180, 20),
+      mk("CR1", 260, 300, 180, 20),
+      mk("CR2", 260, 346, 180, 20),
+    ];
+
+    expect(orderRegions(items).map((b) => b.id)).toEqual([
+      "HEADER",
+      "F1L",
+      "F1V",
+      "F2L",
+      "F3L",
+      "F3Va",
+      "F3Vb",
+      "F4L",
+      "F5L",
+      "F5V",
+      "CL1",
+      "CL2",
+      "CL3",
+      "CR1",
+      "CR2",
+    ]);
+  });
+
+  it("keeps dual-sided scans with wide gutters and distant margin stamps in column-by-column order", () => {
+    // Wide gutter = 180px (9 * lineHeight). Distant margin stamp is 110px to the right of R1:
+    // even though 110 < 180, it exceeds the local word-spacing bound (2.5 * 20 = 50px).
+    const items: Block[] = [
+      mk("R2", 360, 100, 160, 20),
+      mk("L3", 20, 140, 160, 20),
+      mk("STAMP", 630, 60, 45, 20),
+      mk("R3", 360, 140, 160, 20),
+      mk("L1", 20, 60, 160, 20),
+      mk("R1", 360, 60, 160, 20),
+      mk("L2", 20, 100, 160, 20),
+    ];
+
+    expect(orderRegions(items).map((b) => b.id)).toEqual([
+      "L1",
+      "L2",
+      "L3",
+      "R1",
+      "STAMP",
+      "R2",
+      "R3",
+    ]);
+  });
+
+  it("splits columns vertically when the sparser column extends outside the denser column vertical span", () => {
+    // Left has 4 rows spanning y=60..195; right has 2 rows where R1 aligns with L4 (y=175)
+    // and R2 sits far below at y=240 (outside left's vertical span).
+    const items: Block[] = [
+      mk("L1", 20, 60, 150, 20),
+      mk("L2", 20, 100, 150, 20),
+      mk("L3", 20, 140, 150, 20),
+      mk("L4", 20, 180, 150, 20),
+      mk("R1", 250, 180, 150, 20),
+      mk("R2", 250, 240, 150, 20),
+    ];
+
+    expect(orderRegions(items).map((b) => b.id)).toEqual(["L1", "L2", "L3", "L4", "R1", "R2"]);
+  });
+
+  it("produces row-paired orderedLines, plainText, and proseText in finalizeDocumentOrder on split and sparse forms", async () => {
+    const { finalizeDocumentOrder } = await import("../ocr.worker");
+    const mkLine = (text: string, box: Box) => ({
+      box,
+      recognitionBox: box,
+      text,
+      confidence: 0.95,
+      ms: 4,
+      isTableCell: false,
+    });
+
+    // 6-row Nepali form with 2 blank optional fields (rows 3 & 5) and a split multi-word value on row 2
+    const rawLines = [
+      mkLine("काठमाडौँ", [280, 96, 80, 24]),
+      mkLine("लिङ्ग :", [20, 180, 110, 20]),
+      mkLine("महानगरपालिका", [384, 96, 110, 24]),
+      mkLine("नाम :", [20, 60, 110, 20]),
+      mkLine("२०५०-०५-१२", [280, 256, 130, 24]),
+      mkLine("वडा नं. :", [20, 140, 110, 20]),
+      mkLine("राम बहादुर", [280, 56, 140, 24]),
+      mkLine("ठेगाना :", [20, 100, 110, 20]),
+      mkLine("पुरुष", [280, 176, 80, 24]),
+      mkLine("फोन :", [20, 220, 110, 20]),
+      mkLine("जन्म मिति :", [20, 260, 110, 20]),
+    ];
+    const docBlocks = rawLines.map((line) => ({
+      box: line.box,
+      text: line.text,
+      kind: "prose" as const,
+    }));
+
+    const { orderedLines, plainText, proseText } = finalizeDocumentOrder(
+      rawLines,
+      docBlocks,
+      false,
+      (line) => line
+    );
+
+    const expected = [
+      "नाम :",
+      "राम बहादुर",
+      "ठेगाना :",
+      "काठमाडौँ",
+      "महानगरपालिका",
+      "वडा नं. :",
+      "लिङ्ग :",
+      "पुरुष",
+      "फोन :",
+      "जन्म मिति :",
+      "२०५०-०५-१२",
+    ];
+
+    expect(orderedLines.map((line) => line.text)).toEqual(expected);
+    expect(plainText).toBe(expected.join("\n\n"));
+    expect(proseText).toBe(expected.join("\n\n"));
+  });
 });
