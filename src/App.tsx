@@ -1,26 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, FileText, Plus, Trash2 } from "lucide-react";
 import {
+  applyNormalizedFieldEdit,
   buildMarkdown,
-  DOC_META,
   parseDocument,
   type DocType,
   type ExtractedField,
+  type StructuredTable,
 } from "./lib/docParsers";
-import {
-  bsToAd,
-  convertNepalArea,
-  neDigitsToAscii,
-  nprToWords,
-  snapDistrict,
-  snapMunicipality,
-  snapPersonName,
-  transliterateDeva,
-} from "./lib/nepaliGazetteer";
 import { ocrClient, type LineResult, type TableResult } from "./lib/ocrClient";
 import { ScanCanvas } from "./components/ScanCanvas";
 import { FieldEditor } from "./components/FieldEditor";
 import { CertificatePreview } from "./components/CertificatePreview";
+import { DocTypeSelector } from "./components/DocTypeSelector";
 
 type OutputTab = "fields" | "text" | "markdown" | "json" | "certificate";
 
@@ -29,8 +21,10 @@ interface PageCache {
   imageSize: { w: number; h: number };
   lines: LineResult[];
   tables: TableResult[];
+  structuredTables: StructuredTable[];
   plainText: string;
   docType: DocType;
+  detectedAuto: boolean;
   fields: ExtractedField[];
   snappedCount: number;
   avgConfidence: number;
@@ -51,8 +45,6 @@ interface PacketDoc {
   liveImageUrl: string | null;
   liveImageSize: { w: number; h: number } | null;
 }
-
-const DOC_TYPES: DocType[] = ["citizenship", "lalpurja", "tax_receipt", "tax_clearance"];
 
 async function renderPageToCanvas(
   file: File,
@@ -91,46 +83,6 @@ async function renderPageToCanvas(
   return { canvas: sourceCanvas, url, w: sourceCanvas.width, h: sourceCanvas.height, pageCount };
 }
 
-function buildFieldPatch(f: ExtractedField, rawText: string): Partial<ExtractedField> {
-  const val = rawText.trim();
-  const patch: Partial<ExtractedField> = { nepali: val, rawOcr: val, snapped: false };
-  if (f.key === "district" || f.key === "birthDistrict") {
-    const s = snapDistrict(val);
-    patch.nepali = s.nepali || val;
-    patch.english = s.english || transliterateDeva(neDigitsToAscii(val));
-    patch.snapped = s.snapped;
-    patch.badge = s.meta;
-  } else if (f.key === "municipality" || f.key === "birthMunicipality") {
-    const s = snapMunicipality(val);
-    patch.nepali = s.nepali || val;
-    patch.english = s.english || transliterateDeva(neDigitsToAscii(val));
-    patch.snapped = s.snapped;
-  } else if (
-    ["fullName", "fatherName", "motherName", "spouseName", "issuingOfficer", "ownerName", "taxpayerName", "applicantName"].includes(f.key)
-  ) {
-    const s = snapPersonName(val);
-    patch.nepali = s.nepali || val;
-    patch.english = s.english || transliterateDeva(neDigitsToAscii(val));
-    patch.snapped = s.snapped;
-  } else if (["dateOfBirth", "issueDate", "paymentDate"].includes(f.key)) {
-    const ad = bsToAd(val);
-    patch.english = ad ? `${neDigitsToAscii(val)} B.S. (${ad})` : transliterateDeva(neDigitsToAscii(val));
-    patch.badge = ad ? "B.S. → A.D." : undefined;
-  } else if (f.key === "area") {
-    const conv = convertNepalArea(val);
-    patch.english = conv ? `${neDigitsToAscii(val)} (${conv})` : neDigitsToAscii(val);
-  } else if (f.key === "totalPaid") {
-    patch.english = val ? `NPR ${neDigitsToAscii(val)}` : "";
-  } else if (
-    ["citizenshipNo", "fatherCitizenshipNo", "wardNo", "birthWardNo", "sheetNo", "kittaNo", "receiptNo", "fiscalYear", "refNo", "dispatchNo", "panNo"].includes(f.key)
-  ) {
-    patch.english = neDigitsToAscii(val);
-  } else {
-    patch.english = transliterateDeva(neDigitsToAscii(val));
-  }
-  return patch;
-}
-
 export default function App() {
   const [packet, setPacket] = useState<PacketDoc[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -145,7 +97,9 @@ export default function App() {
 
   const fallbackParsed = parseDocument([], defaultDocType);
   const activeDocType = activePageCache?.docType ?? defaultDocType;
+  const activeDetectedAuto = activePageCache?.detectedAuto ?? false;
   const activeFields = activePageCache?.fields ?? fallbackParsed.fields;
+  const activeStructuredTables = activePageCache?.structuredTables ?? fallbackParsed.tables ?? [];
   const activeLines =
     activeDoc !== null && activeDoc.scanningPage === activeDoc.currentPage
       ? activeDoc.liveLines
@@ -211,8 +165,10 @@ export default function App() {
                   imageSize: { w, h },
                   lines: finalLines,
                   tables: finalTables,
+                  structuredTables: parsed.tables ?? [],
                   plainText: plainText || finalLines.map((l) => l.text).join("\n"),
                   docType: parsed.docType,
+                  detectedAuto: parsed.detectedAuto,
                   fields: parsed.fields,
                   snappedCount: parsed.snappedCount,
                   avgConfidence: parsed.avgConfidence,
@@ -296,7 +252,9 @@ export default function App() {
         [d.currentPage]: {
           ...d.pages[d.currentPage],
           docType: newType,
+          detectedAuto: false,
           fields: parsed.fields,
+          structuredTables: parsed.tables ?? [],
           snappedCount: parsed.snappedCount,
         },
       },
@@ -321,19 +279,16 @@ export default function App() {
     if (!activeDoc || !activePageCache) return;
     updateDoc(activeDoc.id, (d) => {
       const pg = d.pages[d.currentPage];
-      const target = pg.fields.find((f) => f.key === fieldKey);
-      if (!target) return d;
-      const patch = buildFieldPatch(target, text);
-      let nextFields = pg.fields.map((f) => (f.key === fieldKey ? { ...f, ...patch } : f));
-      if (fieldKey === "totalPaid") {
-        const words = nprToWords(text);
-        if (words) nextFields = nextFields.map((f) => (f.key === "amountWords" ? { ...f, english: words } : f));
-      }
+      const nextFields = applyNormalizedFieldEdit(pg.fields, fieldKey, text, { snapNepali: true });
       return {
         ...d,
         pages: {
           ...d.pages,
-          [d.currentPage]: { ...pg, fields: nextFields, snappedCount: nextFields.filter((f) => f.snapped).length },
+          [d.currentPage]: {
+            ...pg,
+            fields: nextFields,
+            snappedCount: nextFields.filter((f) => f.snapped).length,
+          },
         },
       };
     });
@@ -346,7 +301,8 @@ export default function App() {
     activeDocType,
     activeFields,
     activeLines,
-    activeTables
+    activeTables,
+    activeStructuredTables
   );
   const jsonOut = JSON.stringify(
     {
@@ -357,6 +313,7 @@ export default function App() {
       fields: Object.fromEntries(
         activeFields.map((f) => [f.key, { nepali: f.nepali, english: f.english }])
       ),
+      ...(activeStructuredTables.length ? { structuredTables: activeStructuredTables } : {}),
       tables: activeTables.map((t) => ({
         box: t.box,
         rows: t.rows,
@@ -408,8 +365,8 @@ export default function App() {
         }}
       />
 
-      {/* COMPACT TOP BAR — zero taglines, zero shadows, zero status badges */}
-      <header className="no-print shrink-0 px-3 py-2 bg-[#F3EFE8] border-b border-[#DFD8CC] flex flex-wrap items-center justify-between gap-2">
+      {/* COMPACT TOP BAR — single row at 1280px, accessible grouped selector on all viewports */}
+      <header className="no-print shrink-0 px-3 py-2 bg-[#F3EFE8] border-b border-[#DFD8CC] flex items-center justify-between gap-2 relative z-30">
         <div className="flex items-center gap-2 min-w-0">
           <span className="text-sm font-bold tracking-tight text-[#1B365D] shrink-0">
             Pebble Lantern
@@ -417,7 +374,7 @@ export default function App() {
 
           {/* Compact Packet File Strip */}
           {packet.length > 0 && (
-            <div className="flex items-center gap-1 overflow-x-auto max-w-[46vw]">
+            <div className="flex items-center gap-1 overflow-x-auto max-w-[40vw]">
               {packet.map((doc) => {
                 const active = doc.id === activeDoc?.id;
                 return (
@@ -453,28 +410,17 @@ export default function App() {
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          <div className="hidden sm:flex items-center gap-0.5 p-0.5 rounded-full bg-[#EBE5DC] border border-[#DFD8CC]">
-            {DOC_TYPES.map((dt) => (
-              <button
-                key={dt}
-                type="button"
-                onClick={() => handleSwitchDocType(dt)}
-                className={`m3-flat px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer ${
-                  activeDocType === dt
-                    ? "bg-[#1B365D] text-white"
-                    : "text-[#4E5563] hover:bg-[#E2DBD0]"
-                }`}
-              >
-                {DOC_META[dt].short}
-              </button>
-            ))}
-          </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <DocTypeSelector
+            value={activeDocType}
+            detectedAuto={activeDetectedAuto}
+            onChange={handleSwitchDocType}
+          />
 
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="m3-flat inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#B84228] text-white text-xs font-semibold hover:bg-[#9D351E] cursor-pointer"
+            className="m3-flat h-8 inline-flex items-center gap-1 px-3.5 rounded-full bg-[#B84228] text-white text-xs font-semibold hover:bg-[#9D351E] cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Open</span>
@@ -578,7 +524,11 @@ export default function App() {
             )}
 
             {tab === "certificate" && (
-              <CertificatePreview docType={activeDocType} fields={activeFields} />
+              <CertificatePreview
+                docType={activeDocType}
+                fields={activeFields}
+                tables={activeStructuredTables}
+              />
             )}
           </div>
         </section>

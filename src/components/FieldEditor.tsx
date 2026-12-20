@@ -1,17 +1,7 @@
 import React from "react";
 import { RotateCcw } from "lucide-react";
-import type { ExtractedField } from "../lib/docParsers";
-import {
-  bsToAd,
-  convertNepalArea,
-  neDigitsToAscii,
-  NEPAL_DISTRICTS,
-  nprToWords,
-  snapDistrict,
-  snapMunicipality,
-  snapPersonName,
-  transliterateDeva,
-} from "../lib/nepaliGazetteer";
+import { normalizeFieldValue, type ExtractedField } from "../lib/docRegistry";
+import { NEPAL_DISTRICTS } from "../lib/nepaliGazetteer";
 
 interface FieldEditorProps {
   fields: ExtractedField[];
@@ -27,54 +17,17 @@ const GROUP_LABELS: Record<ExtractedField["group"], string> = {
   office: "Authority",
 };
 
-function toCleanEnglish(val: string): string {
-  const ascii = neDigitsToAscii(val)
-    .replace(/उ\.?\s*म\.?\s*न\.?\s*पा\.?/g, "Sub-Metropolitan")
-    .replace(/म\.?\s*न\.?\s*पा\.?/g, "Metropolitan")
-    .replace(/न\.?\s*पा\.?/g, "Municipality")
-    .replace(/गा\.?\s*[बव]ि\.?\s*स\.?/g, "V.D.C.")
-    .replace(/गा\.?\s*पा\.?/g, "Rural Municipality")
-    .replace(/[बव]डा\s*नं?\.?/g, "Ward No.")
-    .replace(/जिल्ला/g, "District");
-  return /[\u0900-\u097F]/.test(ascii) ? transliterateDeva(ascii) : ascii;
-}
-
 export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField }) => {
   const groups = Array.from(new Set(fields.map((f) => f.group)));
 
   const handleNepaliEdit = (f: ExtractedField, val: string) => {
-    const patch: Partial<ExtractedField> = { nepali: val, snapped: false };
-    if (f.key === "district" || f.key === "birthDistrict") {
-      const s = snapDistrict(val);
-      patch.english = s.english || toCleanEnglish(val);
-      patch.badge = s.meta;
-    } else if (f.key === "municipality" || f.key === "birthMunicipality") {
-      const s = snapMunicipality(val);
-      patch.english = s.english || toCleanEnglish(val);
-    } else if (
-      ["fullName", "fatherName", "motherName", "spouseName", "issuingOfficer", "ownerName", "taxpayerName", "applicantName"].includes(f.key)
-    ) {
-      const s = snapPersonName(val);
-      patch.english = s.english || toCleanEnglish(val);
-    } else if (["dateOfBirth", "issueDate", "paymentDate"].includes(f.key)) {
-      const ad = bsToAd(val);
-      patch.english = ad ? `${neDigitsToAscii(val)} B.S. (${ad})` : toCleanEnglish(val);
-      patch.badge = ad ? "B.S. → A.D." : undefined;
-    } else if (f.key === "area") {
-      const conv = convertNepalArea(val);
-      patch.english = conv ? `${neDigitsToAscii(val)} (${conv})` : toCleanEnglish(val);
-    } else if (f.key === "totalPaid") {
-      patch.english = val ? `NPR ${neDigitsToAscii(val)}` : "";
-      const w = nprToWords(val);
-      if (w) onChangeField("amountWords", { english: w });
-    } else if (
-      ["citizenshipNo", "fatherCitizenshipNo", "wardNo", "birthWardNo", "sheetNo", "kittaNo", "receiptNo", "fiscalYear", "refNo", "dispatchNo", "panNo"].includes(f.key)
-    ) {
-      patch.english = neDigitsToAscii(val);
-    } else {
-      patch.english = toCleanEnglish(val);
-    }
+    const { patch, derivedPatches } = normalizeFieldValue(f, val, { snapNepali: false });
     onChangeField(f.key, patch);
+    if (derivedPatches) {
+      for (const [derivedKey, derivedPatch] of Object.entries(derivedPatches)) {
+        onChangeField(derivedKey, derivedPatch);
+      }
+    }
   };
 
   return (
@@ -124,10 +77,10 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField 
                     )}
                   </div>
 
-                  {f.key !== "amountWords" ? (
+                  {!f.readOnlyNepali ? (
                     <input
                       type="text"
-                      list={f.key === "district" || f.key === "birthDistrict" ? "nepal-districts-list" : undefined}
+                      list={f.normalizer === "district" ? "nepal-districts-list" : undefined}
                       value={f.nepali}
                       onChange={(e) => handleNepaliEdit(f, e.target.value)}
                       placeholder={f.labelNe}
