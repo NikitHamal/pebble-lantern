@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, FileText, Plus, Trash2 } from "lucide-react";
 import {
-  buildMarkdown,
   DOC_META,
   parseDocument,
   type DocType,
   type ExtractedField,
 } from "./lib/docParsers";
+import { buildExportJson, buildMarkdown } from "./lib/export";
 import {
   bsToAd,
   convertNepalArea,
@@ -18,16 +18,23 @@ import {
   snapPersonName,
   transliterateDeva,
 } from "./lib/nepaliGazetteer";
+import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
+import { canvasToBlobUrl, collectBlobUrls, revokeRemovedBlobUrls } from "./lib/blobPreview";
 import { ocrClient, type LineResult, type TableResult } from "./lib/ocrClient";
+import { boundedSize, LIMITS, validateFile } from "./lib/limits";
+import { nextPageRotation, prepareCanvas, type PageRotation } from "./lib/preprocess";
 import { ScanCanvas } from "./components/ScanCanvas";
 import { FieldEditor } from "./components/FieldEditor";
 import { CertificatePreview } from "./components/CertificatePreview";
+import { TablePreview } from "./components/TablePreview";
 
-type OutputTab = "fields" | "text" | "markdown" | "json" | "certificate";
+type OutputTab = "fields" | "tables" | "text" | "markdown" | "json" | "certificate";
 
 interface PageCache {
   imageUrl: string;
   imageSize: { w: number; h: number };
+  rotation: PageRotation;
+  deskewAngle: number;
   lines: LineResult[];
   tables: TableResult[];
   plainText: string;
@@ -44,6 +51,7 @@ interface PacketDoc {
   file: File;
   pageCount: number;
   currentPage: number;
+  rotations: Record<number, PageRotation>;
   pages: Record<number, PageCache>;
   scanningPage: number | null;
   statusText: string;
@@ -57,9 +65,21 @@ const DOC_TYPES: DocType[] = ["citizenship", "lalpurja", "tax_receipt", "tax_cle
 
 async function renderPageToCanvas(
   file: File,
-  pageNumber = 1
-): Promise<{ canvas: HTMLCanvasElement; url: string; w: number; h: number; pageCount: number }> {
+  pageNumber = 1,
+  rotation: PageRotation = 0
+): Promise<{
+  rgba: ArrayBuffer;
+  url: string;
+  w: number;
+  h: number;
+  pageCount: number;
+  rotation: PageRotation;
+  deskewAngle: number;
+}> {
+  validateFile(file);
+
   let sourceCanvas: HTMLCanvasElement;
+  let ctx: CanvasRenderingContext2D | null;
   let pageCount = 1;
 
   if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
@@ -69,27 +89,77 @@ async function renderPageToCanvas(
       import.meta.url
     ).toString();
     const buf = await file.arrayBuffer();
-    const pdf = await pdfjs.getDocument({ data: buf }).promise;
-    pageCount = pdf.numPages;
-    const clampedPage = Math.max(1, Math.min(pageNumber, pageCount));
-    const page = await pdf.getPage(clampedPage);
-    const vp = page.getViewport({ scale: 2.2 });
-    sourceCanvas = document.createElement("canvas");
-    sourceCanvas.width = vp.width;
-    sourceCanvas.height = vp.height;
-    await page.render({ canvasContext: sourceCanvas.getContext("2d")!, viewport: vp }).promise;
+    const loadingTask = pdfjs.getDocument({
+      data: buf,
+      isEvalSupported: false,
+      maxImageSize: LIMITS.sourcePixels,
+    });
+    let pdf: PDFDocumentProxy | null = null;
+    let page: PDFPageProxy | null = null;
+    try {
+      pdf = await loadingTask.promise;
+      pageCount = pdf.numPages;
+      if (pageCount > LIMITS.pages) {
+        throw new Error(`This PDF exceeds ${LIMITS.pages} pages. Split it into smaller documents.`);
+      }
+      const clampedPage = Math.max(1, Math.min(pageNumber, pageCount));
+      page = await pdf.getPage(clampedPage);
+      const base = page.getViewport({ scale: 1 });
+      const desired = boundedSize(base.width * 2.2, base.height * 2.2);
+      const vp = page.getViewport({
+        scale: Math.min(desired.width / base.width, desired.height / base.height),
+      });
+      sourceCanvas = document.createElement("canvas");
+      sourceCanvas.width = Math.max(1, Math.min(desired.width, Math.floor(vp.width)));
+      sourceCanvas.height = Math.max(1, Math.min(desired.height, Math.floor(vp.height)));
+      ctx = sourceCanvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) throw new Error("Unable to render this PDF page.");
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    } finally {
+      page?.cleanup();
+      if (pdf) {
+        await pdf.destroy().catch(() => {});
+      } else {
+        await loadingTask.destroy().catch(() => {});
+      }
+    }
   } else {
     const bmp = await createImageBitmap(file);
-    const scale = Math.min(1, 2200 / Math.max(bmp.width, bmp.height));
-    sourceCanvas = document.createElement("canvas");
-    sourceCanvas.width = Math.round(bmp.width * scale);
-    sourceCanvas.height = Math.round(bmp.height * scale);
-    sourceCanvas.getContext("2d")!.drawImage(bmp, 0, 0, sourceCanvas.width, sourceCanvas.height);
-    bmp.close();
+    try {
+      if (bmp.width * bmp.height > LIMITS.sourcePixels) {
+        throw new Error("This image exceeds 50 megapixels. Resize it before importing.");
+      }
+      const target = boundedSize(bmp.width, bmp.height);
+      sourceCanvas = document.createElement("canvas");
+      sourceCanvas.width = target.width;
+      sourceCanvas.height = target.height;
+      ctx = sourceCanvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) throw new Error("Unable to render this image.");
+      ctx.drawImage(bmp, 0, 0, sourceCanvas.width, sourceCanvas.height);
+    } finally {
+      bmp.close();
+    }
   }
 
-  const url = sourceCanvas.toDataURL("image/jpeg", 0.9);
-  return { canvas: sourceCanvas, url, w: sourceCanvas.width, h: sourceCanvas.height, pageCount };
+  const prepared = prepareCanvas(sourceCanvas, rotation, true, 15);
+  const preparedCtx = prepared.canvas.getContext("2d", { willReadFrequently: true });
+  if (!preparedCtx) throw new Error("Failed to acquire 2D canvas context.");
+  const url = await canvasToBlobUrl(prepared.canvas, "image/jpeg", 0.9);
+  try {
+    const imgData = preparedCtx.getImageData(0, 0, prepared.canvas.width, prepared.canvas.height);
+    return {
+      rgba: imgData.data.buffer,
+      url,
+      w: prepared.canvas.width,
+      h: prepared.canvas.height,
+      pageCount,
+      rotation: prepared.rotation,
+      deskewAngle: prepared.deskewAngle,
+    };
+  } catch (err) {
+    URL.revokeObjectURL(url);
+    throw err;
+  }
 }
 
 function buildFieldPatch(f: ExtractedField, rawText: string): Partial<ExtractedField> {
@@ -138,10 +208,15 @@ export default function App() {
   const [tab, setTab] = useState<OutputTab>("fields");
   const [defaultDocType, setDefaultDocType] = useState<DocType>("citizenship");
   const [draftFieldsByType, setDraftFieldsByType] = useState<Partial<Record<DocType, ExtractedField[]>>>({});
-  const [blurBoost, setBlurBoost] = useState(true);
+  const [blurBoost, setBlurBoost] = useState(false);
+  const [notebookMode, setNotebookMode] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const packetRef = useRef<PacketDoc[]>(packet);
+  packetRef.current = packet;
+  const mountedRef = useRef(true);
+  const prevBlobUrlsRef = useRef<Set<string>>(new Set());
   const activeDoc = packet.find((d) => d.id === activeId) || packet[0] || null;
   const activePageCache = activeDoc ? activeDoc.pages[activeDoc.currentPage] ?? null : null;
 
@@ -156,12 +231,36 @@ export default function App() {
     activeDoc !== null && activeDoc.scanningPage === activeDoc.currentPage
       ? activeDoc.liveTables
       : activePageCache?.tables ?? [];
-  const activeImageUrl = activePageCache?.imageUrl ?? activeDoc?.liveImageUrl ?? null;
-  const activeImageSize = activePageCache?.imageSize ?? activeDoc?.liveImageSize ?? null;
+  const activeImageUrl =
+    activeDoc !== null && activeDoc.scanningPage === activeDoc.currentPage
+      ? activeDoc.liveImageUrl ?? activePageCache?.imageUrl ?? null
+      : activePageCache?.imageUrl ?? activeDoc?.liveImageUrl ?? null;
+  const activeImageSize =
+    activeDoc !== null && activeDoc.scanningPage === activeDoc.currentPage
+      ? activeDoc.liveImageSize ?? activePageCache?.imageSize ?? null
+      : activePageCache?.imageSize ?? activeDoc?.liveImageSize ?? null;
+  const activeRotation: PageRotation =
+    activeDoc ? activeDoc.rotations[activeDoc.currentPage] ?? activePageCache?.rotation ?? 0 : 0;
+  const activeDeskewAngle = activePageCache?.deskewAngle ?? 0;
   const isScanning = activeDoc !== null && activeDoc.scanningPage !== null;
 
   useEffect(() => {
     return ocrClient.subscribeCache(() => {});
+  }, []);
+
+  useEffect(() => {
+    const currentUrls = collectBlobUrls(packet);
+    revokeRemovedBlobUrls(prevBlobUrlsRef.current, currentUrls);
+    prevBlobUrlsRef.current = currentUrls;
+  }, [packet]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      revokeRemovedBlobUrls(prevBlobUrlsRef.current, new Set());
+      prevBlobUrlsRef.current.clear();
+    };
   }, []);
 
   const updateDoc = useCallback((id: string, updater: (doc: PacketDoc) => PacketDoc) => {
@@ -169,33 +268,53 @@ export default function App() {
   }, []);
 
   const scanPage = useCallback(
-    async (docId: string, file: File, pageNum: number, boost: boolean, forcedType?: DocType) => {
+    async (
+      docId: string,
+      file: File,
+      pageNum: number,
+      boost: boolean,
+      forcedType?: DocType,
+      rotation: PageRotation = 0,
+      notebook = false
+    ) => {
       updateDoc(docId, (d) => ({
         ...d,
         currentPage: pageNum,
         scanningPage: pageNum,
-        statusText: `Scanning page ${pageNum}…`,
+        rotations: { ...d.rotations, [pageNum]: rotation },
+        statusText: `Preparing page ${pageNum}…`,
         liveLines: [],
         liveTables: [],
       }));
 
       try {
-        const { canvas, url, w, h, pageCount } = await renderPageToCanvas(file, pageNum);
+        const { rgba, url, w, h, pageCount, deskewAngle } = await renderPageToCanvas(
+          file,
+          pageNum,
+          rotation
+        );
+        if (!mountedRef.current || !packetRef.current.some((d) => d.id === docId)) {
+          if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+          return;
+        }
         updateDoc(docId, (d) => ({
           ...d,
           pageCount,
           currentPage: Math.min(pageNum, pageCount),
           liveImageUrl: url,
           liveImageSize: { w, h },
-          statusText: "Recognizing text…",
+          statusText:
+            Math.abs(deskewAngle) >= 0.5
+              ? `Deskewed ${deskewAngle > 0 ? "-" : "+"}${Math.abs(deskewAngle).toFixed(1)}° · Recognizing text…`
+              : "Recognizing text…",
         }));
 
         await new Promise<void>((resolve, reject) => {
           const streamed: LineResult[] = [];
           const streamedTables: TableResult[] = [];
           ocrClient.run(
-            canvas,
-            "auto",
+            { rgba, width: w, height: h, blurBoost: boost },
+            notebook ? "notebook" : "auto",
             {
               onStatus: (text) => updateDoc(docId, (d) => ({ ...d, statusText: text })),
               onLine: (line) => {
@@ -211,6 +330,8 @@ export default function App() {
                 const pageData: PageCache = {
                   imageUrl: url,
                   imageSize: { w, h },
+                  rotation,
+                  deskewAngle,
                   lines: finalLines,
                   tables: finalTables,
                   plainText: plainText || finalLines.map((l) => l.text).join("\n"),
@@ -230,12 +351,17 @@ export default function App() {
               },
               onError: (msg) => reject(new Error(msg)),
             },
-            { denoise: boost, suppressRed: false, deskew: true }
+            { denoise: true, suppressRed: notebook, deskew: false, blurBoost: boost }
           );
         });
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
-        updateDoc(docId, (d) => ({ ...d, scanningPage: null, statusText: msg }));
+        updateDoc(docId, (d) => ({
+          ...d,
+          scanningPage: null,
+          liveImageUrl: d.pages[pageNum]?.imageUrl ?? d.liveImageUrl,
+          statusText: msg,
+        }));
       }
     },
     [updateDoc]
@@ -254,6 +380,7 @@ export default function App() {
         file,
         pageCount: 1,
         currentPage: 1,
+        rotations: { 1: 0 },
         pages: {},
         scanningPage: null,
         statusText: "",
@@ -267,24 +394,32 @@ export default function App() {
       setActiveId(created[0].id);
 
       for (const doc of created) {
-        await scanPage(doc.id, doc.file, 1, blurBoost);
+        await scanPage(doc.id, doc.file, 1, blurBoost, undefined, 0, notebookMode);
       }
     },
-    [blurBoost, scanPage]
+    [blurBoost, notebookMode, scanPage]
   );
 
   // Instant 0ms switch for already-scanned pages; only scans if not in page cache!
   const handlePageChange = (nextPage: number) => {
     if (!activeDoc) return;
     if (activeDoc.pages[nextPage]) {
+      const cached = activeDoc.pages[nextPage];
       updateDoc(activeDoc.id, (d) => ({
         ...d,
         currentPage: nextPage,
-        statusText: `${d.pages[nextPage].lines.length} lines (cached)`,
+        statusText: `${cached.lines.length} lines${cached.tables.length ? ` · ${cached.tables.length} ${cached.tables.length === 1 ? "table" : "tables"}` : ""} (cached)`,
       }));
     } else {
-      scanPage(activeDoc.id, activeDoc.file, nextPage, blurBoost);
+      const rot = activeDoc.rotations[nextPage] ?? 0;
+      scanPage(activeDoc.id, activeDoc.file, nextPage, blurBoost, undefined, rot, notebookMode);
     }
+  };
+
+  const handleRotatePage = () => {
+    if (!activeDoc || isScanning) return;
+    const nextRot = nextPageRotation(activeRotation);
+    scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, nextRot, notebookMode);
   };
 
   const handleSwitchDocType = (newType: DocType) => {
@@ -359,33 +494,15 @@ export default function App() {
     activeLines,
     activeTables
   );
-  const jsonOut = JSON.stringify(
-    {
-      file: activeDoc?.name || null,
-      page: activeDoc?.currentPage || 1,
-      pageCount: activeDoc?.pageCount || 1,
-      documentType: activeDocType,
-      fields: Object.fromEntries(
-        activeFields.map((f) => [f.key, { nepali: f.nepali, english: f.english }])
-      ),
-      tables: activeTables.map((t) => ({
-        box: t.box,
-        rows: t.rows,
-        cols: t.cols,
-        grid: t.grid,
-        cells: t.cells,
-        markdown: t.markdown,
-      })),
-      lines: activeLines.map((l) => ({
-        text: l.text,
-        confidence: +l.confidence.toFixed(3),
-        box: l.box,
-        ...(l.review ? { review: true } : {}),
-      })),
-    },
-    null,
-    2
-  );
+  const jsonOut = buildExportJson({
+    file: activeDoc?.name || null,
+    page: activeDoc?.currentPage || 1,
+    pageCount: activeDoc?.pageCount || 1,
+    documentType: activeDocType,
+    fields: activeFields,
+    tables: activeTables,
+    lines: activeLines,
+  });
 
   const activeRawContent = tab === "text" ? rawTextOut : tab === "markdown" ? markdownOut : jsonOut;
 
@@ -501,9 +618,12 @@ export default function App() {
             imageUrl={activeImageUrl}
             imageSize={activeImageSize}
             lines={activeLines}
+            tables={activeTables}
             fields={activeFields}
             pageCount={activeDoc?.pageCount ?? 1}
             currentPage={activeDoc?.currentPage ?? 1}
+            rotation={activeRotation}
+            deskewAngle={activeDeskewAngle}
             isRunning={isScanning}
             statusText={activeDoc?.statusText ?? ""}
             blurBoost={blurBoost}
@@ -511,21 +631,30 @@ export default function App() {
               const next = !blurBoost;
               setBlurBoost(next);
               if (activeDoc) {
-                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, next, activeDocType);
+                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, next, activeDocType, activeRotation, notebookMode);
               }
             }}
+            notebookMode={notebookMode}
+            onToggleNotebookMode={() => {
+              const next = !notebookMode;
+              setNotebookMode(next);
+              if (activeDoc) {
+                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, activeRotation, next);
+              }
+            }}
+            onRotate={handleRotatePage}
             onFileSelected={(file) => handleFilesAdded([file])}
             onPageChange={handlePageChange}
             onAssignLineToField={handleAssignLineToField}
             onRescan={() => {
               if (activeDoc) {
-                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType);
+                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, activeRotation, notebookMode);
               }
             }}
           />
         </section>
 
-        {/* RIGHT PANE: Side OCR Output (Fields | Text | Markdown | JSON | Certificate) */}
+        {/* RIGHT PANE: Side OCR Output (Fields | Tables | Text | Markdown | JSON | Certificate) */}
         <section className="lg:col-span-7 min-h-[52vh] lg:min-h-0 lg:h-full flex flex-col bg-[#F3EFE8] rounded-2xl border border-[#DFD8CC] overflow-hidden">
           {/* Segmented Output Tabs */}
           <div className="no-print shrink-0 px-2.5 py-2 bg-[#EBE5DC] border-b border-[#DFD8CC] flex flex-wrap items-center justify-between gap-1.5">
@@ -533,6 +662,7 @@ export default function App() {
               {(
                 [
                   ["fields", "Fields"],
+                  ["tables", activeTables.length ? `Tables (${activeTables.length})` : "Tables"],
                   ["text", "Text"],
                   ["markdown", "Markdown"],
                   ["json", "JSON"],
@@ -579,8 +709,20 @@ export default function App() {
           {/* Active Output Content */}
           <div className="flex-1 min-h-0 overflow-hidden bg-[#FAF8F5]">
             {tab === "fields" && (
-              <FieldEditor fields={activeFields} onChangeField={handleChangeField} />
+              <div className="h-full overflow-y-auto">
+                <FieldEditor fields={activeFields} onChangeField={handleChangeField} />
+                {activeTables.length > 0 && (
+                  <div className="px-3 pb-3">
+                    <div className="px-2 pb-1.5 text-[10px] font-bold uppercase tracking-wider text-[#B84228]">
+                      Detected Tables ({activeTables.length})
+                    </div>
+                    <TablePreview tables={activeTables} compact />
+                  </div>
+                )}
+              </div>
             )}
+
+            {tab === "tables" && <TablePreview tables={activeTables} />}
 
             {(tab === "text" || tab === "markdown" || tab === "json") && (
               <pre className="h-full overflow-auto p-3.5 text-xs leading-relaxed font-mono text-[#191C20] whitespace-pre-wrap break-words select-all">

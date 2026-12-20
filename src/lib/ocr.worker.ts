@@ -6,7 +6,9 @@
    script-aware CTC recognition without ever blocking the browser UI thread. */
 
 import * as ort from "onnxruntime-web/wasm";
+import manifest from "../../models.lock.json";
 import {
+  applySoftBlurBoost,
   dbBoxes,
   dbInputSize,
   estimateSkewAngle,
@@ -15,6 +17,7 @@ import {
   readingOrder,
   resizeRegion,
   rotateRgba,
+  shouldSuppressRed,
   splitTallBoxes,
   splitWideBox,
   suppressRedMarks,
@@ -23,13 +26,18 @@ import {
 } from "./detect";
 import { orderRegions } from "./layout";
 import {
+  BATCH_MAX_SIZE,
+  BATCH_MAX_WIDTH_RATIO,
+  decodeAndSummarize,
+  groupWidthBuckets,
   keepLine,
   makeGroups,
+  packBatchTensor,
   REVIEW_CONFIDENCE_THRESHOLD,
-  scriptDecode,
   selectRetryResult,
+  shouldRetryPadded,
   stitchWideSegments,
-  summarizePath,
+  validTimesteps,
   type Groups,
   type LineResult,
 } from "./recognition";
@@ -41,6 +49,7 @@ export type RunOptions = {
   denoise?: boolean;
   suppressRed?: boolean;
   deskew?: boolean;
+  blurBoost?: boolean;
 };
 export type TableCellResult = {
   row: number;
@@ -77,6 +86,7 @@ type WorkerIn =
       rgba: ArrayBuffer;
       width: number;
       height: number;
+      blurBoost?: boolean;
       mode: LayoutMode;
       options?: RunOptions;
     };
@@ -89,15 +99,117 @@ type WorkerOut =
   | { type: "done"; jobId: number; lines: LineResult[]; tables: TableResult[]; plainText: string; totalMs: number; cached: boolean }
   | { type: "error"; jobId: number; message: string };
 
-const CACHE_NAME = "glyph-ocr-v1-preview-assets";
+export const CACHE_NAME =
+  "glyph-ocr-" + manifest.assets.map((asset) => asset.sha256.slice(0, 12)).join("-");
 const MODEL_FILE = "glyph-core.int8.onnx";
 const CHARSET_FILE = "charset.json";
 const DET_FILE = "det.onnx";
+const SHA256_HEADER = "X-Glyph-SHA256";
+const MODEL_BYTES = manifest.assets.find((entry) => entry.name === MODEL_FILE)?.bytes ?? 6_310_595;
+const DET_BYTES = manifest.assets.find((entry) => entry.name === DET_FILE)?.bytes ?? 2_429_873;
+
+class SecureContextRequiredError extends Error {}
+
+export async function verifyAsset(buffer: ArrayBuffer, name: string) {
+  const asset = manifest.assets.find((entry) => entry.name === name);
+  if (!asset || buffer.byteLength !== asset.bytes) {
+    throw new Error(`Invalid model asset: ${name}. Run asset setup or reload to retry.`);
+  }
+  if (typeof crypto === "undefined" || !crypto.subtle) {
+    throw new SecureContextRequiredError(
+      "Model verification requires HTTPS or localhost. Open the secure version of this site."
+    );
+  }
+  const digest = await crypto.subtle.digest("SHA-256", buffer);
+  const hash = Array.from(new Uint8Array(digest))
+    .map((n) => n.toString(16).padStart(2, "0"))
+    .join("");
+  if (hash !== asset.sha256) {
+    throw new Error(`Model integrity check failed: ${name}. Reload to download a verified copy.`);
+  }
+  return asset;
+}
+
+type AssetDownloadState = {
+  loaded: number;
+  total: number;
+  active: boolean;
+  done: boolean;
+};
+
+class DownloadProgressTracker {
+  private assets = new Map<string, AssetDownloadState>();
+  private maxPct = 0;
+
+  register(key: string, expectedBytes: number) {
+    const existing = this.assets.get(key);
+    if (existing && !existing.done) return;
+    this.assets.set(key, { loaded: 0, total: Math.max(0, expectedBytes), active: true, done: false });
+  }
+
+  update(key: string, loaded: number, total: number): { loaded: number; total: number; pct: number; multi: boolean } {
+    const safeTotal = Math.max(total, loaded, 1);
+    const entry = this.assets.get(key);
+    if (entry) {
+      entry.loaded = Math.min(loaded, safeTotal);
+      entry.total = safeTotal;
+      entry.active = true;
+      entry.done = false;
+    } else {
+      this.assets.set(key, { loaded: Math.min(loaded, safeTotal), total: safeTotal, active: true, done: false });
+    }
+    let sumLoaded = 0;
+    let sumTotal = 0;
+    for (const item of this.assets.values()) {
+      sumLoaded += item.loaded;
+      sumTotal += item.total;
+    }
+    const rawPct = sumTotal > 0 ? Math.min(100, Math.round((sumLoaded / sumTotal) * 100)) : 0;
+    this.maxPct = Math.max(this.maxPct, rawPct);
+    return { loaded: sumLoaded, total: sumTotal, pct: this.maxPct, multi: this.assets.size > 1 };
+  }
+
+  complete(key: string, fromCache: boolean): boolean {
+    const entry = this.assets.get(key);
+    if (entry) {
+      if (fromCache) {
+        this.assets.delete(key);
+      } else {
+        entry.loaded = entry.total;
+        entry.active = false;
+        entry.done = true;
+      }
+    }
+    const allDone = !this.hasActiveDownloads();
+    if (allDone) this.reset();
+    return allDone;
+  }
+
+  fail(key: string): boolean {
+    this.assets.delete(key);
+    const allDone = !this.hasActiveDownloads();
+    if (allDone) this.reset();
+    return allDone;
+  }
+
+  hasActiveDownloads(): boolean {
+    for (const entry of this.assets.values()) {
+      if (entry.active && !entry.done) return true;
+    }
+    return false;
+  }
+
+  reset() {
+    this.assets.clear();
+    this.maxPct = 0;
+  }
+}
 
 let configuredOrt = false;
 let modelPromise: Promise<LoadedModel> | null = null;
 let detectorPromise: Promise<ort.InferenceSession> | null = null;
 let latestJobId = 0;
+const downloadProgress = new DownloadProgressTracker();
 
 function post(msg: WorkerOut) {
   (self as unknown as DedicatedWorkerGlobalScope).postMessage(msg);
@@ -112,63 +224,107 @@ function configureOrt(baseUrl: string) {
   configuredOrt = true;
 }
 
-async function fetchCached(
+export async function fetchCached(
   url: string,
   onProgress?: (loadedBytes: number, totalBytes: number) => void
 ): Promise<{ buffer: ArrayBuffer; fromCache: boolean }> {
-  const hasCache = typeof caches !== "undefined";
-  if (hasCache) {
+  const name = new URL(url).pathname.split("/").pop() ?? "";
+  const asset = manifest.assets.find((entry) => entry.name === name);
+  if (!asset) {
+    throw new Error(`Unknown model asset: ${name}`);
+  }
+
+  let cache: Cache | undefined;
+  if (typeof caches !== "undefined") {
     try {
-      const cache = await caches.open(CACHE_NAME);
+      cache = await caches.open(CACHE_NAME);
       const hit = await cache.match(url);
       if (hit) {
-        return { buffer: await hit.arrayBuffer(), fromCache: true };
+        const buffer = await hit.arrayBuffer();
+        try {
+          await verifyAsset(buffer, name);
+          return { buffer, fromCache: true };
+        } catch (err) {
+          if (err instanceof SecureContextRequiredError) throw err;
+          await cache.delete(url);
+        }
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof SecureContextRequiredError) throw err;
       // CacheStorage disabled in private mode; fall through to network
     }
   }
 
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Failed to fetch ${url.split("/").pop()} (${res.status})`);
-
-  const total = Number(res.headers.get("content-length") || 0);
-  let buffer: ArrayBuffer;
-
-  if (res.body && total > 0 && onProgress) {
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let loaded = 0;
-    let lastEmit = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        chunks.push(value);
-        loaded += value.byteLength;
-        const now = performance.now();
-        if (now - lastEmit > 80 || loaded >= total) {
-          lastEmit = now;
-          onProgress(loaded, total);
-        }
-      }
-    }
-    const merged = new Uint8Array(loaded);
-    let offset = 0;
-    for (const c of chunks) {
-      merged.set(c, offset);
-      offset += c.byteLength;
-    }
-    buffer = merged.buffer;
-  } else {
-    buffer = await res.arrayBuffer();
+  if (typeof crypto === "undefined" || !crypto.subtle) {
+    throw new SecureContextRequiredError(
+      "Model verification requires HTTPS or localhost. Open the secure version of this site."
+    );
   }
 
-  if (hasCache) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Failed to fetch ${name} (${res.status})`);
+
+  const merged = new Uint8Array(asset.bytes);
+  let loaded = 0;
+
+  if (res.body) {
+    const reader = res.body.getReader();
+    let lastEmit = 0;
     try {
-      const cache = await caches.open(CACHE_NAME);
-      const contentType = url.endsWith(".json") ? "application/json" : "application/octet-stream";
-      await cache.put(url, new Response(buffer.slice(0), { headers: { "Content-Type": contentType } }));
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          if (loaded + value.byteLength > asset.bytes) {
+            throw new Error(`Invalid model asset size: ${name} exceeds expected ${asset.bytes} bytes.`);
+          }
+          merged.set(value, loaded);
+          loaded += value.byteLength;
+          if (onProgress) {
+            const now = performance.now();
+            if (now - lastEmit > 80 || loaded >= asset.bytes) {
+              lastEmit = now;
+              onProgress(loaded, asset.bytes);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
+    } finally {
+      reader.releaseLock();
+    }
+  } else {
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.byteLength > asset.bytes) {
+      throw new Error(`Invalid model asset size: ${name} exceeds expected ${asset.bytes} bytes.`);
+    }
+    merged.set(bytes);
+    loaded = bytes.byteLength;
+  }
+
+  if (loaded !== asset.bytes) {
+    throw new Error(
+      `Invalid model asset size: ${name} (expected ${asset.bytes} bytes, received ${loaded} bytes).`
+    );
+  }
+
+  const buffer = merged.buffer;
+  await verifyAsset(buffer, name);
+
+  if (cache) {
+    try {
+      const contentType = name.endsWith(".json") ? "application/json" : "application/octet-stream";
+      await cache.put(
+        url,
+        new Response(buffer.slice(0), {
+          headers: {
+            "Content-Type": contentType,
+            [SHA256_HEADER]: asset.sha256,
+          },
+        })
+      );
     } catch {
       // Ignore quota or private-mode cache errors
     }
@@ -181,23 +337,41 @@ async function getModel(baseUrl: string, jobId: number): Promise<LoadedModel> {
   configureOrt(baseUrl);
   if (!modelPromise) {
     const modelsBase = new URL("models/", baseUrl).href;
+    downloadProgress.register(MODEL_FILE, MODEL_BYTES);
     modelPromise = (async () => {
       const [modelRes, charsetRes] = await Promise.all([
         fetchCached(modelsBase + MODEL_FILE, (loaded, total) => {
-          const pct = Math.min(100, Math.round((loaded / total) * 100));
-          const mb = (loaded / 1e6).toFixed(1);
-          const totMb = (total / 1e6).toFixed(1);
-          post({ type: "status", jobId, text: `Downloading Glyph Core (${mb} / ${totMb} MB)…`, downloadPct: pct });
+          const progress = downloadProgress.update(MODEL_FILE, loaded, total);
+          const mb = (progress.loaded / 1e6).toFixed(1);
+          const totMb = (progress.total / 1e6).toFixed(1);
+          post({
+            type: "status",
+            jobId: latestJobId || jobId,
+            text: progress.multi
+              ? `Downloading OCR models (${mb} / ${totMb} MB)…`
+              : `Downloading Glyph Core (${mb} / ${totMb} MB)…`,
+            downloadPct: progress.pct,
+          });
         }),
         fetchCached(modelsBase + CHARSET_FILE),
       ]);
-      post({
-        type: "status",
-        jobId,
-        text: modelRes.fromCache ? "Initializing cached model…" : "Initializing WebAssembly model…",
-        downloadPct: null,
-        cached: true,
-      });
+      const allDownloadsDone = downloadProgress.complete(MODEL_FILE, modelRes.fromCache);
+      const text = modelRes.fromCache ? "Initializing cached model…" : "Initializing WebAssembly model…";
+      if (allDownloadsDone) {
+        post({
+          type: "status",
+          jobId: latestJobId || jobId,
+          text,
+          downloadPct: null,
+          cached: await checkCached(baseUrl),
+        });
+      } else {
+        post({
+          type: "status",
+          jobId: latestJobId || jobId,
+          text,
+        });
+      }
       const meta = JSON.parse(new TextDecoder().decode(charsetRes.buffer));
       const session = await ort.InferenceSession.create(modelRes.buffer, {
         executionProviders: ["wasm"],
@@ -211,6 +385,7 @@ async function getModel(baseUrl: string, jobId: number): Promise<LoadedModel> {
         geo: { height: g.height ?? 64, wstretch: g.wstretch ?? 1, wmax: g.wmax ?? 896 },
       };
     })().catch((err) => {
+      downloadProgress.fail(MODEL_FILE);
       modelPromise = null;
       throw err;
     });
@@ -222,17 +397,43 @@ async function getDetector(baseUrl: string, jobId: number): Promise<ort.Inferenc
   configureOrt(baseUrl);
   if (!detectorPromise) {
     const modelsBase = new URL("models/", baseUrl).href;
+    downloadProgress.register(DET_FILE, DET_BYTES);
     detectorPromise = (async () => {
       const detRes = await fetchCached(modelsBase + DET_FILE, (loaded, total) => {
-        const pct = Math.min(100, Math.round((loaded / total) * 100));
-        post({ type: "status", jobId, text: `Downloading text detector (${pct}%)…`, downloadPct: pct });
+        const progress = downloadProgress.update(DET_FILE, loaded, total);
+        const mb = (progress.loaded / 1e6).toFixed(1);
+        const totMb = (progress.total / 1e6).toFixed(1);
+        post({
+          type: "status",
+          jobId: latestJobId || jobId,
+          text: progress.multi
+            ? `Downloading OCR models (${mb} / ${totMb} MB)…`
+            : `Downloading text detector (${progress.pct}%)…`,
+          downloadPct: progress.pct,
+        });
       });
-      post({ type: "status", jobId, text: "Initializing text detector…", downloadPct: null });
+      const allDownloadsDone = downloadProgress.complete(DET_FILE, detRes.fromCache);
+      if (allDownloadsDone) {
+        post({
+          type: "status",
+          jobId: latestJobId || jobId,
+          text: "Initializing text detector…",
+          downloadPct: null,
+          cached: await checkCached(baseUrl),
+        });
+      } else {
+        post({
+          type: "status",
+          jobId: latestJobId || jobId,
+          text: "Initializing text detector…",
+        });
+      }
       return ort.InferenceSession.create(detRes.buffer, {
         executionProviders: ["wasm"],
         graphOptimizationLevel: "all",
       });
     })().catch((err) => {
+      downloadProgress.fail(DET_FILE);
       detectorPromise = null;
       throw err;
     });
@@ -282,20 +483,25 @@ function rgbaToDbTensor(rgba: Uint8ClampedArray, W: number, H: number, nw: numbe
   return out;
 }
 
-export async function detectBoxes(det: ort.InferenceSession, rgba: Uint8ClampedArray, W: number, H: number): Promise<Box[]> {
+export async function detectBoxes(
+  det: ort.InferenceSession,
+  rgba: Uint8ClampedArray,
+  W: number,
+  H: number
+): Promise<Box[]> {
   const { nh, nw } = dbInputSize(W, H);
   const input = rgbaToDbTensor(rgba, W, H, nw, nh);
   const inputTensor = new ort.Tensor("float32", input, [1, 3, nh, nw]);
-  let out: ort.InferenceSession.OnnxValueMapType | undefined;
+  let out: Record<string, ort.Tensor> | null = null;
   try {
     out = await det.run({ [det.inputNames[0]]: inputTensor });
     const pm = out[det.outputNames[0]].data as Float32Array;
     return dbBoxes(pm, nh, nw, W, H);
   } finally {
-    inputTensor.dispose();
+    inputTensor.dispose?.();
     if (out) {
       for (const tensor of Object.values(out)) {
-        if (typeof tensor?.dispose === "function") tensor.dispose();
+        tensor?.dispose?.();
       }
     }
   }
@@ -357,10 +563,16 @@ function segmentLinesFallback(gray: ArrayLike<number>, w: number, h: number): Bo
   return boxes;
 }
 
-export async function infer(m: LoadedModel, inp: Float32Array, W: number, relaxOrtho = false) {
+type InferResult = { text: string; conf: number; score: number; ms: number };
+
+function computeOutWidth(bw: number, bh: number, geo: Geometry): number {
+  return Math.max(16, Math.min(geo.wmax, Math.round(((bw * geo.height) / Math.max(1, bh)) * geo.wstretch)));
+}
+
+export async function infer(m: LoadedModel, inp: Float32Array, W: number, relaxOrtho = false): Promise<InferResult> {
   const H = m.geo.height;
   const inputTensor = new ort.Tensor("float32", inp, [1, 1, H, W]);
-  let out: ort.InferenceSession.OnnxValueMapType | undefined;
+  let out: Record<string, ort.Tensor> | null = null;
   try {
     const t0 = performance.now();
     out = await m.session.run({ [m.session.inputNames[0]]: inputTensor });
@@ -368,13 +580,52 @@ export async function infer(m: LoadedModel, inp: Float32Array, W: number, relaxO
     const lg = out[m.session.outputNames[0]];
     const [, T, K] = lg.dims;
     const data = lg.data as Float32Array;
-    const ids = scriptDecode(data, T, K, m.groups, relaxOrtho);
-    return { ...summarizePath(data, T, K, ids, m.chars), ms };
+    return { ...decodeAndSummarize(data, T, K, m.groups, m.chars, relaxOrtho), ms };
   } finally {
-    inputTensor.dispose();
+    inputTensor.dispose?.();
     if (out) {
       for (const tensor of Object.values(out)) {
-        if (typeof tensor?.dispose === "function") tensor.dispose();
+        tensor?.dispose?.();
+      }
+    }
+  }
+}
+
+async function inferBatch(
+  m: LoadedModel,
+  crops: readonly { data: Float32Array; outW: number; relaxOrtho: boolean }[],
+  bucketW: number
+): Promise<InferResult[]> {
+  if (crops.length === 0) return [];
+  const H = m.geo.height;
+  const B = crops.length;
+  const packed = packBatchTensor(crops, H, bucketW);
+  const inputTensor = new ort.Tensor("float32", packed, [B, 1, H, bucketW]);
+  let out: Record<string, ort.Tensor> | null = null;
+  try {
+    const t0 = performance.now();
+    out = await m.session.run({
+      [m.session.inputNames[0]]: inputTensor,
+    });
+    const batchMs = performance.now() - t0;
+    const lg = out[m.session.outputNames[0]];
+    const [, T, K] = lg.dims;
+    const data = lg.data as Float32Array;
+    const itemStride = T * K;
+    const perItemMs = batchMs / B;
+    const results: InferResult[] = new Array(B);
+    for (let b = 0; b < B; b++) {
+      const steps = validTimesteps(T, crops[b].outW);
+      const slice = data.subarray(b * itemStride, b * itemStride + steps * K);
+      const decoded = decodeAndSummarize(slice, steps, K, m.groups, m.chars, crops[b].relaxOrtho);
+      results[b] = { ...decoded, ms: perItemMs };
+    }
+    return results;
+  } finally {
+    inputTensor.dispose?.();
+    if (out) {
+      for (const tensor of Object.values(out)) {
+        tensor?.dispose?.();
       }
     }
   }
@@ -386,7 +637,8 @@ async function recognizeBox(
   W: number,
   H: number,
   box: Box,
-  isTableCell = false
+  isTableCell = false,
+  prePadded = false
 ): Promise<LineResult> {
   const geoH = m.geo.height;
   const pieces = splitWideBox(gray, W, H, box, m.geo.wmax / (geoH * m.geo.wstretch));
@@ -395,7 +647,7 @@ async function recognizeBox(
     const overlaps: boolean[] = [];
     for (let i = 0; i < pieces.length; i++) {
       overlaps.push(i > 0 && pieces[i][0] < pieces[i - 1][0] + pieces[i - 1][2]);
-      parts.push(await recognizeBox(m, gray, W, H, pieces[i], isTableCell));
+      parts.push(await recognizeBox(m, gray, W, H, pieces[i], isTableCell, prePadded));
     }
     const characters = parts.reduce((n, part) => n + Array.from(part.text).length, 0);
     const weightedConf =
@@ -415,12 +667,12 @@ async function recognizeBox(
   }
 
   const runCrop = async (bx: number, by: number, bw: number, bh: number) => {
-    const outW = Math.max(16, Math.min(m.geo.wmax, Math.round(((bw * geoH) / Math.max(1, bh)) * m.geo.wstretch)));
+    const outW = computeOutWidth(bw, bh, m.geo);
     return infer(m, resizeRegion(gray, W, H, bx, by, bw, bh, outW, geoH, 250), outW, isTableCell);
   };
   const [x, y, w, h] = box;
   let r = await runCrop(x, y, w, h);
-  if (r.conf < 0.94) {
+  if (shouldRetryPadded(r.text, r.conf, prePadded)) {
     const px = h * 0.5, py = h * 0.25;
     const r2 = await runCrop(x - px, y - py, w + 2 * px, h + 2 * py);
     r = selectRetryResult(r, r2);
@@ -435,175 +687,390 @@ async function recognizeBox(
   };
 }
 
-async function checkCached(baseUrl: string): Promise<boolean> {
+type BatchBoxInput = {
+  box: Box;
+  isTableCell: boolean;
+  prePadded: boolean;
+};
+
+type LeafCrop = {
+  leafIdx: number;
+  box: Box;
+  outW: number;
+  isTableCell: boolean;
+  prePadded: boolean;
+};
+
+type ParentMeta = {
+  box: Box;
+  isTableCell: boolean;
+  leafIndices: number[];
+  overlaps: boolean[];
+};
+
+async function recognizeBoxes(
+  m: LoadedModel,
+  gray: ArrayLike<number>,
+  W: number,
+  H: number,
+  inputs: readonly BatchBoxInput[],
+  jobId: number,
+  onProgress?: (completed: number, total: number) => void
+): Promise<LineResult[] | null> {
+  if (inputs.length === 0) return [];
+  const geoH = m.geo.height;
+  const maxAspect = m.geo.wmax / (geoH * m.geo.wstretch);
+
+  const leaves: LeafCrop[] = [];
+  const parents: ParentMeta[] = [];
+  for (let i = 0; i < inputs.length; i++) {
+    const { box, isTableCell, prePadded } = inputs[i];
+    const pieces = splitWideBox(gray, W, H, box, maxAspect);
+    const leafIndices: number[] = [];
+    const overlaps: boolean[] = [];
+    for (let p = 0; p < pieces.length; p++) {
+      const piece = pieces[p];
+      overlaps.push(p > 0 && piece[0] < pieces[p - 1][0] + pieces[p - 1][2]);
+      const leafIdx = leaves.length;
+      leafIndices.push(leafIdx);
+      leaves.push({
+        leafIdx,
+        box: piece,
+        outW: computeOutWidth(piece[2], piece[3], m.geo),
+        isTableCell,
+        prePadded,
+      });
+    }
+    parents.push({ box, isTableCell, leafIndices, overlaps });
+  }
+
+  const leafResults: InferResult[] = new Array(leaves.length);
+  const buckets = groupWidthBuckets(leaves, BATCH_MAX_SIZE, BATCH_MAX_WIDTH_RATIO);
+  let completedLeaves = 0;
+
+  for (const bucket of buckets) {
+    if (latestJobId !== jobId) return null;
+    const resized = bucket.items.map((leaf) => {
+      const [x, y, w, h] = leaf.box;
+      return {
+        data: resizeRegion(gray, W, H, x, y, w, h, leaf.outW, geoH, 250),
+        outW: leaf.outW,
+        relaxOrtho: leaf.isTableCell,
+      };
+    });
+    const batchOut = await inferBatch(m, resized, bucket.width);
+    if (latestJobId !== jobId) return null;
+    for (let i = 0; i < bucket.items.length; i++) {
+      leafResults[bucket.items[i].leafIdx] = batchOut[i];
+    }
+    completedLeaves += bucket.items.length;
+    onProgress?.(Math.min(inputs.length, Math.ceil((completedLeaves / leaves.length) * inputs.length)), inputs.length);
+  }
+
+  const retryItems: { leaf: LeafCrop; bx: number; by: number; bw: number; bh: number; outW: number }[] = [];
+  for (let i = 0; i < leaves.length; i++) {
+    const leaf = leaves[i];
+    const r = leafResults[i];
+    if (shouldRetryPadded(r.text, r.conf, leaf.prePadded)) {
+      const [x, y, w, h] = leaf.box;
+      const px = h * 0.5;
+      const py = h * 0.25;
+      const bw = w + 2 * px;
+      const bh = h + 2 * py;
+      retryItems.push({
+        leaf,
+        bx: x - px,
+        by: y - py,
+        bw,
+        bh,
+        outW: computeOutWidth(bw, bh, m.geo),
+      });
+    }
+  }
+
+  if (retryItems.length > 0) {
+    const retryBuckets = groupWidthBuckets(retryItems, BATCH_MAX_SIZE, BATCH_MAX_WIDTH_RATIO);
+    for (const bucket of retryBuckets) {
+      if (latestJobId !== jobId) return null;
+      const resized = bucket.items.map((item) => ({
+        data: resizeRegion(gray, W, H, item.bx, item.by, item.bw, item.bh, item.outW, geoH, 250),
+        outW: item.outW,
+        relaxOrtho: item.leaf.isTableCell,
+      }));
+      const retryOut = await inferBatch(m, resized, bucket.width);
+      if (latestJobId !== jobId) return null;
+      for (let i = 0; i < bucket.items.length; i++) {
+        const idx = bucket.items[i].leaf.leafIdx;
+        leafResults[idx] = selectRetryResult(leafResults[idx], retryOut[i]);
+      }
+    }
+  }
+
+  return parents.map((parent) => {
+    if (parent.leafIndices.length === 1) {
+      const r = leafResults[parent.leafIndices[0]];
+      return {
+        box: parent.box,
+        text: r.text.trim(),
+        confidence: r.conf,
+        ms: r.ms,
+        isTableCell: parent.isTableCell,
+        review: r.conf < REVIEW_CONFIDENCE_THRESHOLD,
+      };
+    }
+    const parts: LineResult[] = parent.leafIndices.map((idx) => {
+      const r = leafResults[idx];
+      return {
+        box: leaves[idx].box,
+        text: r.text.trim(),
+        confidence: r.conf,
+        ms: r.ms,
+        isTableCell: parent.isTableCell,
+        review: r.conf < REVIEW_CONFIDENCE_THRESHOLD,
+      };
+    });
+    const characters = parts.reduce((n, part) => n + Array.from(part.text).length, 0);
+    const weightedConf =
+      parts.reduce((n, part) => n + part.confidence * Array.from(part.text).length, 0) /
+      Math.max(1, characters);
+    return {
+      box: parent.box,
+      text: stitchWideSegments(
+        parts.map((part) => part.text),
+        parent.overlaps
+      ),
+      confidence: weightedConf,
+      ms: parts.reduce((n, part) => n + part.ms, 0),
+      isTableCell: parent.isTableCell,
+      review: parts.some((part) => part.review) || weightedConf < REVIEW_CONFIDENCE_THRESHOLD,
+    };
+  });
+}
+
+export async function checkCached(baseUrl: string): Promise<boolean> {
   if (typeof caches === "undefined") return false;
   try {
     const cache = await caches.open(CACHE_NAME);
     const modelsBase = new URL("models/", baseUrl).href;
-    const [m, c] = await Promise.all([
-      cache.match(modelsBase + MODEL_FILE),
-      cache.match(modelsBase + CHARSET_FILE),
-    ]);
-    return Boolean(m && c);
+    const requiredNames = [MODEL_FILE, CHARSET_FILE, DET_FILE];
+    const matches = await Promise.all(
+      requiredNames.map(async (name) => {
+        const asset = manifest.assets.find((entry) => entry.name === name);
+        if (!asset) return false;
+        const hit = await cache.match(modelsBase + name);
+        return hit?.headers.get(SHA256_HEADER) === asset.sha256;
+      })
+    );
+    return matches.every(Boolean);
   } catch {
     return false;
   }
 }
 
-async function runOcrJob(
-  jobId: number,
-  baseUrl: string,
-  rgba: Uint8ClampedArray | null,
-  width: number,
-  height: number,
-  mode: LayoutMode,
-  options?: RunOptions
-) {
-  latestJobId = jobId;
-  const denoise = options?.denoise ?? true;
-  const shouldSuppressRed = options?.suppressRed ?? mode === "notebook";
-  const enableDeskew = options?.deskew ?? true;
+if (typeof self !== "undefined") {
+(self as unknown as DedicatedWorkerGlobalScope).onmessage = async (ev: MessageEvent<WorkerIn>) => {
+  const msg = ev.data;
 
-  try {
-    const model = await getModel(baseUrl, jobId);
-    if (latestJobId !== jobId || !rgba) return;
+  if (msg.type === "init") {
+    const cached = await checkCached(msg.baseUrl);
+    post({ type: "cache-status", cached });
+    return;
+  }
 
-    const tStart = performance.now();
-    const aspect = width / Math.max(1, height);
-    const effectiveMode: Exclude<LayoutMode, "auto"> =
-      mode !== "auto" ? mode : aspect > 4.2 && height < 220 ? "line" : "notebook";
+  if (msg.type === "cancel") {
+    if (msg.jobId >= latestJobId) latestJobId = msg.jobId + 1;
+    return;
+  }
 
-    post({ type: "status", jobId, text: "Preparing & deskewing page…", downloadPct: null });
-    let workRgba: Uint8ClampedArray | null = rgba;
-    let quickLum: Uint8Array | null = null;
-    let appliedDeskew = 0;
-    if (enableDeskew && effectiveMode !== "line") {
-      quickLum = suppressRedMarks(rgba, width, height, false);
-      const skew = estimateSkewAngle(quickLum, width, height, 10);
-      if (Math.abs(skew) >= 0.4) {
-        quickLum = null;
-        appliedDeskew = -skew;
-        workRgba = rotateRgba(rgba, width, height, appliedDeskew, 250);
-      }
-    }
-    // Release original RGBA buffer as soon as deskewing completes
-    rgba = null;
+  if (msg.type === "run") {
+    const { jobId, baseUrl, width, height, mode, options } = msg;
+    latestJobId = jobId;
+    const rgba = new Uint8ClampedArray(msg.rgba);
+    const denoise = options?.denoise ?? true;
+    const suppressRed = shouldSuppressRed(mode, options?.suppressRed);
+    const enableDeskew = options?.deskew ?? true;
+    const enableBlurBoost = options?.blurBoost ?? msg.blurBoost ?? false;
 
-    const mapBox = (b: Box): Box =>
-      appliedDeskew ? unrotateBox(b, width, height, appliedDeskew) : b;
-
-    let lum: Uint8Array | null =
-      !appliedDeskew && !shouldSuppressRed && quickLum
-        ? quickLum
-        : suppressRedMarks(workRgba, width, height, shouldSuppressRed);
-    quickLum = null;
-
-    let rawGray: Uint8Array | null = flatten(lum, width, height, denoise).fl;
-    // Release intermediate luminance buffer immediately after flattening
-    lum = null;
-    if (latestJobId !== jobId) return;
-
-    const results: LineResult[] = [];
-    const tableResults: TableResult[] = [];
-    const docBlocks: { box: Box; text: string }[] = [];
-
-    if (effectiveMode === "line") {
-      // workRgba is not needed in single-line recognition mode
-      workRgba = null;
-      post({ type: "status", jobId, text: "Recognizing line…" });
-      const line = await recognizeBox(model, rawGray, width, height, [0, 0, width, height], false);
-      rawGray = null;
-      if (latestJobId !== jobId) return;
-      if (line.text) {
-        results.push(line);
-        docBlocks.push({ box: line.box, text: line.text });
-        post({ type: "line", jobId, line });
-      }
-    } else {
-      // 1. Detect bordered tables and erase their gridlines cleanly in place before recognition
-      const { tables: detectedTables, cleanGray } =
-        effectiveMode === "notebook" ? detectTables(rawGray, width, height) : { tables: [], cleanGray: rawGray };
-      rawGray = null;
-
-      const det = await getDetector(baseUrl, jobId);
-      if (latestJobId !== jobId) return;
-
-      // 2. Detect non-table text lines
-      post({
-        type: "status",
-        jobId,
-        text: detectedTables.length
-          ? `Found ${detectedTables.length} ${detectedTables.length === 1 ? "table" : "tables"} · detecting text…`
-          : effectiveMode === "notebook"
-            ? "Segmenting lines…"
-            : "Detecting text…",
-      });
-
-      let boxes = await detectBoxes(det, workRgba, width, height);
-      // Release full-page RGBA buffer before line and table recognition loops start
-      workRgba = null;
-      if (latestJobId !== jobId) return;
-
-      if (detectedTables.length) {
-        boxes = boxes.filter((b) => !boxInsideTables(b, detectedTables));
+    try {
+      if (!width || !height || rgba.length !== width * height * 4) {
+        throw new Error("Invalid page dimensions.");
       }
 
-      if (effectiveMode === "notebook") {
-        if (boxes.length) {
-          const gapH = mode === "notebook" ? 2.2 : 0.8;
-          const split1 = splitTallBoxes(boxes, cleanGray, width, height);
-          const rows = splitTallBoxes(mergeRows(split1, gapH), cleanGray, width, height);
-          boxes = readingOrder(
-            rows.map(([x, y, w, h]) => {
-              const px = Math.round(0.35 * h), py = Math.round(0.08 * h);
-              const x0 = Math.max(0, x - px), y0 = Math.max(0, y - py);
-              const x1 = Math.min(width, x + w + px), y1 = Math.min(height, y + h + py);
-              return [x0, y0, x1 - x0, y1 - y0] as Box;
-            })
-          );
-        } else if (!detectedTables.length) {
-          boxes = segmentLinesFallback(cleanGray, width, height);
+      const tStart = performance.now();
+      const aspect = width / Math.max(1, height);
+      const effectiveMode: Exclude<LayoutMode, "auto"> =
+        mode !== "auto" ? mode : aspect > 4.2 && height < 220 ? "line" : "notebook";
+
+      if (!modelPromise) downloadProgress.register(MODEL_FILE, MODEL_BYTES);
+      if (effectiveMode !== "line" && !detectorPromise) downloadProgress.register(DET_FILE, DET_BYTES);
+
+      const pendingModel = getModel(baseUrl, jobId);
+      pendingModel.catch(() => {});
+      const pendingDetector = effectiveMode !== "line" ? getDetector(baseUrl, jobId) : null;
+      pendingDetector?.catch(() => {});
+
+      post({ type: "status", jobId, text: "Preparing & deskewing page…", downloadPct: null });
+      let workRgba: Uint8ClampedArray = rgba;
+      let appliedDeskew = 0;
+      if (enableDeskew && effectiveMode !== "line") {
+        const quickLum = suppressRedMarks(rgba, width, height, false);
+        const skew = estimateSkewAngle(quickLum, width, height, 15);
+        if (Math.abs(skew) >= 0.5) {
+          appliedDeskew = -skew;
+          workRgba = rotateRgba(rgba, width, height, appliedDeskew, 250);
         }
-      } else {
-        boxes = readingOrder(boxes);
+      }
+      const mapBox = (b: Box): Box =>
+        appliedDeskew ? unrotateBox(b, width, height, appliedDeskew) : b;
+
+      if (enableBlurBoost) {
+        workRgba = applySoftBlurBoost(workRgba);
       }
 
-      // Recognize non-table lines
-      for (let i = 0; i < boxes.length; i++) {
+      const lum = suppressRedMarks(workRgba, width, height, suppressRed);
+      const { fl: rawGray } = flatten(lum, width, height, denoise);
+      if (latestJobId !== jobId) return;
+
+      const results: LineResult[] = [];
+      const tableResults: TableResult[] = [];
+      const docBlocks: { box: Box; text: string }[] = [];
+
+      if (effectiveMode === "line") {
+        const model = await pendingModel;
         if (latestJobId !== jobId) return;
-        post({ type: "status", jobId, text: `Reading text line ${i + 1} of ${boxes.length}…` });
-        const rawLine = await recognizeBox(model, cleanGray, width, height, boxes[i], false);
+        post({ type: "status", jobId, text: "Recognizing line…" });
+        const line = await recognizeBox(model, rawGray, width, height, [0, 0, width, height], false);
         if (latestJobId !== jobId) return;
-        if (keepLine(rawLine)) {
-          const line: LineResult = { ...rawLine, box: mapBox(rawLine.box) };
+        if (line.text) {
           results.push(line);
-          docBlocks.push({ box: rawLine.box, text: line.text });
+          docBlocks.push({ box: line.box, text: line.text });
           post({ type: "line", jobId, line });
         }
-      }
+      } else {
+        // 1. Detect bordered tables and erase their gridlines cleanly before recognition
+        const { tables: detectedTables, cleanGray } =
+          effectiveMode === "notebook" ? detectTables(rawGray, width, height) : { tables: [], cleanGray: rawGray };
 
-      // 3. Recognize each table cell-by-cell (preserving colSpan/rowSpan & multi-line merged cells)
-      for (let ti = 0; ti < detectedTables.length; ti++) {
-        const tbl = detectedTables[ti];
-        const grid: string[][] = Array.from({ length: tbl.rows }, () => Array(tbl.cols).fill(""));
-        const cellResults: TableCellResult[] = [];
-        const nonEmptyCount = tbl.cells.filter((c) => c.cropBoxes.length > 0).length;
-        let doneCells = 0;
+        const det = await pendingDetector!;
+        if (latestJobId !== jobId) return;
 
-        for (const cell of tbl.cells) {
+        // 2. Detect non-table text lines
+        post({
+          type: "status",
+          jobId,
+          text: detectedTables.length
+            ? `Found ${detectedTables.length} ${detectedTables.length === 1 ? "table" : "tables"} · detecting text…`
+            : effectiveMode === "notebook"
+              ? "Segmenting lines…"
+              : "Detecting text…",
+        });
+
+        let boxes = await detectBoxes(det, workRgba, width, height);
+        if (latestJobId !== jobId) return;
+
+        if (detectedTables.length) {
+          boxes = boxes.filter((b) => !boxInsideTables(b, detectedTables));
+        }
+
+        let prePaddedLines = false;
+        if (effectiveMode === "notebook") {
+          if (boxes.length) {
+            const gapH = mode === "notebook" ? 2.2 : 0.8;
+            const split1 = splitTallBoxes(boxes, cleanGray, width, height);
+            const rows = splitTallBoxes(mergeRows(split1, gapH), cleanGray, width, height);
+            boxes = readingOrder(
+              rows.map(([x, y, w, h]) => {
+                const px = Math.round(0.35 * h), py = Math.round(0.08 * h);
+                const x0 = Math.max(0, x - px), y0 = Math.max(0, y - py);
+                const x1 = Math.min(width, x + w + px), y1 = Math.min(height, y + h + py);
+                return [x0, y0, x1 - x0, y1 - y0] as Box;
+              })
+            );
+            prePaddedLines = true;
+          } else if (!detectedTables.length) {
+            boxes = segmentLinesFallback(cleanGray, width, height);
+          }
+        } else {
+          boxes = readingOrder(boxes);
+        }
+
+        const model = await pendingModel;
+        if (latestJobId !== jobId) return;
+
+        // Recognize non-table lines in width-bucketed batches
+        if (boxes.length > 0) {
+          post({ type: "status", jobId, text: `Reading ${boxes.length} text ${boxes.length === 1 ? "line" : "lines"}…` });
+          const rawLines = await recognizeBoxes(
+            model,
+            cleanGray,
+            width,
+            height,
+            boxes.map((box) => ({ box, isTableCell: false, prePadded: prePaddedLines })),
+            jobId,
+            (done, total) => {
+              post({ type: "status", jobId, text: `Reading text line ${done} of ${total}…` });
+            }
+          );
+          if (!rawLines || latestJobId !== jobId) return;
+          for (const rawLine of rawLines) {
+            if (keepLine(rawLine)) {
+              const line: LineResult = { ...rawLine, box: mapBox(rawLine.box) };
+              results.push(line);
+              docBlocks.push({ box: rawLine.box, text: line.text });
+              post({ type: "line", jobId, line });
+            }
+          }
+        }
+
+        // 3. Recognize each table cell-by-cell in width-bucketed batches (preserving colSpan/rowSpan & multi-line merged cells)
+        for (let ti = 0; ti < detectedTables.length; ti++) {
           if (latestJobId !== jobId) return;
-          const parts: string[] = [];
-          if (cell.cropBoxes.length > 0) {
-            doneCells++;
+          const tbl = detectedTables[ti];
+          const grid: string[][] = Array.from({ length: tbl.rows }, () => Array(tbl.cols).fill(""));
+          const cellResults: TableCellResult[] = [];
+          const cellCropInputs: BatchBoxInput[] = [];
+          const cellCropRanges: [number, number][] = [];
+
+          for (const cell of tbl.cells) {
+            const startIdx = cellCropInputs.length;
+            for (const crop of cell.cropBoxes) {
+              cellCropInputs.push({ box: crop, isTableCell: true, prePadded: true });
+            }
+            cellCropRanges.push([startIdx, cellCropInputs.length]);
+          }
+
+          let rawCellLines: LineResult[] = [];
+          if (cellCropInputs.length > 0) {
             post({
               type: "status",
               jobId,
-              text: `Reading table ${ti + 1}/${detectedTables.length} · cell ${doneCells}/${nonEmptyCount}…`,
+              text: `Reading table ${ti + 1}/${detectedTables.length}…`,
             });
-            for (const crop of cell.cropBoxes) {
-              if (latestJobId !== jobId) return;
-              const rawLine = await recognizeBox(model, cleanGray, width, height, crop, true);
-              if (latestJobId !== jobId) return;
+            const recognized = await recognizeBoxes(
+              model,
+              cleanGray,
+              width,
+              height,
+              cellCropInputs,
+              jobId,
+              (done, total) => {
+                post({
+                  type: "status",
+                  jobId,
+                  text: `Reading table ${ti + 1}/${detectedTables.length} · cell ${done}/${total}…`,
+                });
+              }
+            );
+            if (!recognized || latestJobId !== jobId) return;
+            rawCellLines = recognized;
+          }
+
+          for (let ci = 0; ci < tbl.cells.length; ci++) {
+            const cell = tbl.cells[ci];
+            const [startIdx, endIdx] = cellCropRanges[ci];
+            const parts: string[] = [];
+            for (let k = startIdx; k < endIdx; k++) {
+              const rawLine = rawCellLines[k];
               if (keepLine(rawLine)) {
                 const line: LineResult = { ...rawLine, box: mapBox(rawLine.box) };
                 parts.push(line.text);
@@ -611,76 +1078,56 @@ async function runOcrJob(
                 post({ type: "line", jobId, line });
               }
             }
+            const text = parts.join(" ").trim();
+            grid[cell.row][cell.col] = text;
+            cellResults.push({
+              row: cell.row,
+              col: cell.col,
+              rowSpan: cell.rowSpan,
+              colSpan: cell.colSpan,
+              text,
+            });
           }
-          const text = parts.join(" ").trim();
-          grid[cell.row][cell.col] = text;
-          cellResults.push({
-            row: cell.row,
-            col: cell.col,
-            rowSpan: cell.rowSpan,
-            colSpan: cell.colSpan,
-            text,
-          });
+
+          const markdown = toMarkdownTable(grid);
+          const tRes: TableResult = {
+            box: mapBox(tbl.box),
+            rows: tbl.rows,
+            cols: tbl.cols,
+            grid,
+            cells: cellResults,
+            markdown,
+          };
+          tableResults.push(tRes);
+          docBlocks.push({ box: tbl.box, text: markdown });
+          post({ type: "table", jobId, table: tRes });
         }
-
-        const markdown = toMarkdownTable(grid);
-        const tRes: TableResult = {
-          box: mapBox(tbl.box),
-          rows: tbl.rows,
-          cols: tbl.cols,
-          grid,
-          cells: cellResults,
-          markdown,
-        };
-        tableResults.push(tRes);
-        docBlocks.push({ box: tbl.box, text: markdown });
-        post({ type: "table", jobId, table: tRes });
       }
+
+      if (latestJobId !== jobId) return;
+      // Sort final document output in column-aware XY-cut reading order
+      const orderedLines = orderRegions(results);
+      const plainText = orderRegions(docBlocks)
+        .map((b) => b.text)
+        .join("\n\n");
+
+      post({
+        type: "done",
+        jobId,
+        lines: orderedLines,
+        tables: tableResults,
+        plainText,
+        totalMs: performance.now() - tStart,
+        cached: await checkCached(baseUrl),
+      });
+    } catch (err) {
+      if (latestJobId !== jobId) return;
+      post({
+        type: "error",
+        jobId,
+        message: err instanceof Error ? err.message : "Failed to run on-device OCR.",
+      });
     }
-
-    if (latestJobId !== jobId) return;
-    // Sort final document output in column-aware XY-cut reading order
-    const orderedLines = orderRegions(results);
-    const plainText = orderRegions(docBlocks)
-      .map((b) => b.text)
-      .join("\n\n");
-
-    post({
-      type: "done",
-      jobId,
-      lines: orderedLines,
-      tables: tableResults,
-      plainText,
-      totalMs: performance.now() - tStart,
-      cached: true,
-    });
-  } catch (err) {
-    if (latestJobId !== jobId) return;
-    post({
-      type: "error",
-      jobId,
-      message: err instanceof Error ? err.message : "Failed to run on-device OCR.",
-    });
   }
-}
-
-if (typeof self !== "undefined") {
-  (self as unknown as DedicatedWorkerGlobalScope).onmessage = (ev: MessageEvent<WorkerIn>) => {
-    const msg = ev.data;
-
-    if (msg.type === "init") {
-      void checkCached(msg.baseUrl).then((cached) => post({ type: "cache-status", cached }));
-      return;
-    }
-
-    if (msg.type === "cancel") {
-      if (msg.jobId >= latestJobId) latestJobId = msg.jobId + 1;
-      return;
-    }
-
-    if (msg.type === "run") {
-      const { jobId, baseUrl, rgba, width, height, mode, options } = msg;
-      void runOcrJob(jobId, baseUrl, new Uint8ClampedArray(rgba), width, height, mode, options);
-    }
-  };
+};
 }
