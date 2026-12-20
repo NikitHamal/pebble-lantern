@@ -96,11 +96,89 @@ const CACHE_NAME = "glyph-ocr-v1-preview-assets";
 const MODEL_FILE = "glyph-core.int8.onnx";
 const CHARSET_FILE = "charset.json";
 const DET_FILE = "det.onnx";
+const MODEL_BYTES = 8_925_375;
+const DET_BYTES = 2_429_873;
+
+type AssetDownloadState = {
+  loaded: number;
+  total: number;
+  active: boolean;
+  done: boolean;
+};
+
+class DownloadProgressTracker {
+  private assets = new Map<string, AssetDownloadState>();
+  private maxPct = 0;
+
+  register(key: string, expectedBytes: number) {
+    const existing = this.assets.get(key);
+    if (existing && !existing.done) return;
+    this.assets.set(key, { loaded: 0, total: Math.max(0, expectedBytes), active: true, done: false });
+  }
+
+  update(key: string, loaded: number, total: number): { loaded: number; total: number; pct: number; multi: boolean } {
+    const safeTotal = Math.max(total, loaded, 1);
+    const entry = this.assets.get(key);
+    if (entry) {
+      entry.loaded = Math.min(loaded, safeTotal);
+      entry.total = safeTotal;
+      entry.active = true;
+      entry.done = false;
+    } else {
+      this.assets.set(key, { loaded: Math.min(loaded, safeTotal), total: safeTotal, active: true, done: false });
+    }
+    let sumLoaded = 0;
+    let sumTotal = 0;
+    for (const item of this.assets.values()) {
+      sumLoaded += item.loaded;
+      sumTotal += item.total;
+    }
+    const rawPct = sumTotal > 0 ? Math.min(100, Math.round((sumLoaded / sumTotal) * 100)) : 0;
+    this.maxPct = Math.max(this.maxPct, rawPct);
+    return { loaded: sumLoaded, total: sumTotal, pct: this.maxPct, multi: this.assets.size > 1 };
+  }
+
+  complete(key: string, fromCache: boolean): boolean {
+    const entry = this.assets.get(key);
+    if (entry) {
+      if (fromCache) {
+        this.assets.delete(key);
+      } else {
+        entry.loaded = entry.total;
+        entry.active = false;
+        entry.done = true;
+      }
+    }
+    const allDone = !this.hasActiveDownloads();
+    if (allDone) this.reset();
+    return allDone;
+  }
+
+  fail(key: string): boolean {
+    this.assets.delete(key);
+    const allDone = !this.hasActiveDownloads();
+    if (allDone) this.reset();
+    return allDone;
+  }
+
+  hasActiveDownloads(): boolean {
+    for (const entry of this.assets.values()) {
+      if (entry.active && !entry.done) return true;
+    }
+    return false;
+  }
+
+  reset() {
+    this.assets.clear();
+    this.maxPct = 0;
+  }
+}
 
 let configuredOrt = false;
 let modelPromise: Promise<LoadedModel> | null = null;
 let detectorPromise: Promise<ort.InferenceSession> | null = null;
 let latestJobId = 0;
+const downloadProgress = new DownloadProgressTracker();
 
 function post(msg: WorkerOut) {
   (self as unknown as DedicatedWorkerGlobalScope).postMessage(msg);
@@ -184,23 +262,41 @@ async function getModel(baseUrl: string, jobId: number): Promise<LoadedModel> {
   configureOrt(baseUrl);
   if (!modelPromise) {
     const modelsBase = new URL("models/", baseUrl).href;
+    downloadProgress.register(MODEL_FILE, MODEL_BYTES);
     modelPromise = (async () => {
       const [modelRes, charsetRes] = await Promise.all([
         fetchCached(modelsBase + MODEL_FILE, (loaded, total) => {
-          const pct = Math.min(100, Math.round((loaded / total) * 100));
-          const mb = (loaded / 1e6).toFixed(1);
-          const totMb = (total / 1e6).toFixed(1);
-          post({ type: "status", jobId, text: `Downloading Glyph Core (${mb} / ${totMb} MB)…`, downloadPct: pct });
+          const progress = downloadProgress.update(MODEL_FILE, loaded, total);
+          const mb = (progress.loaded / 1e6).toFixed(1);
+          const totMb = (progress.total / 1e6).toFixed(1);
+          post({
+            type: "status",
+            jobId: latestJobId || jobId,
+            text: progress.multi
+              ? `Downloading OCR models (${mb} / ${totMb} MB)…`
+              : `Downloading Glyph Core (${mb} / ${totMb} MB)…`,
+            downloadPct: progress.pct,
+          });
         }),
         fetchCached(modelsBase + CHARSET_FILE),
       ]);
-      post({
-        type: "status",
-        jobId,
-        text: modelRes.fromCache ? "Initializing cached model…" : "Initializing WebAssembly model…",
-        downloadPct: null,
-        cached: true,
-      });
+      const allDownloadsDone = downloadProgress.complete(MODEL_FILE, modelRes.fromCache);
+      const text = modelRes.fromCache ? "Initializing cached model…" : "Initializing WebAssembly model…";
+      if (allDownloadsDone) {
+        post({
+          type: "status",
+          jobId: latestJobId || jobId,
+          text,
+          downloadPct: null,
+          cached: await checkCached(baseUrl),
+        });
+      } else {
+        post({
+          type: "status",
+          jobId: latestJobId || jobId,
+          text,
+        });
+      }
       const meta = JSON.parse(new TextDecoder().decode(charsetRes.buffer));
       const session = await ort.InferenceSession.create(modelRes.buffer, {
         executionProviders: ["wasm"],
@@ -214,6 +310,7 @@ async function getModel(baseUrl: string, jobId: number): Promise<LoadedModel> {
         geo: { height: g.height ?? 64, wstretch: g.wstretch ?? 1, wmax: g.wmax ?? 896 },
       };
     })().catch((err) => {
+      downloadProgress.fail(MODEL_FILE);
       modelPromise = null;
       throw err;
     });
@@ -225,17 +322,43 @@ async function getDetector(baseUrl: string, jobId: number): Promise<ort.Inferenc
   configureOrt(baseUrl);
   if (!detectorPromise) {
     const modelsBase = new URL("models/", baseUrl).href;
+    downloadProgress.register(DET_FILE, DET_BYTES);
     detectorPromise = (async () => {
       const detRes = await fetchCached(modelsBase + DET_FILE, (loaded, total) => {
-        const pct = Math.min(100, Math.round((loaded / total) * 100));
-        post({ type: "status", jobId, text: `Downloading text detector (${pct}%)…`, downloadPct: pct });
+        const progress = downloadProgress.update(DET_FILE, loaded, total);
+        const mb = (progress.loaded / 1e6).toFixed(1);
+        const totMb = (progress.total / 1e6).toFixed(1);
+        post({
+          type: "status",
+          jobId: latestJobId || jobId,
+          text: progress.multi
+            ? `Downloading OCR models (${mb} / ${totMb} MB)…`
+            : `Downloading text detector (${progress.pct}%)…`,
+          downloadPct: progress.pct,
+        });
       });
-      post({ type: "status", jobId, text: "Initializing text detector…", downloadPct: null });
+      const allDownloadsDone = downloadProgress.complete(DET_FILE, detRes.fromCache);
+      if (allDownloadsDone) {
+        post({
+          type: "status",
+          jobId: latestJobId || jobId,
+          text: "Initializing text detector…",
+          downloadPct: null,
+          cached: await checkCached(baseUrl),
+        });
+      } else {
+        post({
+          type: "status",
+          jobId: latestJobId || jobId,
+          text: "Initializing text detector…",
+        });
+      }
       return ort.InferenceSession.create(detRes.buffer, {
         executionProviders: ["wasm"],
         graphOptimizationLevel: "all",
       });
     })().catch((err) => {
+      downloadProgress.fail(DET_FILE);
       detectorPromise = null;
       throw err;
     });
@@ -421,11 +544,12 @@ async function checkCached(baseUrl: string): Promise<boolean> {
   try {
     const cache = await caches.open(CACHE_NAME);
     const modelsBase = new URL("models/", baseUrl).href;
-    const [m, c] = await Promise.all([
+    const [m, c, d] = await Promise.all([
       cache.match(modelsBase + MODEL_FILE),
       cache.match(modelsBase + CHARSET_FILE),
+      cache.match(modelsBase + DET_FILE),
     ]);
-    return Boolean(m && c);
+    return Boolean(m && c && d);
   } catch {
     return false;
   }
@@ -455,13 +579,22 @@ async function checkCached(baseUrl: string): Promise<boolean> {
     const enableBlurBoost = options?.blurBoost ?? false;
 
     try {
-      const model = await getModel(baseUrl, jobId);
-      if (latestJobId !== jobId) return;
+      if (!width || !height || rgba.length !== width * height * 4) {
+        throw new Error("Invalid page dimensions.");
+      }
 
       const tStart = performance.now();
       const aspect = width / Math.max(1, height);
       const effectiveMode: Exclude<LayoutMode, "auto"> =
         mode !== "auto" ? mode : aspect > 4.2 && height < 220 ? "line" : "notebook";
+
+      if (!modelPromise) downloadProgress.register(MODEL_FILE, MODEL_BYTES);
+      if (effectiveMode !== "line" && !detectorPromise) downloadProgress.register(DET_FILE, DET_BYTES);
+
+      const pendingModel = getModel(baseUrl, jobId);
+      pendingModel.catch(() => {});
+      const pendingDetector = effectiveMode !== "line" ? getDetector(baseUrl, jobId) : null;
+      pendingDetector?.catch(() => {});
 
       post({ type: "status", jobId, text: "Preparing & deskewing page…", downloadPct: null });
       let workRgba: Uint8ClampedArray = rgba;
@@ -490,6 +623,8 @@ async function checkCached(baseUrl: string): Promise<boolean> {
       const docBlocks: { box: Box; text: string }[] = [];
 
       if (effectiveMode === "line") {
+        const model = await pendingModel;
+        if (latestJobId !== jobId) return;
         post({ type: "status", jobId, text: "Recognizing line…" });
         const line = await recognizeBox(model, rawGray, width, height, [0, 0, width, height], false);
         if (latestJobId !== jobId) return;
@@ -503,7 +638,7 @@ async function checkCached(baseUrl: string): Promise<boolean> {
         const { tables: detectedTables, cleanGray } =
           effectiveMode === "notebook" ? detectTables(rawGray, width, height) : { tables: [], cleanGray: rawGray };
 
-        const det = await getDetector(baseUrl, jobId);
+        const det = await pendingDetector!;
         if (latestJobId !== jobId) return;
 
         // 2. Detect non-table text lines
@@ -543,6 +678,9 @@ async function checkCached(baseUrl: string): Promise<boolean> {
         } else {
           boxes = readingOrder(boxes);
         }
+
+        const model = await pendingModel;
+        if (latestJobId !== jobId) return;
 
         // Recognize non-table lines
         for (let i = 0; i < boxes.length; i++) {
@@ -628,7 +766,7 @@ async function checkCached(baseUrl: string): Promise<boolean> {
         tables: tableResults,
         plainText,
         totalMs: performance.now() - tStart,
-        cached: true,
+        cached: await checkCached(baseUrl),
       });
     } catch (err) {
       if (latestJobId !== jobId) return;
