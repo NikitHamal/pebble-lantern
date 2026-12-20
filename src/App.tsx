@@ -10,6 +10,7 @@ import {
 import {
   bsToAd,
   convertNepalArea,
+  formatBsDateWithAd,
   neDigitsToAscii,
   nprToWords,
   snapDistrict,
@@ -114,7 +115,7 @@ function buildFieldPatch(f: ExtractedField, rawText: string): Partial<ExtractedF
     patch.snapped = s.snapped;
   } else if (["dateOfBirth", "issueDate", "paymentDate"].includes(f.key)) {
     const ad = bsToAd(val);
-    patch.english = ad ? `${neDigitsToAscii(val)} B.S. (${ad})` : transliterateDeva(neDigitsToAscii(val));
+    patch.english = formatBsDateWithAd(val, ad);
     patch.badge = ad ? "B.S. → A.D." : undefined;
   } else if (f.key === "area") {
     const conv = convertNepalArea(val);
@@ -136,6 +137,7 @@ export default function App() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [tab, setTab] = useState<OutputTab>("fields");
   const [defaultDocType, setDefaultDocType] = useState<DocType>("citizenship");
+  const [draftFieldsByType, setDraftFieldsByType] = useState<Partial<Record<DocType, ExtractedField[]>>>({});
   const [blurBoost, setBlurBoost] = useState(false);
   const [notebookMode, setNotebookMode] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
@@ -146,7 +148,7 @@ export default function App() {
 
   const fallbackParsed = parseDocument([], defaultDocType);
   const activeDocType = activePageCache?.docType ?? defaultDocType;
-  const activeFields = activePageCache?.fields ?? fallbackParsed.fields;
+  const activeFields = activePageCache?.fields ?? draftFieldsByType[defaultDocType] ?? fallbackParsed.fields;
   const activeLines =
     activeDoc !== null && activeDoc.scanningPage === activeDoc.currentPage
       ? activeDoc.liveLines
@@ -312,7 +314,16 @@ export default function App() {
   };
 
   const handleChangeField = (key: string, patch: Partial<ExtractedField>) => {
-    if (!activeDoc || !activePageCache) return;
+    if (!activeDoc || !activePageCache) {
+      setDraftFieldsByType((prev) => {
+        const base = prev[defaultDocType] ?? parseDocument([], defaultDocType).fields;
+        return {
+          ...prev,
+          [defaultDocType]: base.map((f) => (f.key === key ? { ...f, ...patch } : f)),
+        };
+      });
+      return;
+    }
     updateDoc(activeDoc.id, (d) => ({
       ...d,
       pages: {

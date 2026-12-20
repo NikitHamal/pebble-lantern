@@ -509,7 +509,7 @@ export function splitTallBoxes(boxes: Box[], flGray: ArrayLike<number>, W: numbe
 }
 
 /** Groups detector boxes into handwritten text rows without jumping across page gutters. */
-export function mergeRows(boxes: Box[], gapH = 2.2, ov = 0.4, dcy = 0.6): Box[] {
+export function mergeRows(boxes: Box[], gapH = 2.2, ov = 0.4, dcy = 0.6, maxHeightRatio = 1.8): Box[] {
   const rows: Box[][] = [];
   for (const b of [...boxes].sort((a, c) => a[0] - c[0])) {
     let placed = false;
@@ -519,11 +519,15 @@ export function mergeRows(boxes: Box[], gapH = 2.2, ov = 0.4, dcy = 0.6): Box[] 
     });
     for (const r of sorted) {
       const l = r[r.length - 1];
+      const minH = Math.min(l[3], b[3]);
+      const maxH = Math.max(l[3], b[3]);
       const oy = Math.min(l[1] + l[3], b[1] + b[3]) - Math.max(l[1], b[1]);
       const same =
-        oy > ov * Math.min(l[3], b[3]) &&
-        Math.abs((l[1] + l[3] / 2) - (b[1] + b[3] / 2)) < dcy * Math.max(l[3], b[3]) &&
-        b[0] - (l[0] + l[2]) < gapH * Math.max(l[3], b[3]);
+        minH > 0 &&
+        maxH / minH <= maxHeightRatio &&
+        oy > ov * minH &&
+        Math.abs((l[1] + l[3] / 2) - (b[1] + b[3] / 2)) < dcy * maxH &&
+        b[0] - (l[0] + l[2]) < gapH * maxH;
       if (same) { r.push([...b] as Box); placed = true; break; }
     }
     if (!placed) rows.push([[...b] as Box]);
