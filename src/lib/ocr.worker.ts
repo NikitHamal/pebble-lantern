@@ -25,6 +25,7 @@ import {
 } from "./detect";
 import { boundedSize } from "./limits";
 import { orderRegions } from "./layout";
+import { beamDecode, CharLM, ctcAlignConfidence, isIllegalDevaTransition, logSoftmax } from "./lm";
 import {
   BATCH_MAX_SIZE,
   BATCH_MAX_WIDTH_RATIO,
@@ -37,6 +38,7 @@ import {
   REVIEW_CONFIDENCE_THRESHOLD,
   selectRetryResult,
   shouldRetryPadded,
+  shouldUseBeamSearch,
   stitchWideSegments,
   UNPADDED_CROP,
   validTimesteps,
@@ -59,6 +61,7 @@ export type RunOptions = {
   suppressRed?: boolean;
   deskew?: boolean;
   blurBoost?: boolean;
+  useLm?: boolean;
 };
 export type DocBlock = {
   box: Box;
@@ -105,6 +108,10 @@ export const CACHE_NAME =
 const MODEL_FILE = "glyph-core.int8.onnx";
 const CHARSET_FILE = "charset.json";
 const DET_FILE = "det.onnx";
+const LM_FILE = "ne-char5.lm";
+const LM_BEAM_ALPHA = 0.2;
+const LM_BEAM_BETA = 0.8;
+const LM_BEAM_WIDTH = 10;
 const SHA256_HEADER = "X-Glyph-SHA256";
 const MODEL_BYTES = manifest.assets.find((entry) => entry.name === MODEL_FILE)?.bytes ?? 6_310_595;
 const DET_BYTES = manifest.assets.find((entry) => entry.name === DET_FILE)?.bytes ?? 2_429_873;
@@ -209,6 +216,7 @@ class DownloadProgressTracker {
 let configuredOrt = false;
 let modelPromise: Promise<LoadedModel> | null = null;
 let detectorPromise: Promise<ort.InferenceSession> | null = null;
+let lmPromise: Promise<CharLM | null> | null = null;
 let latestJobId = 0;
 const downloadProgress = new DownloadProgressTracker();
 
@@ -497,6 +505,26 @@ async function getDetector(baseUrl: string, jobId: number): Promise<ort.Inferenc
   return detectorPromise;
 }
 
+/** Lazily loads, SHA-256 verifies, caches, and decompresses the optional character LM inside the worker.
+ *  Returns null silently if the asset is absent, fails integrity checks, or cannot be parsed so callers
+ *  fall back cleanly to greedy decoding + 4-pass Devanagari orthographic repair. */
+export async function getLanguageModel(baseUrl: string): Promise<CharLM | null> {
+  const asset = manifest.assets.find((entry) => entry.name === LM_FILE);
+  if (!asset) return null;
+  if (!lmPromise) {
+    const modelsBase = new URL("models/", baseUrl).href;
+    lmPromise = (async () => {
+      try {
+        const res = await fetchCached(modelsBase + LM_FILE);
+        return await CharLM.fromGzipBuffer(res.buffer);
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return lmPromise;
+}
+
 const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
 
@@ -676,7 +704,53 @@ function resolveImageInputName(session: ort.InferenceSession): string {
   return session.inputNames.find((name) => name !== "widths") ?? session.inputNames[0];
 }
 
-export async function infer(m: LoadedModel, inp: Float32Array, W: number, relaxOrtho = false): Promise<InferResult> {
+async function decodeLogitsWithOptionalBeam(
+  slice: Float32Array,
+  steps: number,
+  K: number,
+  m: LoadedModel,
+  relaxOrtho: boolean,
+  getLm?: () => Promise<CharLM | null>,
+  useLm?: boolean
+): Promise<{ text: string; conf: number; score: number }> {
+  const greedy = decodeAndSummarize(slice, steps, K, m.groups, m.chars, relaxOrtho);
+  if (!getLm || !shouldUseBeamSearch(greedy.conf, useLm)) {
+    return greedy;
+  }
+  const lm = await getLm();
+  if (!lm) {
+    return greedy;
+  }
+  const logProbs = logSoftmax(slice, steps, K);
+  const beamText = beamDecode(logProbs, steps, K, m.chars, lm, {
+    alpha: LM_BEAM_ALPHA,
+    beta: LM_BEAM_BETA,
+    beam: LM_BEAM_WIDTH,
+    illegalFn: relaxOrtho ? null : isIllegalDevaTransition,
+  });
+  if (!beamText.trim()) {
+    return greedy;
+  }
+  const probs = new Float32Array(steps * K);
+  for (let i = 0; i < logProbs.length; i++) {
+    probs[i] = Math.exp(logProbs[i]);
+  }
+  const alignedConf = ctcAlignConfidence(probs, steps, K, beamText, m.chars);
+  return {
+    text: beamText,
+    conf: alignedConf > 0 ? alignedConf : greedy.conf,
+    score: greedy.score,
+  };
+}
+
+export async function infer(
+  m: LoadedModel,
+  inp: Float32Array,
+  W: number,
+  relaxOrtho = false,
+  getLm?: () => Promise<CharLM | null>,
+  useLm?: boolean
+): Promise<InferResult> {
   const H = m.geo.height;
   const inputTensor = new ort.Tensor("float32", inp, [1, 1, H, W]);
   const widthsTensor = supportsWidthMask(m.session)
@@ -696,7 +770,8 @@ export async function infer(m: LoadedModel, inp: Float32Array, W: number, relaxO
     const lg = out[m.session.outputNames[0]];
     const [, T, K] = lg.dims;
     const data = lg.data as Float32Array;
-    return { ...decodeAndSummarize(data, T, K, m.groups, m.chars, relaxOrtho), ms };
+    const decoded = await decodeLogitsWithOptionalBeam(data, T, K, m, relaxOrtho, getLm, useLm);
+    return { ...decoded, ms };
   } finally {
     inputTensor.dispose?.();
     widthsTensor?.dispose?.();
@@ -711,7 +786,9 @@ export async function infer(m: LoadedModel, inp: Float32Array, W: number, relaxO
 export async function inferBatch(
   m: LoadedModel,
   crops: readonly { data: Float32Array; outW: number; relaxOrtho: boolean }[],
-  bucketW: number
+  bucketW: number,
+  getLm?: () => Promise<CharLM | null>,
+  useLm?: boolean
 ): Promise<InferResult[]> {
   if (crops.length === 0) return [];
   const H = m.geo.height;
@@ -745,7 +822,7 @@ export async function inferBatch(
     for (let b = 0; b < B; b++) {
       const steps = validTimesteps(T, crops[b].outW);
       const slice = data.subarray(b * itemStride, b * itemStride + steps * K);
-      const decoded = decodeAndSummarize(slice, steps, K, m.groups, m.chars, crops[b].relaxOrtho);
+      const decoded = await decodeLogitsWithOptionalBeam(slice, steps, K, m, crops[b].relaxOrtho, getLm, useLm);
       results[b] = { ...decoded, ms: perItemMs };
     }
     return results;
@@ -776,7 +853,9 @@ async function recognizeBox(
   box: Box,
   isTableCell = false,
   padding: CropPadding = UNPADDED_CROP,
-  bounds?: Box
+  bounds?: Box,
+  getLm?: () => Promise<CharLM | null>,
+  useLm?: boolean
 ): Promise<LineResult> {
   const geoH = m.geo.height;
   const pieces = splitWideBox(gray, W, H, box, m.geo.wmax / (geoH * m.geo.wstretch));
@@ -785,7 +864,7 @@ async function recognizeBox(
     const overlaps: boolean[] = [];
     for (let i = 0; i < pieces.length; i++) {
       overlaps.push(i > 0 && pieces[i][0] < pieces[i - 1][0] + pieces[i - 1][2]);
-      parts.push(await recognizeBox(m, gray, W, H, pieces[i], isTableCell, padding, bounds));
+      parts.push(await recognizeBox(m, gray, W, H, pieces[i], isTableCell, padding, bounds, getLm, useLm));
     }
     const characters = parts.reduce((n, part) => n + Array.from(part.text).length, 0);
     const weightedConf =
@@ -814,7 +893,7 @@ async function recognizeBox(
 
   const runCrop = async (bx: number, by: number, bw: number, bh: number, clipBounds?: Box) => {
     const outW = computeOutWidth(bw, bh, m.geo);
-    return infer(m, resizeRegion(gray, W, H, bx, by, bw, bh, outW, geoH, 250, clipBounds), outW, isTableCell);
+    return infer(m, resizeRegion(gray, W, H, bx, by, bw, bh, outW, geoH, 250, clipBounds), outW, isTableCell, getLm, useLm);
   };
   const [x, y, w, h] = box;
   const r1 = await runCrop(x, y, w, h);
@@ -875,7 +954,9 @@ export async function recognizeBoxes(
   H: number,
   inputs: readonly BatchBoxInput[],
   jobId: number,
-  onProgress?: (completed: number, total: number) => void
+  onProgress?: (completed: number, total: number) => void,
+  getLm?: () => Promise<CharLM | null>,
+  useLm?: boolean
 ): Promise<LineResult[] | null> {
   if (inputs.length === 0) return [];
   const geoH = m.geo.height;
@@ -923,7 +1004,7 @@ export async function recognizeBoxes(
         relaxOrtho: leaf.isTableCell,
       };
     });
-    const batchOut = await inferBatch(m, resized, bucket.width);
+    const batchOut = await inferBatch(m, resized, bucket.width, getLm, useLm);
     if (latestJobId !== jobId) return null;
     for (let i = 0; i < bucket.items.length; i++) {
       const idx = bucket.items[i].leafIdx;
@@ -978,7 +1059,7 @@ export async function recognizeBoxes(
         outW: item.outW,
         relaxOrtho: item.leaf.isTableCell,
       }));
-      const retryOut = await inferBatch(m, resized, bucket.width);
+      const retryOut = await inferBatch(m, resized, bucket.width, getLm, useLm);
       if (latestJobId !== jobId) return null;
       for (let i = 0; i < bucket.items.length; i++) {
         const item = bucket.items[i];
@@ -1111,6 +1192,8 @@ if (typeof self !== "undefined") {
     const suppressRed = shouldSuppressRed(mode, options?.suppressRed);
     const enableDeskew = options?.deskew ?? true;
     const enableBlurBoost = options?.blurBoost ?? msg.blurBoost ?? false;
+    const useLm = options?.useLm;
+    const loadLm = () => getLanguageModel(baseUrl);
 
     try {
       if (!width || !height || rgba.length !== width * height * 4) {
@@ -1181,7 +1264,7 @@ if (typeof self !== "undefined") {
         const model = await pendingModel;
         if (latestJobId !== jobId) return;
         post({ type: "status", jobId, text: "Recognizing line…" });
-        const line = await recognizeBox(model, rawGray, workW, workH, [0, 0, workW, workH], false);
+        const line = await recognizeBox(model, rawGray, workW, workH, [0, 0, workW, workH], false, UNPADDED_CROP, undefined, loadLm, useLm);
         if (latestJobId !== jobId) return;
         if (keepLine(line)) {
           rawResults.push(line);
@@ -1251,7 +1334,9 @@ if (typeof self !== "undefined") {
             jobId,
             (done, total) => {
               post({ type: "status", jobId, text: `Reading text line ${done} of ${total}…` });
-            }
+            },
+            loadLm,
+            useLm
           );
           if (!rawLines || latestJobId !== jobId) return;
           const batchLines: LineResult[] = [];
@@ -1314,7 +1399,9 @@ if (typeof self !== "undefined") {
                   jobId,
                   text: `Reading table ${ti + 1}/${detectedTables.length} · cell ${done}/${total}…`,
                 });
-              }
+              },
+              loadLm,
+              useLm
             );
             if (!recognized || latestJobId !== jobId) return;
             rawCellLines = recognized;

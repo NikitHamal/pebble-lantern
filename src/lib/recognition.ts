@@ -124,6 +124,15 @@ export type RetryCropSpec = {
   clipBounds?: Box;
 };
 
+/** Returns whether a decoded line should run LM beam search.
+ *  Runs only when greedy confidence falls below REVIEW_CONFIDENCE_THRESHOLD (0.85)
+ *  or when explicitly enabled by the caller (`useLm: true`). */
+export function shouldUseBeamSearch(conf: number, useLm?: boolean): boolean {
+  if (useLm === false) return false;
+  if (useLm === true) return true;
+  return conf < REVIEW_CONFIDENCE_THRESHOLD;
+}
+
 /** Returns whether a crop should undergo a padded retry pass.
  *  Crops at or above REVIEW_CONFIDENCE_THRESHOLD never retry.
  *  Non-empty crops skip retry only when both horizontal and vertical padding are already full. */
@@ -408,7 +417,7 @@ export function decodeAndSummarize(
     }
     prev = best;
   }
-  return { text, conf: n ? conf / n : 0, score: nonBlank ? logp / nonBlank : -Infinity };
+  return { text: text.normalize("NFC"), conf: n ? conf / n : 0, score: nonBlank ? logp / nonBlank : -Infinity };
 }
 
 /** Score the selected CTC path using true selected-token log-probability normalized by
@@ -448,7 +457,7 @@ export function summarizePath(
     }
     prev = best;
   }
-  return { text, conf: n ? conf / n : 0, score: nonBlank ? logp / nonBlank : -Infinity };
+  return { text: text.normalize("NFC"), conf: n ? conf / n : 0, score: nonBlank ? logp / nonBlank : -Infinity };
 }
 
 /** Choose between the initial crop result and a padded TTA retry result.
