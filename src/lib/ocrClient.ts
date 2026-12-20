@@ -5,6 +5,7 @@ export type { LayoutMode, LineResult, RunOptions, TableCellResult, TableResult }
 export interface RunCallbacks {
   onStatus: (text: string, downloadPct?: number | null, cached?: boolean) => void;
   onLine: (line: LineResult) => void;
+  onLines?: (lines: LineResult[]) => void;
   onTable: (table: TableResult) => void;
   onDone: (
     lines: LineResult[],
@@ -51,6 +52,14 @@ export class OcrClient {
           this.activeCallbacks.onStatus(msg.text, msg.downloadPct, msg.cached);
         } else if (msg.type === "line") {
           this.activeCallbacks.onLine(msg.line);
+        } else if (msg.type === "lines") {
+          if (this.activeCallbacks.onLines) {
+            this.activeCallbacks.onLines(msg.lines);
+          } else {
+            for (const line of msg.lines as LineResult[]) {
+              this.activeCallbacks.onLine(line);
+            }
+          }
         } else if (msg.type === "table") {
           this.activeCallbacks.onTable(msg.table);
         } else if (msg.type === "done") {
