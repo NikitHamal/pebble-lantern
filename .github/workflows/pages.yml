@@ -42,6 +42,10 @@ jobs:
       - name: Fetch Fine-Tuned Glyph Core & Detector Assets
         run: |
           node scripts/setup-assets.mjs --dist
+          cp LICENSE dist/LICENSE
+          cp NOTICE dist/NOTICE
+          cp LICENSE dist/models/LICENSE
+          cp NOTICE dist/models/NOTICE
           touch dist/.nojekyll
 
       - name: Setup Pages

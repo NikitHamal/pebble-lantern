@@ -189,11 +189,13 @@ describe("ocr.worker asset integrity verification", () => {
     const baseUrl = "https://example.test/pebble-lantern/";
     const modelAsset = manifest.assets.find((a) => a.name === "glyph-core.int8.onnx")!;
     const charsetAsset = manifest.assets.find((a) => a.name === "charset.json")!;
+    const detAsset = manifest.assets.find((a) => a.name === "det.onnx")!;
     const cache = await mockCaches.open(worker.CACHE_NAME);
 
     // Missing X-Glyph-SHA256 headers
     cache.store.set(`${baseUrl}models/glyph-core.int8.onnx`, new Response("x"));
     cache.store.set(`${baseUrl}models/charset.json`, new Response("y"));
+    cache.store.set(`${baseUrl}models/det.onnx`, new Response("z"));
     expect(await worker.checkCached(baseUrl)).toBe(false);
 
     // Wrong hash header
@@ -205,9 +207,13 @@ describe("ocr.worker asset integrity verification", () => {
       `${baseUrl}models/charset.json`,
       new Response("y", { headers: { "X-Glyph-SHA256": charsetAsset.sha256 } })
     );
+    cache.store.set(
+      `${baseUrl}models/det.onnx`,
+      new Response("z", { headers: { "X-Glyph-SHA256": detAsset.sha256 } })
+    );
     expect(await worker.checkCached(baseUrl)).toBe(false);
 
-    // Matching pinned hash headers
+    // Matching pinned hash headers for all three assets
     cache.store.set(
       `${baseUrl}models/glyph-core.int8.onnx`,
       new Response("x", { headers: { "X-Glyph-SHA256": modelAsset.sha256 } })

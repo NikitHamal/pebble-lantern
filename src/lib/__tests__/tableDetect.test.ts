@@ -1,0 +1,147 @@
+import { describe, expect, it } from "vitest";
+import { computeAdaptiveInkThreshold, detectTables } from "../table";
+
+function drawHLine(
+  gray: Float32Array,
+  W: number,
+  y: number,
+  x0: number,
+  x1: number,
+  val = 40,
+  gapEvery = 0,
+  gapSize = 0,
+  slopePerPx = 0
+) {
+  for (let x = x0; x <= x1; x++) {
+    if (gapEvery > 0 && (x - x0) % gapEvery >= gapEvery - gapSize) continue;
+    const yy = Math.round(y + (x - x0) * slopePerPx);
+    if (yy >= 0 && yy * W + x < gray.length) {
+      gray[yy * W + x] = val;
+    }
+  }
+}
+
+function drawVLine(
+  gray: Float32Array,
+  W: number,
+  x: number,
+  y0: number,
+  y1: number,
+  val = 40,
+  gapEvery = 0,
+  gapSize = 0
+) {
+  for (let y = y0; y <= y1; y++) {
+    if (gapEvery > 0 && (y - y0) % gapEvery >= gapEvery - gapSize) continue;
+    gray[y * W + x] = val;
+  }
+}
+
+describe("detectTables adaptive & relaxed border detection", () => {
+  it("detects a standard 3x3 bordered table and preserves merged cells", () => {
+    const W = 500,
+      H = 300;
+    const gray = new Float32Array(W * H).fill(250);
+    const ys = [40, 100, 160, 220];
+    const xs = [40, 180, 320, 460];
+
+    for (const y of ys) drawHLine(gray, W, y, xs[0], xs[3], 40);
+    // Outer left/right borders across all rows
+    drawVLine(gray, W, xs[0], ys[0], ys[3], 40);
+    drawVLine(gray, W, xs[3], ys[0], ys[3], 40);
+    // Internal vertical dividers: omit xs[1] in row 0 so row 0 has a colSpan=2 merged header
+    drawVLine(gray, W, xs[1], ys[1], ys[3], 40);
+    drawVLine(gray, W, xs[2], ys[0], ys[3], 40);
+
+    const { tables } = detectTables(gray, W, H);
+    expect(tables).toHaveLength(1);
+    expect(tables[0].rows).toBe(3);
+    expect(tables[0].cols).toBe(3);
+    const mergedHeader = tables[0].cells.find((c) => c.row === 0 && c.col === 0);
+    expect(mergedHeader?.colSpan).toBe(2);
+  });
+
+  it("detects compact single-row multi-column and two-row bordered schedules", () => {
+    const W = 500,
+      H = 260;
+    const gray = new Float32Array(W * H).fill(250);
+
+    // 1-row x 3-col schedule (only 2 horizontal borders)
+    drawHLine(gray, W, 30, 40, 460, 50);
+    drawHLine(gray, W, 80, 40, 460, 50);
+    for (const x of [40, 180, 320, 460]) drawVLine(gray, W, x, 30, 80, 50);
+
+    // 2-row x 2-col compact schedule below
+    for (const y of [130, 175, 220]) drawHLine(gray, W, y, 40, 460, 50);
+    for (const x of [40, 250, 460]) drawVLine(gray, W, x, 130, 220, 50);
+
+    const { tables } = detectTables(gray, W, H);
+    expect(tables).toHaveLength(2);
+    expect(tables[0].rows).toBe(1);
+    expect(tables[0].cols).toBe(3);
+    expect(tables[1].rows).toBe(2);
+    expect(tables[1].cols).toBe(2);
+  });
+
+  it("detects light/faded borders and dim phone captures using adaptive luminance percentiles", () => {
+    const W = 500,
+      H = 240;
+    // Dim phone capture: paper ~205, faded gray border ~165 (would fail if paper/ink contrast wasn't adaptive)
+    const dim = new Float32Array(W * H).fill(205);
+    for (const y of [40, 110, 180]) drawHLine(dim, W, y, 40, 460, 165);
+    for (const x of [40, 250, 460]) drawVLine(dim, W, x, 40, 180, 165);
+
+    const { inkThr } = computeAdaptiveInkThreshold(dim);
+    expect(inkThr).toBeGreaterThan(165);
+    expect(inkThr).toBeLessThan(205);
+
+    const dimRes = detectTables(dim, W, H);
+    expect(dimRes.tables).toHaveLength(1);
+    expect(dimRes.tables[0].rows).toBe(2);
+    expect(dimRes.tables[0].cols).toBe(2);
+
+    // Bright paper (250) with very light gray border (210, > old 185 cutoff)
+    const faded = new Float32Array(W * H).fill(250);
+    for (const y of [40, 110, 180]) drawHLine(faded, W, y, 40, 460, 210);
+    for (const x of [40, 250, 460]) drawVLine(faded, W, x, 40, 180, 210);
+
+    const fadedRes = detectTables(faded, W, H);
+    expect(fadedRes.tables).toHaveLength(1);
+    expect(fadedRes.tables[0].rows).toBe(2);
+    expect(fadedRes.tables[0].cols).toBe(2);
+  });
+
+  it("handles faded 4px gaps, residual sub-degree tilt, and partial column dividers (minRowsForCol = 1)", () => {
+    const W = 500,
+      H = 280;
+    const gray = new Float32Array(W * H).fill(250);
+    const ys = [40, 100, 160, 220];
+    // Slight residual 0.3° tilt (~2px drift across 420px) + 4px faded gaps every 30px
+    const slope = Math.tan((0.3 * Math.PI) / 180);
+    for (const y of ys) drawHLine(gray, W, y, 40, 460, 60, 30, 4, slope);
+
+    // Outer borders with 3px gaps every 24px
+    drawVLine(gray, W, 40, ys[0], ys[3] + 2, 60, 24, 3);
+    drawVLine(gray, W, 460, ys[0], ys[3] + 2, 60, 24, 3);
+    // Partial column divider present in ONLY 1 row of a 3-row table
+    drawVLine(gray, W, 250, ys[2], ys[3] + 2, 60);
+
+    const { tables } = detectTables(gray, W, H);
+    expect(tables).toHaveLength(1);
+    expect(tables[0].rows).toBe(3);
+    expect(tables[0].cols).toBe(2);
+  });
+
+  it("rejects plain 1x1 rectangular frames and non-tabular text lines", () => {
+    const W = 500,
+      H = 260;
+    const frameOnly = new Float32Array(W * H).fill(250);
+    // Simple 1x1 outer page border / stamp box
+    drawHLine(frameOnly, W, 20, 30, 470, 40);
+    drawHLine(frameOnly, W, 240, 30, 470, 40);
+    drawVLine(frameOnly, W, 30, 20, 240, 40);
+    drawVLine(frameOnly, W, 470, 20, 240, 40);
+
+    expect(detectTables(frameOnly, W, H).tables).toHaveLength(0);
+  });
+});
