@@ -10,6 +10,8 @@ import {
   readingOrder,
   rotateGray,
   shouldSuppressRed,
+  splitBoxBySoftValley,
+  splitTallBoxes,
   splitWideBox,
   suppressRedMarks,
   unrotateBox,
@@ -566,6 +568,162 @@ describe("mergeBoxes & mergeRows equivalence and scaling", () => {
     expect(mergedRows).toHaveLength(60);
     expect(elapsedMergeBoxes).toBeLessThan(80);
     expect(elapsedMergeRows).toBeLessThan(80);
+  });
+});
+
+function paintHorizontalLine(
+  gray: Float32Array,
+  W: number,
+  x0: number,
+  x1: number,
+  y0: number,
+  y1: number,
+  val = 35
+) {
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      gray[y * W + x] = val;
+    }
+  }
+}
+
+describe("splitTallBoxes & splitBoxBySoftValley", () => {
+  it("splits multi-line boxes when boxes.length < 4 using the absolute single-line fallback", () => {
+    const W = 240,
+      H = 140;
+    const gray = new Float32Array(W * H).fill(250);
+    // Two 20px lines separated by a 6px soft valley (with a 2px touching stroke)
+    paintHorizontalLine(gray, W, 20, 200, 20, 39, 30);
+    paintHorizontalLine(gray, W, 20, 200, 46, 65, 30);
+    // Touching descender/ascender bridge across the gap (narrow, 2px wide)
+    paintHorizontalLine(gray, W, 90, 91, 40, 45, 50);
+
+    const boxes: Box[] = [[16, 16, 188, 54]]; // boxes.length === 1 (< 4)
+    const split = splitTallBoxes(boxes, gray, W, H);
+    expect(split).toHaveLength(2);
+    expect(split[0][1]).toBe(16);
+    expect(split[0][3]).toBeLessThan(35);
+    expect(split[1][1]).toBeGreaterThan(35);
+    expect(split[1][3]).toBeLessThan(35);
+  });
+
+  it("splits narrow stacked form fields where w < 1.5 * h", () => {
+    const W = 120,
+      H = 140;
+    const gray = new Float32Array(W * H).fill(250);
+    // Narrow 48px-wide column with 2 stacked lines totaling 64px height (w = 48 < 1.5 * 64 = 96)
+    paintHorizontalLine(gray, W, 24, 68, 20, 44, 30);
+    paintHorizontalLine(gray, W, 24, 68, 52, 76, 30);
+
+    const boxes: Box[] = [[20, 18, 52, 62]];
+    const split = splitTallBoxes(boxes, gray, W, H);
+    expect(split).toHaveLength(2);
+    for (const b of split) {
+      expect(b[3]).toBeLessThan(40);
+    }
+  });
+
+  it("splits merged 2-line blobs even when over 50% of boxes are merged (25th-percentile baseline)", () => {
+    const W = 260,
+      H = 500;
+    const gray = new Float32Array(W * H).fill(250);
+    const boxes: Box[] = [];
+
+    // 2 single-line boxes (height 20px)
+    paintHorizontalLine(gray, W, 20, 220, 10, 29, 35);
+    boxes.push([18, 10, 204, 20]);
+    paintHorizontalLine(gray, W, 20, 220, 40, 59, 35);
+    boxes.push([18, 40, 204, 20]);
+
+    // 6 merged 2-line blobs (75% of all 8 boxes! height 46px each)
+    for (let i = 0; i < 6; i++) {
+      const top = 80 + i * 64;
+      paintHorizontalLine(gray, W, 20, 220, top, top + 19, 35);
+      paintHorizontalLine(gray, W, 20, 220, top + 26, top + 45, 35);
+      boxes.push([18, top, 204, 46]);
+    }
+
+    const split = splitTallBoxes(boxes, gray, W, H);
+    // 2 original single lines + 6 * 2 split lines = 14 boxes
+    expect(split).toHaveLength(14);
+    for (const b of split) {
+      expect(b[3]).toBeLessThanOrEqual(28);
+    }
+  });
+
+  it("splits 3-line and 4-line stacked blocks using widened valley search and deeper recursion", () => {
+    const W = 200,
+      H = 260;
+    const gray = new Float32Array(W * H).fill(250);
+
+    // 3-line block: three 18px lines with 4px gaps => height 62px
+    for (let i = 0; i < 3; i++) {
+      const y = 10 + i * 22;
+      paintHorizontalLine(gray, W, 20, 160, y, y + 17, 30);
+    }
+    const split3 = splitTallBoxes([[18, 10, 144, 62]], gray, W, H);
+    expect(split3).toHaveLength(3);
+    for (const b of split3) expect(b[3]).toBeLessThan(30);
+
+    // 4-line narrow block: four 18px lines with 4px gaps => height 84px, width 60px
+    const gray4 = new Float32Array(W * H).fill(250);
+    for (let i = 0; i < 4; i++) {
+      const y = 20 + i * 22;
+      paintHorizontalLine(gray4, W, 30, 86, y, y + 17, 30);
+    }
+    const split4 = splitTallBoxes([[28, 20, 60, 84]], gray4, W, H);
+    expect(split4).toHaveLength(4);
+    for (const b of split4) expect(b[3]).toBeLessThan(30);
+  });
+
+  it("does not over-split single-line Devanagari crops with floating top matras and lower vowel signs", () => {
+    const W = 240,
+      H = 120;
+    const gray = new Float32Array(W * H).fill(250);
+    // Simulate a tall single-line Devanagari crop (46px total):
+    // - Floating top matra / chandrabindu: y=20..25 (6px tall, sparse)
+    // - 2px gap: y=26..27
+    // - Shirorekha + main consonant body: y=28..57 (30px tall)
+    // - 2px gap: y=58..59
+    // - Lower vowel sign (ukar): y=60..65 (6px tall, sparse)
+    paintHorizontalLine(gray, W, 60, 78, 20, 25, 35);
+    paintHorizontalLine(gray, W, 140, 156, 20, 25, 35);
+    paintHorizontalLine(gray, W, 24, 210, 28, 57, 35);
+    paintHorizontalLine(gray, W, 95, 112, 60, 65, 35);
+
+    const box: Box = [20, 20, 194, 46];
+    expect(splitTallBoxes([box], gray, W, H)).toHaveLength(1);
+    expect(
+      splitBoxBySoftValley(box, gray, W, H, { maxLineHeight: 34, minBandHeight: 10 })
+    ).toHaveLength(1);
+  });
+});
+
+describe("mergeRows union-height cap against baseline drift", () => {
+  it("stops merging skewed staircasing boxes when union height exceeds the configured cap", () => {
+    // 6 words of height 20px drifting +7px vertically per word (each adjacent pair overlaps by 13px > 0.4*20)
+    const skewed: Box[] = [
+      [10, 100, 40, 20],
+      [60, 107, 40, 20],
+      [110, 114, 40, 20],
+      [160, 121, 40, 20],
+      [210, 128, 40, 20],
+      [260, 135, 40, 20],
+    ];
+    // Without union-height cap, all 6 would staircase into a single 55px-tall box.
+    // With default maxUnionHeightRatio = 1.8 (cap = 36px for h=20), it splits into multiple rows.
+    const rows = mergeRows(skewed, 2.2);
+    expect(rows.length).toBeGreaterThanOrEqual(2);
+    for (const r of rows) {
+      expect(r[3]).toBeLessThanOrEqual(36);
+    }
+
+    // Tighter explicit cap (1.4 * 20 = 28px) splits even earlier
+    const tighter = mergeRows(skewed, 2.2, 0.4, 0.6, 1.8, 1.4);
+    expect(tighter.length).toBeGreaterThan(rows.length);
+    for (const r of tighter) {
+      expect(r[3]).toBeLessThanOrEqual(28);
+    }
   });
 });
 
