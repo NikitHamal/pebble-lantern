@@ -107,6 +107,28 @@ describe("Shared field normalization consistency across parsing, line assignment
     });
     expect(normalizeFieldValue("sex", "अन्य").patch.nepali).toBe("अन्य");
   });
+
+  it("preserves Gregorian A.D. dates in date fields while still converting B.S. dates", () => {
+    const adDob = normalizeFieldValue("dateOfBirth", "1999-08-27").patch;
+    expect(adDob.english).toBe("1999-08-27");
+    expect(adDob.badge).toBeUndefined();
+
+    const explicitAd = normalizeFieldValue("issueDate", "2024-05-15 A.D.").patch;
+    expect(explicitAd.english).toBe("2024-05-15 A.D.");
+    expect(explicitAd.badge).toBeUndefined();
+
+    const devaBs = normalizeFieldValue("issueDate", "२०८१-०९-१५").patch;
+    expect(devaBs.english).toBe("2081-09-15 B.S. (December 30, 2024 A.D.)");
+    expect(devaBs.badge).toBe("B.S. → A.D.");
+
+    const highYearAsciiBs = normalizeFieldValue("paymentDate", "2081-09-15").patch;
+    expect(highYearAsciiBs.english).toBe("2081-09-15 B.S. (December 30, 2024 A.D.)");
+    expect(highYearAsciiBs.badge).toBe("B.S. → A.D.");
+
+    const explicitBs = normalizeFieldValue("issueDate", "2024-05-15 B.S.").patch;
+    expect(explicitBs.english).toContain("2024-05-15 B.S.");
+    expect(explicitBs.badge).toBe("B.S. → A.D.");
+  });
 });
 
 describe("Raw Nepali typing preservation and blur/Enter commit", () => {
