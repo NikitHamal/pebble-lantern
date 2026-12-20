@@ -934,6 +934,51 @@ const BS_ANCHOR_YEAR = 2000;
 // 2000-01-01 BS === 1943-04-14 AD (UTC)
 const BS_ANCHOR_AD_UTC = Date.UTC(1943, 3, 14);
 
+export const BS_MONTH_NAMES = [
+  "Baisakh",
+  "Jestha",
+  "Ashadh",
+  "Shrawan",
+  "Bhadra",
+  "Ashwin",
+  "Kartik",
+  "Mangsir",
+  "Poush",
+  "Magh",
+  "Falgun",
+  "Chaitra",
+] as const;
+
+const AD_MONTH_NAMES = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+] as const;
+
+const AD_MONTH_LOOKUP: Record<string, number> = {
+  jan: 1, january: 1,
+  feb: 2, february: 2,
+  mar: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5,
+  jun: 6, june: 6,
+  jul: 7, july: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12,
+};
+
 const NE_MONTH_MAP: Record<string, number> = {
   "बैशाख": 1, "वैशाख": 1, "बशाख": 1, "baisakh": 1, "baishakh": 1,
   "जेठ": 2, "जेष्ठ": 2, "ज्येष्ठ": 2, "jestha": 2, "jeth": 2,
@@ -949,7 +994,23 @@ const NE_MONTH_MAP: Record<string, number> = {
   "चैत": 12, "चैत्र": 12, "chaitra": 12, "chait": 12,
 };
 
-export function bsToAd(bsInput: string): string {
+export interface ParsedBsDate {
+  year: number;
+  month: number;
+  monthName: string;
+  day: number;
+  iso: string;
+  formatted: string;
+}
+
+export interface ParsedAdDate {
+  year: number;
+  month: number;
+  day: number;
+}
+
+/** Parse a Nepali Bikram Sambat (B.S.) date (numeric or handwritten साल/महिना/गते) into validated structured parts. */
+export function parseBsDate(bsInput: string): ParsedBsDate | null {
   const asciiRaw = neDigitsToAscii(bsInput);
   let by = 0, bm = 0, bd = 0;
 
@@ -960,24 +1021,102 @@ export function bsToAd(bsInput: string): string {
     bm = parseInt(m[2], 10);
     bd = parseInt(m[3], 10);
   } else {
-    // Pattern 2: Handwritten Nepali Citizenship format ("साल २०५६ महिना भाद्र गते १२" or "२०५६ भाद्र १२")
+    // Pattern 2: Handwritten Nepali format ("साल २०५६ महिना साउन गते ०५", "साल २०५६ महिना ०४ गते ०५", or "२०५६ साउन ०५")
     const ym = asciiRaw.match(/(19\d{2}|20\d{2}|2100)/);
     if (ym) {
       by = parseInt(ym[1], 10);
+      let rest = asciiRaw.replace(ym[1], " ");
       const low = asciiRaw.toLowerCase();
+
+      // Try named Nepali/English month first
       for (const [k, v] of Object.entries(NE_MONTH_MAP)) {
-        if (low.includes(k)) { bm = v; break; }
+        if (low.includes(k)) {
+          bm = v;
+          break;
+        }
       }
-      const rest = asciiRaw.replace(ym[1], " ");
-      const dm = rest.match(/\b([1-2]?\d|3[0-2])\b/);
-      if (dm) bd = parseInt(dm[1], 10);
+
+      // Try labeled numeric month ("महिना ०४" / "महिना: 4")
+      if (!bm) {
+        const mm = rest.match(/महिना\s*[:：\-]?\s*(0?[1-9]|1[0-2])\b/);
+        if (mm) {
+          bm = parseInt(mm[1], 10);
+          rest = rest.replace(mm[0], " ");
+        }
+      }
+
+      // Try labeled day ("गते ०५" / "गते: 5")
+      const gateMatch = rest.match(/गते\s*[:：\-]?\s*(0?[1-9]|[12]\d|3[0-2])\b/);
+      if (gateMatch) {
+        bd = parseInt(gateMatch[1], 10);
+      } else if (bm) {
+        // Remaining standalone day token (supports zero-padded 01-09 through 32)
+        const dm = rest.match(/\b(0?[1-9]|[12]\d|3[0-2])\b/);
+        if (dm) bd = parseInt(dm[1], 10);
+      } else {
+        // Space-separated numeric "YYYY MM DD" fallback
+        const spaceYmd = asciiRaw.match(/(19\d{2}|20\d{2}|2100)\s+(0?[1-9]|1[0-2])\s+(0?[1-9]|[12]\d|3[0-2])\b/);
+        if (spaceYmd) {
+          bm = parseInt(spaceYmd[2], 10);
+          bd = parseInt(spaceYmd[3], 10);
+        }
+      }
     }
   }
-  if (!by || !bm || !bd) return "";
-  if (by < BS_MIN_YEAR || by > BS_MAX_YEAR || bm < 1 || bm > 12) return "";
+
+  if (!by || !bm || !bd) return null;
+  if (by < BS_MIN_YEAR || by > BS_MAX_YEAR || bm < 1 || bm > 12) return null;
 
   const yearMonths = BS_MONTH_DAYS[by];
-  if (!yearMonths || bd < 1 || bd > yearMonths[bm - 1]) return "";
+  if (!yearMonths || bd < 1 || bd > yearMonths[bm - 1]) return null;
+
+  const iso = `${by}-${String(bm).padStart(2, "0")}-${String(bd).padStart(2, "0")}`;
+  return {
+    year: by,
+    month: bm,
+    monthName: BS_MONTH_NAMES[bm - 1],
+    day: bd,
+    iso,
+    formatted: `${iso} B.S.`,
+  };
+}
+
+/** Parse a Gregorian (A.D.) date string ("January 29, 2001 A.D.", "2001-JAN-29 A.D.", "2001-01-29") into canonical parts. */
+export function parseAdDate(adInput: string): ParsedAdDate | null {
+  const s = neDigitsToAscii(adInput).trim();
+  if (!s) return null;
+
+  const iso = s.match(/(\d{4})[-/.](\d{1,2}|[A-Za-z]{3,})[-/.](\d{1,2})/);
+  if (iso) {
+    const year = parseInt(iso[1], 10);
+    const month = /^\d+$/.test(iso[2])
+      ? parseInt(iso[2], 10)
+      : AD_MONTH_LOOKUP[iso[2].toLowerCase()] ?? 0;
+    const day = parseInt(iso[3], 10);
+    if (year && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return { year, month, day };
+    }
+  }
+
+  const named = s.match(/([A-Za-z]{3,})\s+(\d{1,2}),?\s+(\d{4})/);
+  if (named) {
+    const month = AD_MONTH_LOOKUP[named[1].toLowerCase()] ?? 0;
+    const day = parseInt(named[2], 10);
+    const year = parseInt(named[3], 10);
+    if (year && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return { year, month, day };
+    }
+  }
+
+  return null;
+}
+
+export function bsToAd(bsInput: string): string {
+  const parsed = parseBsDate(bsInput);
+  if (!parsed) return "";
+
+  const { year: by, month: bm, day: bd } = parsed;
+  const yearMonths = BS_MONTH_DAYS[by];
 
   let dayOffset = 0;
   if (by >= BS_ANCHOR_YEAR) {
@@ -997,8 +1136,18 @@ export function bsToAd(bsInput: string): string {
   const dt = new Date(BS_ANCHOR_AD_UTC);
   dt.setUTCDate(dt.getUTCDate() + dayOffset);
 
-  const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-  return `${months[dt.getUTCMonth()]} ${dt.getUTCDate()}, ${dt.getUTCFullYear()} A.D.`;
+  return `${AD_MONTH_NAMES[dt.getUTCMonth()]} ${dt.getUTCDate()}, ${dt.getUTCFullYear()} A.D.`;
+}
+
+/** Format a B.S. date input alongside its Gregorian A.D. date (or override A.D. date) in clean English. */
+export function formatBsDateWithAd(bsInput: string, adOverride?: string): string {
+  const parsed = parseBsDate(bsInput);
+  const ad = (adOverride || "").trim() || (parsed ? bsToAd(bsInput) : "");
+  if (parsed && ad) return `${parsed.formatted} (${ad})`;
+  if (parsed) return parsed.formatted;
+  if (ad) return ad;
+  const ascii = neDigitsToAscii(bsInput).trim();
+  return /[\u0900-\u097F]/.test(ascii) ? transliterateDeva(ascii) : ascii;
 }
 
 /** Convert NPR numeric amount to official English legal words. */
