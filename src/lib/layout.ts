@@ -4,7 +4,21 @@ export type Region = { box: Box };
 
 const MAX_XY_CUT_DEPTH = 12;
 
-type RowGroup<T extends Region> = { cy: number; h: number; items: T[] };
+type RowGroup<T extends Region> = {
+  cy: number;
+  h: number;
+  minY: number;
+  maxY: number;
+  items: T[];
+};
+
+function medianLineHeight<T extends Region>(regions: T[]): number {
+  const heights = regions
+    .map((r) => r.box[3])
+    .filter((h) => h > 0)
+    .sort((a, b) => a - b);
+  return heights[Math.floor(heights.length / 2)] || 20;
+}
 
 function groupRows<T extends Region>(regions: T[]): RowGroup<T>[] {
   const sorted = [...regions].sort(
@@ -12,13 +26,19 @@ function groupRows<T extends Region>(regions: T[]): RowGroup<T>[] {
   );
   const rows: RowGroup<T>[] = [];
   for (const region of sorted) {
-    const cy = region.box[1] + region.box[3] / 2;
+    const minY = region.box[1];
+    const maxY = region.box[1] + region.box[3];
+    const cy = minY + region.box[3] / 2;
     const h = region.box[3];
     const last = rows[rows.length - 1];
     if (last && Math.abs(cy - last.cy) < 0.5 * Math.max(h, last.h)) {
       last.items.push(region);
+      last.minY = Math.min(last.minY, minY);
+      last.maxY = Math.max(last.maxY, maxY);
+      last.h = last.maxY - last.minY;
+      last.cy = (last.minY + last.maxY) / 2;
     } else {
-      rows.push({ cy, h, items: [region] });
+      rows.push({ cy, h, minY, maxY, items: [region] });
     }
   }
   return rows;
@@ -26,25 +46,54 @@ function groupRows<T extends Region>(regions: T[]): RowGroup<T>[] {
 
 function sortLeafRegions<T extends Region>(regions: T[]): T[] {
   return groupRows(regions).flatMap((row) =>
-    row.items.sort((a, b) => a.box[0] - b.box[0])
+    [...row.items].sort((a, b) => a.box[0] - b.box[0])
   );
 }
 
-/** Rejects vertical column cuts when left and right sides form 1-to-1 row-aligned key-value pairs,
- *  while preserving vertical cuts for independent multi-column bodies and dual-sided scans. */
+function rowWidth<T extends Region>(row: RowGroup<T>): number {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  for (const item of row.items) {
+    minX = Math.min(minX, item.box[0]);
+    maxX = Math.max(maxX, item.box[0] + item.box[2]);
+  }
+  return Math.max(0, maxX - minX);
+}
+
+function hasCompactRowClusters<T extends Region>(
+  rows: RowGroup<T>[],
+  gutter: number,
+  lineHeight: number
+): boolean {
+  for (const row of rows) {
+    if (row.items.length <= 1) continue;
+    const ordered = [...row.items].sort((a, b) => a.box[0] - b.box[0]);
+    const maxWordGap = Math.max(row.h, lineHeight) * 2.5;
+    let end = ordered[0].box[0] + ordered[0].box[2];
+    for (let i = 1; i < ordered.length; i++) {
+      const intraGap = ordered[i].box[0] - end;
+      if (intraGap >= gutter || intraGap > maxWordGap) {
+        return false;
+      }
+      end = Math.max(end, ordered[i].box[0] + ordered[i].box[2]);
+    }
+  }
+  return true;
+}
+
+/** Rejects vertical column cuts when left and right sides form row-aligned key-value pairs,
+ *  permitting compact multi-box row clusters and blank optional rows while preserving
+ *  vertical cuts for independent multi-column bodies, dual-sided scans, and stray margin boxes. */
 function isFormRowAligned<T extends Region>(
-  leftPart: T[],
-  rightPart: T[],
   leftRows: RowGroup<T>[],
   rightRows: RowGroup<T>[],
   gutter: number,
   lineHeight: number
 ): boolean {
-  // Key-value forms have a single label per left row and a single value per right row
-  if (leftPart.length !== leftRows.length || rightPart.length !== rightRows.length) {
-    return false;
-  }
-  if (Math.abs(leftRows.length - rightRows.length) > 1) {
+  if (
+    !hasCompactRowClusters(leftRows, gutter, lineHeight) ||
+    !hasCompactRowClusters(rightRows, gutter, lineHeight)
+  ) {
     return false;
   }
 
@@ -64,45 +113,121 @@ function isFormRowAligned<T extends Region>(
     }
   }
 
-  const maxRows = Math.max(leftRows.length, rightRows.length);
-  if (matched < 2 || matched / maxRows < 0.75) {
+  const minRows = Math.min(leftRows.length, rightRows.length);
+  if (matched < 2 || matched / minRows < 0.75) {
     return false;
   }
 
-  // Three or more 1-to-1 aligned rows indicate a key-value form table
+  if (leftRows.length !== rightRows.length) {
+    const sparser = leftRows.length < rightRows.length ? leftRows : rightRows;
+    const denser = leftRows.length < rightRows.length ? rightRows : leftRows;
+    const firstSparser = sparser[0];
+    const lastSparser = sparser[sparser.length - 1];
+    const firstDenser = denser[0];
+    const lastDenser = denser[denser.length - 1];
+    const topTol = 0.5 * Math.max(firstSparser.h, firstDenser.h);
+    const bottomTol = 0.5 * Math.max(lastSparser.h, lastDenser.h);
+    if (firstSparser.cy < firstDenser.cy - topTol || lastSparser.cy > lastDenser.cy + bottomTol) {
+      return false;
+    }
+  }
+
+  // Three or more aligned rows indicate a key-value form table
   if (matched >= 3) {
     return true;
   }
 
   // For exactly 2 aligned rows, allow splitting when a wide page gutter separates symmetric columns
-  const leftWidth = Math.max(...leftPart.map((r) => r.box[2]));
-  const rightWidth = Math.max(...rightPart.map((r) => r.box[2]));
+  const leftWidth = Math.max(...leftRows.map(rowWidth));
+  const rightWidth = Math.max(...rightRows.map(rowWidth));
   const wideGutter = gutter >= lineHeight * 4.5;
   const symmetricColumns =
     Math.min(leftWidth, rightWidth) / Math.max(1, Math.max(leftWidth, rightWidth)) >= 0.75;
   return !(wideGutter && symmetricColumns);
 }
 
+function isFormBand<T extends Region>(band: T[]): boolean {
+  if (band.length < 4) return false;
+  const lineHeight = medianLineHeight(band);
+  const sorted = [...band].sort((a, b) => a.box[0] - b.box[0]);
+  let end = sorted[0].box[0] + sorted[0].box[2];
+  let bestGutter = 0;
+  let bestAligned = false;
+
+  for (let i = 1; i < sorted.length; i++) {
+    const space = sorted[i].box[0] - end;
+    if (space >= lineHeight * 2 && i >= 2 && sorted.length - i >= 2 && space > bestGutter) {
+      const leftRows = groupRows(sorted.slice(0, i));
+      const rightRows = groupRows(sorted.slice(i));
+      if (leftRows.length >= 2 && rightRows.length >= 2) {
+        bestGutter = space;
+        bestAligned = isFormRowAligned(leftRows, rightRows, space, lineHeight);
+      }
+    }
+    end = Math.max(end, sorted[i].box[0] + sorted[i].box[2]);
+  }
+
+  return bestAligned;
+}
+
+type CutCandidate<T extends Region> = {
+  sorted: T[];
+  largest: number;
+  split: number;
+  formAligned: boolean;
+};
+
+function findFormSeparatingYCut<T extends Region>(
+  y: CutCandidate<T>,
+  lineHeight: number
+): CutCandidate<T> | null {
+  const minBandGap = lineHeight * 0.7;
+  if (y.largest < minBandGap) return null;
+
+  const top = y.sorted.slice(0, y.split);
+  const bottom = y.sorted.slice(y.split);
+  if (isFormBand(top) || isFormBand(bottom)) {
+    return y;
+  }
+
+  let end = y.sorted[0].box[1] + y.sorted[0].box[3];
+  let bestGap = 0;
+  let bestSplit = 0;
+  for (let i = 1; i < y.sorted.length; i++) {
+    const space = y.sorted[i].box[1] - end;
+    if (space >= minBandGap && space > bestGap && i !== y.split) {
+      const candidateTop = y.sorted.slice(0, i);
+      const candidateBottom = y.sorted.slice(i);
+      if (isFormBand(candidateTop) || isFormBand(candidateBottom)) {
+        bestGap = space;
+        bestSplit = i;
+      }
+    }
+    end = Math.max(end, y.sorted[i].box[1] + y.sorted[i].box[3]);
+  }
+
+  return bestSplit > 0
+    ? { sorted: y.sorted, largest: bestGap, split: bestSplit, formAligned: false }
+    : null;
+}
+
 /** Form-aware recursive XY-cut layout ordering:
+ *  - Splits horizontally across full-width whitespace bands to separate headers and aligned form bands.
  *  - Splits vertically across a column gutter only when both sides have >= 2 distinct rows
- *    and do not form 1-to-1 row-aligned key-value pairs.
- *  - Splits horizontally across full-width whitespace bands to separate headers, sections, or rows.
+ *    and do not form row-aligned key-value pairs.
  *  - Sorts leaves by vertical center with height-proportional row grouping. */
 export function orderRegions<T extends Region>(regions: T[], depth = 0): T[] {
   if (regions.length < 2) return [...regions];
   if (depth >= MAX_XY_CUT_DEPTH) return sortLeafRegions(regions);
 
-  const heights = regions
-    .map((r) => r.box[3])
-    .filter((h) => h > 0)
-    .sort((a, b) => a - b);
-  const lineHeight = heights[Math.floor(heights.length / 2)] || 20;
+  const lineHeight = medianLineHeight(regions);
 
-  const gap = (axis: 0 | 1) => {
+  const gap = (axis: 0 | 1): CutCandidate<T> => {
     const sorted = [...regions].sort((a, b) => a.box[axis] - b.box[axis]);
     let end = sorted[0].box[axis] + sorted[0].box[axis + 2];
     let largest = 0;
     let split = 0;
+    let formAligned = false;
     for (let i = 1; i < sorted.length; i++) {
       const space = sorted[i].box[axis] - end;
       if (space > largest) {
@@ -112,13 +237,13 @@ export function orderRegions<T extends Region>(regions: T[], depth = 0): T[] {
             const rightPart = sorted.slice(i);
             const leftRows = groupRows(leftPart);
             const rightRows = groupRows(rightPart);
-            if (
-              leftRows.length >= 2 &&
-              rightRows.length >= 2 &&
-              !isFormRowAligned(leftPart, rightPart, leftRows, rightRows, space, lineHeight)
-            ) {
-              largest = space;
-              split = i;
+            if (leftRows.length >= 2 && rightRows.length >= 2) {
+              if (isFormRowAligned(leftRows, rightRows, space, lineHeight)) {
+                formAligned = true;
+              } else {
+                largest = space;
+                split = i;
+              }
             }
           }
         } else {
@@ -128,17 +253,19 @@ export function orderRegions<T extends Region>(regions: T[], depth = 0): T[] {
       }
       end = Math.max(end, sorted[i].box[axis] + sorted[i].box[axis + 2]);
     }
-    return { sorted, largest, split };
+    return { sorted, largest, split, formAligned };
   };
 
   const x = gap(0);
   const y = gap(1);
-  const cut =
-    x.split > 0
-      ? x
-      : y.largest >= lineHeight * 0.7 && y.split >= 1 && regions.length - y.split >= 1
-        ? y
-        : null;
+
+  if (x.split === 0 && x.formAligned) {
+    return sortLeafRegions(regions);
+  }
+
+  const hasValidY = y.largest >= lineHeight * 0.7 && y.split >= 1 && regions.length - y.split >= 1;
+  const preferredY = x.split > 0 && hasValidY ? findFormSeparatingYCut(y, lineHeight) : null;
+  const cut = preferredY ?? (x.split > 0 ? x : hasValidY ? y : null);
 
   if (cut) {
     return [
