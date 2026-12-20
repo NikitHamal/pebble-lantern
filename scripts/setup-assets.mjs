@@ -12,6 +12,10 @@ for (const asset of manifest.assets) {
     bytes = await readFile(path);
   } catch {
     if (verifyOnly) {
+      if (asset.optional) {
+        console.warn(`Optional asset not present: ${path}`);
+        continue;
+      }
       throw new Error(`Missing ${path}. Run npm run assets:setup.`);
     }
   }
@@ -25,8 +29,21 @@ for (const asset of manifest.assets) {
       throw new Error(`Checksum mismatch: ${path}`);
     }
     console.log(`Downloading ${asset.name}`);
-    const response = await fetch(asset.url, { signal: AbortSignal.timeout(120000) });
+    let response;
+    try {
+      response = await fetch(asset.url, { signal: AbortSignal.timeout(120000) });
+    } catch (err) {
+      if (asset.optional) {
+        console.warn(`Skipping optional asset ${asset.name}: ${err instanceof Error ? err.message : String(err)}`);
+        continue;
+      }
+      throw err;
+    }
     if (!response.ok) {
+      if (asset.optional) {
+        console.warn(`Skipping optional asset ${asset.name}: HTTP ${response.status}`);
+        continue;
+      }
       throw new Error(`${asset.name}: HTTP ${response.status}`);
     }
     bytes = Buffer.from(await response.arrayBuffer());

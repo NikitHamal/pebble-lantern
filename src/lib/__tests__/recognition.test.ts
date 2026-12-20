@@ -15,6 +15,7 @@ import {
   scriptDecode,
   selectRetryResult,
   shouldRetryPadded,
+  shouldUseBeamSearch,
   stitchWideSegments,
   summarizePath,
   UNPADDED_CROP,
@@ -564,5 +565,36 @@ describe("computeSegmentOverlaps for wide-line stitching", () => {
     const overlaps = computeSegmentOverlaps(overlappingAfterRetry);
     expect(overlaps).toEqual([false, true]);
     expect(stitchWideSegments(["नेपाली नागरिक", "रिकता"], overlaps)).toBe("नेपाली नागरिकता");
+  });
+});
+
+describe("Unicode NFC normalization and beam search gating", () => {
+  it("normalizes decomposed NFD output to NFC in both decodeAndSummarize and summarizePath", () => {
+    // न + ़ (U+0928 U+093C -> NFC U+0929 ऩ) and e + combining acute (U+0065 U+0301 -> NFC U+00E9 é)
+    const chars = "\u0928\u093c \u0065\u0301";
+    const groups = makeGroups(chars);
+    const K = Array.from(chars).length + 1;
+    const logits = new Float32Array(5 * K).fill(-10);
+    logits[0 * K + 1] = 8; // न
+    logits[1 * K + 2] = 8; // ़
+    logits[2 * K + 3] = 8; // space
+    logits[3 * K + 4] = 8; // e
+    logits[4 * K + 5] = 8; // combining acute
+
+    const unified = decodeAndSummarize(logits, 5, K, groups, chars, false);
+    const summary = summarizePath(logits, 5, K, new Int32Array([1, 2, 3, 4, 5]), chars);
+
+    expect(unified.text).toBe("\u0929 \u00e9");
+    expect(unified.text).toBe(unified.text.normalize("NFC"));
+    expect(summary.text).toBe("\u0929 \u00e9");
+    expect(summary.text).toBe(summary.text.normalize("NFC"));
+  });
+
+  it("gates beam search by REVIEW_CONFIDENCE_THRESHOLD (0.85) unless explicitly overridden", () => {
+    expect(shouldUseBeamSearch(0.95)).toBe(false);
+    expect(shouldUseBeamSearch(REVIEW_CONFIDENCE_THRESHOLD)).toBe(false);
+    expect(shouldUseBeamSearch(0.84)).toBe(true);
+    expect(shouldUseBeamSearch(0.95, true)).toBe(true);
+    expect(shouldUseBeamSearch(0.40, false)).toBe(false);
   });
 });
