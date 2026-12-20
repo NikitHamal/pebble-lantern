@@ -2,7 +2,8 @@
    Downsamples the canvas luminance map to <= 360px before searching [-15°, +15°] so deskew stays
    well under 150ms even on 2200px phone captures. */
 
-import { estimateSkewAngle } from "./detect";
+import { estimateSkewAngle, flatten } from "./detect";
+import { boundedSize } from "./limits";
 
 export type PageRotation = 0 | 90 | 180 | 270;
 
@@ -52,7 +53,8 @@ export function estimateCanvasSkew(canvas: HTMLCanvasElement, maxAngleDeg = 15):
   for (let i = 0; i < sw * sh; i++) {
     gray[i] = 0.299 * rgba[i * 4] + 0.587 * rgba[i * 4 + 1] + 0.114 * rgba[i * 4 + 2];
   }
-  return estimateSkewAngle(gray, sw, sh, maxAngleDeg);
+  const { fl } = flatten(gray, sw, sh);
+  return estimateSkewAngle(fl, sw, sh, maxAngleDeg);
 }
 
 /** Rotates a canvas around its center with white padding when detected skew exceeds 0.5 degrees. */
@@ -65,15 +67,26 @@ export function deskewCanvas(
     return { canvas: source, skewAngle: 0 };
   }
 
+  const rad = (-skew * Math.PI) / 180;
+  const cos = Math.abs(Math.cos(rad));
+  const sin = Math.abs(Math.sin(rad));
+  const rotW = Math.ceil(source.width * cos + source.height * sin);
+  const rotH = Math.ceil(source.width * sin + source.height * cos);
+  const bounded = boundedSize(rotW, rotH);
+
   const out = document.createElement("canvas");
-  out.width = source.width;
-  out.height = source.height;
+  out.width = bounded.width;
+  out.height = bounded.height;
+  const drawScale = Math.min(1, out.width / rotW, out.height / rotH);
   const ctx = out.getContext("2d")!;
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(0, 0, out.width, out.height);
   ctx.save();
   ctx.translate(out.width / 2, out.height / 2);
-  ctx.rotate((-skew * Math.PI) / 180);
+  if (drawScale < 1) {
+    ctx.scale(drawScale, drawScale);
+  }
+  ctx.rotate(rad);
   ctx.drawImage(source, -source.width / 2, -source.height / 2);
   ctx.restore();
 

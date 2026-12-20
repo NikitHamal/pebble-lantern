@@ -341,3 +341,77 @@ describe("detectTables Uint8Array in-place behavior", () => {
     expect(cell00?.cropBoxes.length).toBeGreaterThanOrEqual(1);
   });
 });
+
+describe("spanned table cell lookups in parseDocument", () => {
+  it("finds values beneath colSpan and rowSpan headers and skips repeated header text", () => {
+    const lines: LineResult[] = [
+      { box: [20, 10, 260, 24], text: "कर चुक्ता प्रमाणपत्र", confidence: 0.96, ms: 8 },
+    ];
+    // Header at (0,0) spans 2 columns with value under col 1; header at (0,2) spans 2 rows with value at row 2.
+    // Grid only has top-left slots filled (simulating unexpanded grid) while cells carry span metadata.
+    const spannedTable: TableResult = {
+      box: [20, 60, 480, 120],
+      rows: 3,
+      cols: 3,
+      grid: [
+        ["पारिश्रमिक आय रु.", "", "दाखिला आयकर रु."],
+        ["", "८,५०,०००.००", ""],
+        ["", "", "२५,५००.००"],
+      ],
+      cells: [
+        { row: 0, col: 0, rowSpan: 1, colSpan: 2, text: "पारिश्रमिक आय रु." },
+        { row: 0, col: 2, rowSpan: 2, colSpan: 1, text: "दाखिला आयकर रु." },
+        { row: 1, col: 0, rowSpan: 1, colSpan: 1, text: "" },
+        { row: 1, col: 1, rowSpan: 1, colSpan: 1, text: "८,५०,०००.००" },
+        { row: 2, col: 2, rowSpan: 1, colSpan: 1, text: "२५,५००.००" },
+      ],
+      markdown: toMarkdownTable([
+        ["पारिश्रमिक आय रु.", "", "दाखिला आयकर रु."],
+        ["", "८,५०,०००.००", ""],
+        ["", "", "२५,५००.००"],
+      ]),
+    };
+
+    const parsed = parseDocument(lines, "tax_clearance", [spannedTable]);
+    expect(parsed.fields.find((f) => f.key === "taxableIncome")?.nepali).toBe("८,५०,०००.००");
+    expect(parsed.fields.find((f) => f.key === "taxPaid")?.nepali).toBe("२५,५००.००");
+  });
+
+  it("skips repeated label text on colSpan key-value cells and guards out-of-bounds spans", () => {
+    const lines: LineResult[] = [
+      { box: [20, 10, 280, 24], text: "जग्गाधनी दर्ता प्रमाण पुर्जा", confidence: 0.95, ms: 8 },
+    ];
+    const kvRowTable: TableResult = {
+      box: [20, 60, 460, 45],
+      rows: 1,
+      cols: 3,
+      grid: [["कित्ता नं.", "कित्ता नं.", "४८२"]],
+      cells: [
+        { row: 0, col: 0, rowSpan: 1, colSpan: 2, text: "कित्ता नं." },
+        { row: 0, col: 2, rowSpan: 1, colSpan: 1, text: "४८२" },
+      ],
+      markdown: "",
+    };
+    const malformedSpanTable: TableResult = {
+      box: [20, 120, 460, 90],
+      rows: 2,
+      cols: 3,
+      grid: [
+        ["विवरण", "", "मान"],
+        ["क्षेत्रफल", "", "०-४-२-०"],
+      ],
+      cells: [
+        { row: 0, col: 0, rowSpan: 1, colSpan: 2, text: "विवरण" },
+        { row: 0, col: 2, rowSpan: 1, colSpan: 1, text: "मान" },
+        // Intentionally malformed out-of-bounds spans to verify bounds guard
+        { row: 1, col: 0, rowSpan: 5, colSpan: 2, text: "क्षेत्रफल" },
+        { row: 1, col: 2, rowSpan: 1, colSpan: 4, text: "०-४-२-०" },
+      ],
+      markdown: "",
+    };
+
+    const parsed = parseDocument(lines, "lalpurja", [kvRowTable, malformedSpanTable]);
+    expect(parsed.fields.find((f) => f.key === "kittaNo")?.english).toBe("482");
+    expect(parsed.fields.find((f) => f.key === "area")?.nepali).toBe("०-४-२-०");
+  });
+});

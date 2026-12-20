@@ -245,11 +245,15 @@ export function normalizeFieldValue(
   }
 
   if (fieldKey === "sex") {
-    patch.english = /महिला|female/i.test(val)
-      ? "Female"
-      : /पुरुष|पुरूष|पष|male/i.test(val)
-      ? "Male"
-      : toCleanEnglish(val);
+    if (/महिला|female/i.test(val)) {
+      patch.nepali = "महिला";
+      patch.english = "Female";
+    } else if (/पुरुष|पुरूष|पष|male/i.test(val)) {
+      patch.nepali = "पुरुष";
+      patch.english = "Male";
+    } else {
+      patch.english = toCleanEnglish(val);
+    }
     return { patch };
   }
 

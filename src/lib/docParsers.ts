@@ -299,17 +299,47 @@ function provenanceFrom(
   return prov;
 }
 
+/** Expands tbl.cells rowSpan/colSpan into a bounds-safe 2D grid without mutating tbl.grid. */
+function resolveTableGrid(tbl: TableResult): string[][] {
+  const rows = Math.max(tbl.rows || 0, tbl.grid.length);
+  const cols = Math.max(
+    tbl.cols || 0,
+    tbl.grid.reduce((max, r) => Math.max(max, r.length), 0)
+  );
+  if (!rows || !cols || !tbl.cells || tbl.cells.length === 0) return tbl.grid;
+
+  const grid: string[][] = Array.from({ length: rows }, (_, r) =>
+    Array.from({ length: cols }, (_, c) => tbl.grid[r]?.[c] ?? "")
+  );
+  for (const cell of tbl.cells) {
+    const text = (cell.text || tbl.grid[cell.row]?.[cell.col] || "").trim();
+    if (!text) continue;
+    const rStart = Math.max(0, cell.row);
+    const cStart = Math.max(0, cell.col);
+    const rEnd = Math.min(rows, cell.row + Math.max(1, cell.rowSpan || 1));
+    const cEnd = Math.min(cols, cell.col + Math.max(1, cell.colSpan || 1));
+    for (let r = rStart; r < rEnd; r++) {
+      for (let c = cStart; c < cEnd; c++) {
+        if (!grid[r][c]) grid[r][c] = text;
+      }
+    }
+  }
+  return grid;
+}
+
 /** Finds a cell value directly beneath a matching column header in any detected table. */
 function findTableValueByHeader(tables: TableResult[], headerRegex: RegExp): string {
   for (const tbl of tables) {
-    const grid = tbl.grid;
+    const grid = resolveTableGrid(tbl);
     for (let r = 0; r < grid.length - 1; r++) {
       const row = grid[r];
       for (let c = 0; c < row.length; c++) {
-        if (headerRegex.test(row[c] ?? "")) {
+        const headerCell = row[c] ?? "";
+        if (headerRegex.test(headerCell)) {
+          const headerVal = cleanVal(headerCell);
           for (let nr = r + 1; nr < grid.length; nr++) {
             const val = cleanVal(grid[nr]?.[c] ?? "");
-            if (val && !headerRegex.test(val)) return val;
+            if (val && val !== headerVal && !headerRegex.test(val)) return val;
           }
         }
       }
@@ -321,15 +351,17 @@ function findTableValueByHeader(tables: TableResult[], headerRegex: RegExp): str
 /** Finds a cell value to the right of a matching label cell in a key-value table row. */
 function findTableValueRight(tables: TableResult[], labelRegex: RegExp): string {
   for (const tbl of tables) {
-    for (const row of tbl.grid) {
+    const grid = resolveTableGrid(tbl);
+    for (const row of grid) {
       for (let c = 0; c < row.length; c++) {
         const cell = row[c] ?? "";
         if (labelRegex.test(cell)) {
           const inline = stripAfter(cell, labelRegex);
           if (inline) return inline;
+          const labelVal = cleanVal(cell);
           for (let nc = c + 1; nc < row.length; nc++) {
             const val = cleanVal(row[nc] ?? "");
-            if (val) return val;
+            if (val && val !== labelVal && !labelRegex.test(val)) return val;
           }
         }
       }
@@ -379,7 +411,7 @@ export function parseDocument(
 
     // Locate Nepali front vs English back vs Officer block
     const backIdx = sorted.findIndex((l) => /Govern?i?ment\s+of\s+Nepal|Citizens?\s*hip\s+Certificate\s+No/i.test(l.text));
-    const frontLines = backIdx > 0 ? sorted.slice(0, backIdx) : sorted;
+    const frontLines = backIdx >= 0 ? sorted.slice(0, backIdx) : sorted;
     const backLines = backIdx >= 0 ? sorted.slice(backIdx) : [];
     const officerIdx = sorted.findIndex((l) => /जारी\s*ग[र्र]?ने\s*अधिकार|अधिकारिको|प्रशासकीय\s*अधिकृत/.test(l.text));
     const officerLines = officerIdx >= 0 ? sorted.slice(Math.max(0, officerIdx - 1)) : [];
@@ -570,7 +602,7 @@ export function parseDocument(
     fields = [
       { key: "citizenshipNo", label: "Citizenship Certificate No.", labelNe: "ना.प्र.नं.", nepali: ctzNoNorm.nepali, english: ctzNoNorm.english, ...provenanceFrom(noMatch.line, rawNo), group: "identity" },
       { key: "fullName", label: "Full Name", labelNe: "नाम थर", nepali: nameNorm.nepali, english: finalNameEn, snapped: nameNorm.snapped || !!rawNameEn, rawOcr: rawNameNe || rawNameEn, ...provenanceFrom(nameSourceLine, rawNameNe || rawNameEn), badge: rawNameEn ? "Front+Back" : undefined, group: "identity" },
-      { key: "sex", label: "Sex", labelNe: "लिङ्ग", nepali: rawSex || (sexNorm.english === "Female" ? "महिला" : sexNorm.english === "Male" ? "पुरुष" : ""), english: sexNorm.english, ...provenanceFrom(sexMatch.line, rawSex), group: "identity" },
+      { key: "sex", label: "Sex", labelNe: "लिङ्ग", nepali: sexNorm.nepali, english: sexNorm.english, ...provenanceFrom(sexMatch.line, rawSex), group: "identity" },
       { key: "dateOfBirth", label: "Date of Birth", labelNe: "जन्म मिति", nepali: rawDob, english: dobEnglish, ...provenanceFrom(dobMatch.line, rawDob), badge: dobBadge, group: "identity" },
       { key: "citizenshipType", label: "Citizenship Type", labelNe: "नागरिकताको किसिम", nepali: ctzTypeNorm.nepali || "वंशज", english: ctzTypeNorm.english || "Descent", ...provenanceFrom(typeMatch.line, rawType), group: "identity" },
       { key: "birthDistrict", label: "Birth Place (District)", labelNe: "जन्म स्थान (जिल्ला)", nepali: birthDistNorm.nepali || distNorm.nepali, english: birthDistNorm.english || distNorm.english, snapped: birthDistNorm.snapped, rawOcr: rawBirthDist, ...provenanceFrom(birthDistMatch.line ?? distMatch.line, rawBirthDist || rawDist), badge: birthDistNorm.badge || distNorm.badge, group: "address" },
@@ -845,7 +877,7 @@ export function parseDocument(
         const parts = l.text.split(/[,\s/·]+/).filter((w) => w.length >= 3);
         for (const w of parts) {
           const cand = snapDistrict(w);
-          if (cand.snapped) {
+          if (Boolean(cand.meta)) {
             rawDist = cand.nepali;
             distSourceLine = l;
             break;

@@ -431,11 +431,44 @@ function extractCellLineCrops(
     }
   }
 
-  // Only keep multiple bands if there are genuinely >= 2 substantial lines (height >= 9px each)
-  const finalBands: [number, number][] =
-    mergedBands.length > 1 && mergedBands.every(([s, e]) => e - s + 1 >= 9)
-      ? mergedBands
-      : [[mergedBands[0][0], mergedBands[mergedBands.length - 1][1]]];
+  // Keep separate line crops whenever at least two bands reach 9px height,
+  // merging shorter stray bands into their nearest substantial neighbor band.
+  const substantialIndices: number[] = [];
+  for (let i = 0; i < mergedBands.length; i++) {
+    const [s, e] = mergedBands[i];
+    if (e - s + 1 >= 9) substantialIndices.push(i);
+  }
+
+  let finalBands: [number, number][];
+  if (substantialIndices.length >= 2) {
+    const kept: [number, number][] = substantialIndices.map((idx) => [
+      mergedBands[idx][0],
+      mergedBands[idx][1],
+    ]);
+    const origSubstantial: [number, number][] = substantialIndices.map((idx) => [
+      mergedBands[idx][0],
+      mergedBands[idx][1],
+    ]);
+    for (let i = 0; i < mergedBands.length; i++) {
+      const [s, e] = mergedBands[i];
+      if (e - s + 1 >= 9) continue;
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let j = 0; j < origSubstantial.length; j++) {
+        const [ks, ke] = origSubstantial[j];
+        const dist = e < ks ? ks - e : s > ke ? s - ke : 0;
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = j;
+        }
+      }
+      kept[bestIdx][0] = Math.min(kept[bestIdx][0], s);
+      kept[bestIdx][1] = Math.max(kept[bestIdx][1], e);
+    }
+    finalBands = kept;
+  } else {
+    finalBands = [[mergedBands[0][0], mergedBands[mergedBands.length - 1][1]]];
+  }
 
   const cropBoxes: Box[] = [];
   const cropClampedY: boolean[] = [];
