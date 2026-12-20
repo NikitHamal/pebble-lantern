@@ -1154,7 +1154,9 @@ if (typeof self !== "undefined") {
               }
             }
             const text = parts.join(" ").trim();
-            grid[cell.row][cell.col] = text;
+            if (cell.row >= 0 && cell.row < tbl.rows && cell.col >= 0 && cell.col < tbl.cols) {
+              grid[cell.row][cell.col] = text;
+            }
             cellResults.push({
               row: cell.row,
               col: cell.col,
@@ -1165,6 +1167,18 @@ if (typeof self !== "undefined") {
           }
 
           const markdown = toMarkdownTable(grid);
+          for (const cell of cellResults) {
+            if (!cell.text) continue;
+            const rStart = Math.max(0, cell.row);
+            const cStart = Math.max(0, cell.col);
+            const rEnd = Math.min(tbl.rows, cell.row + Math.max(1, cell.rowSpan));
+            const cEnd = Math.min(tbl.cols, cell.col + Math.max(1, cell.colSpan));
+            for (let r = rStart; r < rEnd; r++) {
+              for (let c = cStart; c < cEnd; c++) {
+                if (!grid[r][c]) grid[r][c] = cell.text;
+              }
+            }
+          }
           const tRes: TableResult = {
             box: mapBox(tbl.box),
             rows: tbl.rows,

@@ -74,4 +74,28 @@ describe("Shared field normalization consistency across parsing, line assignment
     expect(toCleanEnglish("वडा नं. ५, गा.वि.स.")).toBe("Ward No. 5, V.D.C.");
     expect(toCleanEnglish("जिल्ला प्रशासन कार्यालय")).toBe("District Administration Office");
   });
+
+  it("normalizes sex values into canonical Nepali and English labels", () => {
+    expect(normalizeFieldValue("sex", "Female").patch).toMatchObject({
+      nepali: "महिला",
+      english: "Female",
+    });
+    expect(normalizeFieldValue("sex", "महिला").patch).toMatchObject({
+      nepali: "महिला",
+      english: "Female",
+    });
+    expect(normalizeFieldValue("sex", "Male").patch).toMatchObject({
+      nepali: "पुरुष",
+      english: "Male",
+    });
+    expect(normalizeFieldValue("sex", "पुरूष").patch).toMatchObject({
+      nepali: "पुरुष",
+      english: "Male",
+    });
+    expect(normalizeFieldValue("sex", "पष").patch).toMatchObject({
+      nepali: "पुरुष",
+      english: "Male",
+    });
+    expect(normalizeFieldValue("sex", "अन्य").patch.nepali).toBe("अन्य");
+  });
 });
