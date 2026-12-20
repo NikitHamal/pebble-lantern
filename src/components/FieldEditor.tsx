@@ -7,6 +7,7 @@ import {
   neDigitsToAscii,
   NEPAL_DISTRICTS,
   nprToWords,
+  parseBsDate,
   snapDistrict,
   snapMunicipality,
   snapPersonName,
@@ -49,7 +50,9 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField 
       patch.english = s.english || toCleanEnglish(val);
       patch.badge = s.meta;
     } else if (f.key === "municipality" || f.key === "birthMunicipality") {
-      const s = snapMunicipality(val);
+      const distKey = f.key === "birthMunicipality" ? "birthDistrict" : "district";
+      const distField = fields.find((x) => x.key === distKey);
+      const s = snapMunicipality(val, distField?.english || distField?.nepali);
       patch.english = s.english || toCleanEnglish(val);
     } else if (
       ["fullName", "fatherName", "motherName", "spouseName", "issuingOfficer", "ownerName", "taxpayerName", "applicantName"].includes(f.key)
@@ -57,11 +60,17 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField 
       const s = snapPersonName(val);
       patch.english = s.english || toCleanEnglish(val);
     } else if (["dateOfBirth", "issueDate", "paymentDate"].includes(f.key)) {
-      const ad = bsToAd(val);
-      patch.english = ad ? `${neDigitsToAscii(val)} B.S. (${ad})` : toCleanEnglish(val);
+      const parsed = parseBsDate(val);
+      const ad = parsed ? bsToAd(val) : "";
+      patch.english = parsed && ad
+        ? `${parsed.formatted} (${ad})`
+        : parsed
+        ? parsed.formatted
+        : toCleanEnglish(val);
       patch.badge = ad ? "B.S. → A.D." : undefined;
     } else if (f.key === "area") {
-      const conv = convertNepalArea(val);
+      const distField = fields.find((x) => x.key === "district");
+      const conv = convertNepalArea(val, distField ? { district: distField.english || distField.nepali } : undefined);
       patch.english = conv ? `${neDigitsToAscii(val)} (${conv})` : toCleanEnglish(val);
     } else if (f.key === "totalPaid") {
       patch.english = val ? `NPR ${neDigitsToAscii(val)}` : "";
@@ -112,6 +121,14 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField 
                     <span className="text-xs font-medium text-[#1B365D] truncate" title={f.label}>
                       {f.label}
                     </span>
+                    {f.badge && /mismatch/i.test(f.badge) && (
+                      <span
+                        title="Converted B.S. date differs from printed English A.D. date"
+                        className="shrink-0 px-1.5 py-0.5 rounded-full bg-[#FDE8E8] border border-[#F5B5B5] text-[10px] font-semibold text-[#9B1C1C]"
+                      >
+                        {f.badge}
+                      </span>
+                    )}
                     {f.snapped && f.rawOcr && (
                       <button
                         type="button"
