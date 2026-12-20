@@ -5,10 +5,12 @@ import {
   ChevronRight,
   Eye,
   EyeOff,
+  Layers,
   RefreshCw,
   RotateCw,
   Upload,
   Wand2,
+  X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -24,6 +26,8 @@ interface ScanCanvasProps {
   fields: ExtractedField[];
   pageCount: number;
   currentPage: number;
+  scannedPageCount?: number;
+  isBatchScanning?: boolean;
   rotation: PageRotation;
   deskewAngle?: number;
   isRunning: boolean;
@@ -35,6 +39,8 @@ interface ScanCanvasProps {
   onToggleNotebookMode: () => void;
   onFileSelected: (file: File) => void;
   onPageChange: (page: number) => void;
+  onScanAll?: () => void;
+  onCancelBatchScan?: () => void;
   onAssignLineToField: (fieldKey: string, line: LineResult) => void;
   onRescan: () => void;
 }
@@ -47,6 +53,8 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
   fields,
   pageCount,
   currentPage,
+  scannedPageCount = 0,
+  isBatchScanning = false,
   rotation,
   deskewAngle = 0,
   isRunning,
@@ -58,6 +66,8 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
   onToggleNotebookMode,
   onFileSelected,
   onPageChange,
+  onScanAll,
+  onCancelBatchScan,
   onAssignLineToField,
   onRescan,
 }) => {
@@ -91,29 +101,66 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
       <div className="px-2.5 py-2 bg-[#EBE5DC] border-b border-[#DFD8CC] flex flex-wrap items-center justify-between gap-1.5">
         <div className="flex items-center gap-1">
           {pageCount > 1 && (
-            <div className="inline-flex items-center rounded-full bg-[#FAF8F5] border border-[#D8D0C5] px-1 py-0.5 text-xs font-semibold text-[#1B365D]">
-              <button
-                type="button"
-                disabled={currentPage <= 1 || isRunning}
-                onClick={() => onPageChange(currentPage - 1)}
-                className="p-0.5 rounded-full hover:bg-[#EBE5DC] disabled:opacity-35 cursor-pointer"
-                title="Previous page"
+            <>
+              <div className="inline-flex items-center rounded-full bg-[#FAF8F5] border border-[#D8D0C5] px-1 py-0.5 text-xs font-semibold text-[#1B365D]">
+                <button
+                  type="button"
+                  disabled={currentPage <= 1 || isRunning}
+                  onClick={() => onPageChange(currentPage - 1)}
+                  className="p-0.5 rounded-full hover:bg-[#EBE5DC] disabled:opacity-35 cursor-pointer"
+                  title="Previous page"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <span className="px-1.5 tabular-nums">
+                  {currentPage}/{pageCount}
+                </span>
+                <button
+                  type="button"
+                  disabled={currentPage >= pageCount || isRunning}
+                  onClick={() => onPageChange(currentPage + 1)}
+                  className="p-0.5 rounded-full hover:bg-[#EBE5DC] disabled:opacity-35 cursor-pointer"
+                  title="Next page"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <span
+                className="px-2 py-0.5 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-[11px] font-medium text-[#4E5563] tabular-nums"
+                title={`${scannedPageCount} of ${pageCount} pages scanned`}
               >
-                <ChevronLeft className="w-3.5 h-3.5" />
-              </button>
-              <span className="px-1.5 tabular-nums">
-                {currentPage}/{pageCount}
+                {scannedPageCount}/{pageCount} scanned
               </span>
-              <button
-                type="button"
-                disabled={currentPage >= pageCount || isRunning}
-                onClick={() => onPageChange(currentPage + 1)}
-                className="p-0.5 rounded-full hover:bg-[#EBE5DC] disabled:opacity-35 cursor-pointer"
-                title="Next page"
-              >
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
+
+              {isBatchScanning ? (
+                onCancelBatchScan && (
+                  <button
+                    type="button"
+                    onClick={onCancelBatchScan}
+                    className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#F8DDD6] border border-[#EBC4BA] text-xs font-semibold text-[#7A2311] hover:bg-[#F3CFC5] cursor-pointer"
+                    title="Stop batch scan after the current page finishes"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Cancel</span>
+                  </button>
+                )
+              ) : (
+                scannedPageCount < pageCount &&
+                onScanAll && (
+                  <button
+                    type="button"
+                    disabled={isRunning}
+                    onClick={onScanAll}
+                    className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#1B365D] text-white text-xs font-semibold hover:bg-[#142847] disabled:opacity-40 cursor-pointer"
+                    title="Scan all remaining unscanned pages sequentially"
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    <span>Scan All</span>
+                  </button>
+                )
+              )}
+            </>
           )}
 
           <button
@@ -304,11 +351,22 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
         )}
 
         {isRunning && (
-          <div className="absolute bottom-3 left-3 right-3 rounded-xl bg-[#1B365D] text-white px-3 py-2 text-xs font-medium flex items-center justify-between">
-            <span>{statusText}</span>
-            <span>
-              {lines.length} lines{tables.length ? ` · ${tables.length} ${tables.length === 1 ? "table" : "tables"}` : ""}
-            </span>
+          <div className="absolute bottom-3 left-3 right-3 rounded-xl bg-[#1B365D] text-white px-3 py-2 text-xs font-medium flex items-center justify-between gap-2">
+            <span className="truncate">{statusText}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              <span>
+                {lines.length} lines{tables.length ? ` · ${tables.length} ${tables.length === 1 ? "table" : "tables"}` : ""}
+              </span>
+              {isBatchScanning && onCancelBatchScan && (
+                <button
+                  type="button"
+                  onClick={onCancelBatchScan}
+                  className="px-2 py-0.5 rounded-full bg-white/15 hover:bg-white/25 text-[11px] font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>
