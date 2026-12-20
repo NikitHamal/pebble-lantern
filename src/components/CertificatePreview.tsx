@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { Check, Copy, Download, Printer } from "lucide-react";
-import { DOC_META, type DocType, type ExtractedField } from "../lib/docParsers";
+import { DOC_META, type DocType, type ExtractedField } from "../lib/docMeta";
 
 interface CertificatePreviewProps {
   docType: DocType;

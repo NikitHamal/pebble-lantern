@@ -1,8 +1,22 @@
-import React from "react";
+import React, { useRef } from "react";
 import { RotateCcw } from "lucide-react";
-import type { ExtractedField } from "../lib/docParsers";
-import { NEPAL_DISTRICTS } from "../lib/nepaliGazetteer";
-import { getDistrictContextForField, normalizeFieldValue } from "../lib/fieldNormalizer";
+import type { ExtractedField } from "../lib/docMeta";
+import { NEPAL_DISTRICTS } from "../lib/nepalDistricts";
+
+type FieldNormalizerModule = typeof import("../lib/fieldNormalizer");
+let cachedFieldNormalizer: FieldNormalizerModule | null = null;
+let fieldNormalizerPromise: Promise<FieldNormalizerModule> | null = null;
+
+function loadFieldNormalizer(): Promise<FieldNormalizerModule> {
+  if (cachedFieldNormalizer) return Promise.resolve(cachedFieldNormalizer);
+  if (!fieldNormalizerPromise) {
+    fieldNormalizerPromise = import("../lib/fieldNormalizer").then((mod) => {
+      cachedFieldNormalizer = mod;
+      return mod;
+    });
+  }
+  return fieldNormalizerPromise;
+}
 
 interface FieldEditorProps {
   fields: ExtractedField[];
@@ -20,11 +34,17 @@ const GROUP_LABELS: Record<ExtractedField["group"], string> = {
 
 export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField }) => {
   const groups = Array.from(new Set(fields.map((f) => f.group)));
+  const editSeqRef = useRef<Map<string, number>>(new Map());
 
-  const handleNepaliEdit = (f: ExtractedField, val: string, isRevert = false) => {
-    const initialRawOcr = f.initialRawOcr ?? f.rawOcr ?? f.nepali;
-    const ctx = getDistrictContextForField(fields, f.key);
-    const { patch, derivedPatches } = normalizeFieldValue(f.key, val, ctx);
+  const applyNormalized = (
+    mod: FieldNormalizerModule,
+    f: ExtractedField,
+    val: string,
+    isRevert: boolean,
+    initialRawOcr: string
+  ) => {
+    const ctx = mod.getDistrictContextForField(fields, f.key);
+    const { patch, derivedPatches } = mod.normalizeFieldValue(f.key, val, ctx);
     onChangeField(
       f.key,
       isRevert
@@ -36,6 +56,30 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField 
         onChangeField(derivedKey, derivedPatch);
       }
     }
+  };
+
+  const handleNepaliEdit = (f: ExtractedField, val: string, isRevert = false) => {
+    const initialRawOcr = f.initialRawOcr ?? f.rawOcr ?? f.nepali;
+    const nextSeq = (editSeqRef.current.get(f.key) ?? 0) + 1;
+    editSeqRef.current.set(f.key, nextSeq);
+
+    if (cachedFieldNormalizer) {
+      applyNormalized(cachedFieldNormalizer, f, val, isRevert, initialRawOcr);
+      return;
+    }
+
+    // Apply raw value synchronously so controlled input stays responsive while the normalizer chunk loads.
+    onChangeField(f.key, {
+      nepali: val,
+      ...(isRevert ? { snapped: false } : {}),
+      userEdited: true,
+      ...(initialRawOcr ? { initialRawOcr } : {}),
+    });
+
+    void loadFieldNormalizer().then((mod) => {
+      if (editSeqRef.current.get(f.key) !== nextSeq) return;
+      applyNormalized(mod, f, val, isRevert, initialRawOcr);
+    });
   };
 
   return (

@@ -223,16 +223,27 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-// Pre-compile longest-match alternation regex once at module load (with ASCII-digit normalized keys).
-const NORMALIZED_GLOSSARY: Record<string, string> = {};
-for (const [k, v] of Object.entries(NEPALI_LEGAL_GLOSSARY)) {
-  NORMALIZED_GLOSSARY[neDigitsToAscii(k)] = v;
+interface GlossaryMatcher {
+  normalizedGlossary: Record<string, string>;
+  glossaryRegex: RegExp;
 }
-const SORTED_GLOSSARY_KEYS = Object.keys(NORMALIZED_GLOSSARY).sort((a, b) => b.length - a.length);
-const GLOSSARY_REGEX = new RegExp(
-  `(?<![\\u0900-\\u0963\\u0966-\\u097F])(${SORTED_GLOSSARY_KEYS.map(escapeRegExp).join("|")})(?![\\u0900-\\u0963\\u0966-\\u097F])`,
-  "g"
-);
+
+let glossaryMatcherCache: GlossaryMatcher | null = null;
+
+function getGlossaryMatcher(): GlossaryMatcher {
+  if (glossaryMatcherCache) return glossaryMatcherCache;
+  const normalizedGlossary: Record<string, string> = {};
+  for (const [k, v] of Object.entries(NEPALI_LEGAL_GLOSSARY)) {
+    normalizedGlossary[neDigitsToAscii(k)] = v;
+  }
+  const sortedGlossaryKeys = Object.keys(normalizedGlossary).sort((a, b) => b.length - a.length);
+  const glossaryRegex = new RegExp(
+    `(?<![\\u0900-\\u0963\\u0966-\\u097F])(${sortedGlossaryKeys.map(escapeRegExp).join("|")})(?![\\u0900-\\u0963\\u0966-\\u097F])`,
+    "g"
+  );
+  glossaryMatcherCache = { normalizedGlossary, glossaryRegex };
+  return glossaryMatcherCache;
+}
 
 /**
  * Applies deterministic longest-match legal & administrative glossary replacement
@@ -243,12 +254,13 @@ export function applyLegalGlossaryOnly(input: string): GlossaryMatchResult {
     return { english: "", matchedCount: 0, hasUntranslatedDevanagari: false };
   }
 
+  const { normalizedGlossary, glossaryRegex } = getGlossaryMatcher();
   let matchedCount = 0;
   let text = neDigitsToAscii(input);
 
   // 1. Longest-match exact glossary phrases first (so "जिल्ला प्रशासन कार्यालय" matches before "जिल्ला").
-  text = text.replace(GLOSSARY_REGEX, (match) => {
-    const replacement = NORMALIZED_GLOSSARY[match];
+  text = text.replace(glossaryRegex, (match) => {
+    const replacement = normalizedGlossary[match];
     if (replacement) {
       matchedCount++;
       return replacement;

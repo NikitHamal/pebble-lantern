@@ -1,35 +1,30 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Archive, Check, Copy, Download, FileText, Languages, Plus, Trash2 } from "lucide-react";
 import {
   DOC_META,
-  parseDocument,
+  createEmptyFields,
   type DocType,
   type ExtractedField,
-} from "./lib/docParsers";
-import { applyFieldNormalization } from "./lib/fieldNormalizer";
-import {
-  buildActiveLearningBundle,
-  downloadZipBytes,
-  type ExportPageInput,
-  type FieldEditDiff,
-} from "./lib/datasetExport";
-import {
-  collectEntitiesFromFields,
-  createHttpTranslationProvider,
-  defaultOfflineTranslator,
-  translateTextWithProtection,
-  type TranslationProvider,
-} from "./lib/translator";
-import { buildExportJson, buildMarkdown } from "./lib/export";
+} from "./lib/docMeta";
+import type { ExportPageInput, FieldEditDiff } from "./lib/datasetExport";
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
 import { canvasToBlobUrl, collectBlobUrls, revokeRemovedBlobUrls } from "./lib/blobPreview";
 import { ocrClient, type LineResult, type TableResult } from "./lib/ocrClient";
 import { boundedSize, LIMITS, validateFile } from "./lib/limits";
-import { nextPageRotation, prepareCanvas, type PageRotation } from "./lib/preprocess";
+import { nextPageRotation, type PageRotation } from "./lib/pageRotation";
 import { ScanCanvas } from "./components/ScanCanvas";
 import { FieldEditor } from "./components/FieldEditor";
-import { CertificatePreview } from "./components/CertificatePreview";
-import { TablePreview } from "./components/TablePreview";
+
+const CertificatePreview = React.lazy(() =>
+  import("./components/CertificatePreview").then((m) => ({ default: m.CertificatePreview }))
+);
+const TablePreview = React.lazy(() =>
+  import("./components/TablePreview").then((m) => ({ default: m.TablePreview }))
+);
+
+const OFFLINE_PROVIDER_ID = "offline-glossary";
+const EXTERNAL_PROVIDER_ID = "custom-http";
+const EXTERNAL_PROVIDER_NAME = "Custom Translation Endpoint";
 
 type OutputTab = "fields" | "tables" | "text" | "markdown" | "json" | "certificate";
 
@@ -149,6 +144,7 @@ async function renderPageToCanvas(
     }
   }
 
+  const { prepareCanvas } = await import("./lib/preprocess");
   const prepared = prepareCanvas(sourceCanvas, rotation, true, 15);
   const preparedCtx = prepared.canvas.getContext("2d", { willReadFrequently: true });
   if (!preparedCtx) throw new Error("Failed to acquire 2D canvas context.");
@@ -193,18 +189,10 @@ export default function App() {
     usedFallback: boolean;
     error?: string;
     loading: boolean;
-  }>({ providerId: defaultOfflineTranslator.id, usedFallback: false, loading: false });
+  }>({ providerId: OFFLINE_PROVIDER_ID, usedFallback: false, loading: false });
   const [textViewMode, setTextViewMode] = useState<"translated" | "raw">("translated");
 
-  const activeProvider: TranslationProvider = useMemo(() => {
-    if (externalEnabled && externalEndpoint.trim()) {
-      return createHttpTranslationProvider({
-        endpointUrl: externalEndpoint.trim(),
-        apiKey: externalApiKey.trim() || undefined,
-      });
-    }
-    return defaultOfflineTranslator;
-  }, [externalEnabled, externalEndpoint, externalApiKey]);
+  const isExternalProvider = Boolean(externalEnabled && externalEndpoint.trim());
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const rawCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
@@ -215,9 +203,9 @@ export default function App() {
   const activeDoc = packet.find((d) => d.id === activeId) || packet[0] || null;
   const activePageCache = activeDoc ? activeDoc.pages[activeDoc.currentPage] ?? null : null;
 
-  const fallbackParsed = parseDocument([], defaultDocType);
+  const fallbackFields = useMemo(() => createEmptyFields(defaultDocType), [defaultDocType]);
   const activeDocType = activePageCache?.docType ?? defaultDocType;
-  const activeFields = activePageCache?.fields ?? draftFieldsByType[defaultDocType] ?? fallbackParsed.fields;
+  const activeFields = activePageCache?.fields ?? draftFieldsByType[defaultDocType] ?? fallbackFields;
   const activeLines =
     activeDoc !== null && activeDoc.scanningPage === activeDoc.currentPage
       ? activeDoc.liveLines
@@ -341,6 +329,7 @@ export default function App() {
         }));
 
         const suppressRedMarks = notebook;
+        const docParsersPromise = import("./lib/docParsers");
         await new Promise<void>((resolve, reject) => {
           const streamed: LineResult[] = [];
           const streamedTables: TableResult[] = [];
@@ -357,33 +346,38 @@ export default function App() {
                 streamedTables.push(table);
                 updateDoc(docId, (d) => ({ ...d, liveTables: [...streamedTables] }));
               },
-              onDone: (finalLines, finalTables, plainText, totalMs, _cached, droppedLines) => {
-                const parsed = parseDocument(finalLines, forcedType, finalTables);
-                const pageData: PageCache = {
-                  imageUrl: url,
-                  imageSize: { w, h },
-                  rotation,
-                  deskewAngle,
-                  lines: finalLines,
-                  droppedLines,
-                  tables: finalTables,
-                  plainText: plainText || finalLines.map((l) => l.text).join("\n"),
-                  docType: parsed.docType,
-                  fields: parsed.fields,
-                  editDiffs: [],
-                  blurBoost: boost,
-                  suppressRedMarks,
-                  snappedCount: parsed.snappedCount,
-                  avgConfidence: parsed.avgConfidence,
-                  elapsedMs: totalMs,
-                };
-                updateDoc(docId, (d) => ({
-                  ...d,
-                  pages: { ...d.pages, [clampedPage]: pageData },
-                  scanningPage: null,
-                  statusText: `${finalLines.length} lines${finalTables.length ? ` · ${finalTables.length} ${finalTables.length === 1 ? "table" : "tables"}` : ""} · ${(totalMs / 1000).toFixed(1)}s`,
-                }));
-                resolve();
+              onDone: async (finalLines, finalTables, plainText, totalMs, _cached, droppedLines) => {
+                try {
+                  const { parseDocument } = await docParsersPromise;
+                  const parsed = parseDocument(finalLines, forcedType, finalTables);
+                  const pageData: PageCache = {
+                    imageUrl: url,
+                    imageSize: { w, h },
+                    rotation,
+                    deskewAngle,
+                    lines: finalLines,
+                    droppedLines,
+                    tables: finalTables,
+                    plainText: plainText || finalLines.map((l) => l.text).join("\n"),
+                    docType: parsed.docType,
+                    fields: parsed.fields,
+                    editDiffs: [],
+                    blurBoost: boost,
+                    suppressRedMarks,
+                    snappedCount: parsed.snappedCount,
+                    avgConfidence: parsed.avgConfidence,
+                    elapsedMs: totalMs,
+                  };
+                  updateDoc(docId, (d) => ({
+                    ...d,
+                    pages: { ...d.pages, [clampedPage]: pageData },
+                    scanningPage: null,
+                    statusText: `${finalLines.length} lines${finalTables.length ? ` · ${finalTables.length} ${finalTables.length === 1 ? "table" : "tables"}` : ""} · ${(totalMs / 1000).toFixed(1)}s`,
+                  }));
+                  resolve();
+                } catch (err) {
+                  reject(err);
+                }
               },
               onError: (msg) => reject(new Error(msg)),
             },
@@ -458,28 +452,36 @@ export default function App() {
     scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, nextRot, notebookMode);
   };
 
-  const handleSwitchDocType = (newType: DocType) => {
+  const handleSwitchDocType = async (newType: DocType) => {
     setDefaultDocType(newType);
     if (!activeDoc || !activePageCache) return;
-    const parsed = parseDocument(activePageCache.lines, newType, activePageCache.tables);
-    updateDoc(activeDoc.id, (d) => ({
-      ...d,
-      pages: {
-        ...d.pages,
-        [d.currentPage]: {
-          ...d.pages[d.currentPage],
-          docType: newType,
-          fields: parsed.fields,
-          snappedCount: parsed.snappedCount,
+    const docId = activeDoc.id;
+    const pageNum = activeDoc.currentPage;
+    const { parseDocument } = await import("./lib/docParsers");
+    if (!mountedRef.current) return;
+    updateDoc(docId, (d) => {
+      const pg = d.pages[pageNum];
+      if (!pg) return d;
+      const parsed = parseDocument(pg.lines, newType, pg.tables);
+      return {
+        ...d,
+        pages: {
+          ...d.pages,
+          [pageNum]: {
+            ...pg,
+            docType: newType,
+            fields: parsed.fields,
+            snappedCount: parsed.snappedCount,
+          },
         },
-      },
-    }));
+      };
+    });
   };
 
   const handleChangeField = (key: string, patch: Partial<ExtractedField>) => {
     if (!activeDoc || !activePageCache) {
       setDraftFieldsByType((prev) => {
-        const base = prev[defaultDocType] ?? parseDocument([], defaultDocType).fields;
+        const base = prev[defaultDocType] ?? createEmptyFields(defaultDocType);
         return {
           ...prev,
           [defaultDocType]: base.map((f) => (f.key === key ? { ...f, ...patch } : f)),
@@ -535,11 +537,15 @@ export default function App() {
     });
   };
 
-  const handleAssignLineToField = (fieldKey: string, line: LineResult) => {
+  const handleAssignLineToField = async (fieldKey: string, line: LineResult) => {
     if (!activeDoc || !activePageCache) return;
-    updateDoc(activeDoc.id, (d) => {
-      const pg = d.pages[d.currentPage];
-      if (!pg.fields.some((f) => f.key === fieldKey)) return d;
+    const docId = activeDoc.id;
+    const pageNum = activeDoc.currentPage;
+    const { applyFieldNormalization } = await import("./lib/fieldNormalizer");
+    if (!mountedRef.current) return;
+    updateDoc(docId, (d) => {
+      const pg = d.pages[pageNum];
+      if (!pg || !pg.fields.some((f) => f.key === fieldKey)) return d;
       const text = line.text.trim();
       const nextFields = applyFieldNormalization(pg.fields, fieldKey, text, { recordRawOcr: true }).map((f) =>
         f.key === fieldKey
@@ -559,7 +565,7 @@ export default function App() {
         ...d,
         pages: {
           ...d.pages,
-          [d.currentPage]: { ...pg, fields: nextFields, snappedCount: nextFields.filter((f) => f.snapped).length },
+          [pageNum]: { ...pg, fields: nextFields, snappedCount: nextFields.filter((f) => f.snapped).length },
         },
       };
     });
@@ -572,7 +578,11 @@ export default function App() {
     const controller = new AbortController();
     if (!rawTextOut.trim()) {
       setTranslatedText("");
-      setTranslationStatus({ providerId: activeProvider.id, usedFallback: false, loading: false });
+      setTranslationStatus({
+        providerId: isExternalProvider ? EXTERNAL_PROVIDER_ID : OFFLINE_PROVIDER_ID,
+        usedFallback: false,
+        loading: false,
+      });
       return () => {
         cancelled = true;
         controller.abort();
@@ -580,47 +590,96 @@ export default function App() {
     }
 
     setTranslationStatus((prev) => ({ ...prev, loading: true }));
-    const entities = collectEntitiesFromFields(activeFields);
-    translateTextWithProtection(rawTextOut, activeProvider, {
-      entities,
-      signal: controller.signal,
-    }).then((res) => {
-      if (cancelled) return;
-      setTranslatedText(res.text);
-      setTranslationStatus({
-        providerId: res.providerId,
-        usedFallback: res.usedFallback,
-        error: res.error,
-        loading: false,
-      });
-    });
+    void (async () => {
+      try {
+        const {
+          collectEntitiesFromFields,
+          createHttpTranslationProvider,
+          defaultOfflineTranslator,
+          translateTextWithProtection,
+        } = await import("./lib/translator");
+        if (cancelled) return;
+        const provider = isExternalProvider
+          ? createHttpTranslationProvider({
+              endpointUrl: externalEndpoint.trim(),
+              apiKey: externalApiKey.trim() || undefined,
+            })
+          : defaultOfflineTranslator;
+        const entities = collectEntitiesFromFields(activeFields);
+        const res = await translateTextWithProtection(rawTextOut, provider, {
+          entities,
+          signal: controller.signal,
+        });
+        if (cancelled) return;
+        setTranslatedText(res.text);
+        setTranslationStatus({
+          providerId: res.providerId,
+          usedFallback: res.usedFallback,
+          error: res.error,
+          loading: false,
+        });
+      } catch (err: unknown) {
+        if (cancelled) return;
+        setTranslationStatus((prev) => ({
+          ...prev,
+          loading: false,
+          error: err instanceof Error ? err.message : String(err),
+        }));
+      }
+    })();
 
     return () => {
       cancelled = true;
       controller.abort();
     };
-  }, [rawTextOut, activeFields, activeProvider]);
+  }, [rawTextOut, activeFields, isExternalProvider, externalEndpoint, externalApiKey]);
 
-  const markdownOut = buildMarkdown(
-    activeDoc?.name || "Document",
-    activeDoc?.currentPage || 1,
-    activeDocType,
-    activeFields,
-    activeLines,
-    activeTables,
-    translatedText
+  const [exportMod, setExportMod] = useState<typeof import("./lib/export") | null>(null);
+
+  useEffect(() => {
+    if ((tab !== "markdown" && tab !== "json") || exportMod) return;
+    let cancelled = false;
+    void import("./lib/export").then((mod) => {
+      if (!cancelled) setExportMod(mod);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, exportMod]);
+
+  const markdownOut = useMemo(
+    () =>
+      tab === "markdown" && exportMod
+        ? exportMod.buildMarkdown(
+            activeDoc?.name || "Document",
+            activeDoc?.currentPage || 1,
+            activeDocType,
+            activeFields,
+            activeLines,
+            activeTables,
+            translatedText
+          )
+        : "",
+    [tab, exportMod, activeDoc?.name, activeDoc?.currentPage, activeDocType, activeFields, activeLines, activeTables, translatedText]
   );
-  const jsonOut = buildExportJson({
-    file: activeDoc?.name || null,
-    page: activeDoc?.currentPage || 1,
-    pageCount: activeDoc?.pageCount || 1,
-    documentType: activeDocType,
-    fields: activeFields,
-    tables: activeTables,
-    lines: activeLines,
-    translationProvider: translationStatus.providerId,
-    translatedText,
-  });
+
+  const jsonOut = useMemo(
+    () =>
+      tab === "json" && exportMod
+        ? exportMod.buildExportJson({
+            file: activeDoc?.name || null,
+            page: activeDoc?.currentPage || 1,
+            pageCount: activeDoc?.pageCount || 1,
+            documentType: activeDocType,
+            fields: activeFields,
+            tables: activeTables,
+            lines: activeLines,
+            translationProvider: translationStatus.providerId,
+            translatedText,
+          })
+        : "",
+    [tab, exportMod, activeDoc?.name, activeDoc?.currentPage, activeDoc?.pageCount, activeDocType, activeFields, activeTables, activeLines, translationStatus.providerId, translatedText]
+  );
 
   const activeTextContent = textViewMode === "translated" && translatedText ? translatedText : rawTextOut;
   const activeRawContent = tab === "text" ? activeTextContent : tab === "markdown" ? markdownOut : jsonOut;
@@ -674,6 +733,7 @@ export default function App() {
           });
         }
       }
+      const { buildActiveLearningBundle, downloadZipBytes } = await import("./lib/datasetExport");
       const bundle = await buildActiveLearningBundle(pageInputs);
       const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
       downloadZipBytes(bundle.zipBytes, `pebble-lantern-dataset-${stamp}.zip`);
@@ -873,18 +933,18 @@ export default function App() {
                 type="button"
                 onClick={() => setShowTranslatorConfig((v) => !v)}
                 title={
-                  activeProvider.isOffline
+                  !isExternalProvider
                     ? "Offline Legal Glossary & 753-Level Gazetteer (click to configure optional external translator)"
-                    : `External translator: ${activeProvider.name}`
+                    : `External translator: ${EXTERNAL_PROVIDER_NAME}`
                 }
                 className={`m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer border ${
-                  !activeProvider.isOffline
+                  isExternalProvider
                     ? "bg-[#DCE5F2] border-[#1B365D]/30 text-[#1B365D]"
                     : "bg-[#FAF8F5] border-[#D8D0C5] text-[#4E5563] hover:bg-white"
                 }`}
               >
                 <Languages className="w-3.5 h-3.5" />
-                <span>{activeProvider.isOffline ? "Offline" : "External"}</span>
+                <span>{!isExternalProvider ? "Offline" : "External"}</span>
               </button>
               {(tab === "text" || tab === "markdown" || tab === "json") && (
                 <>
@@ -979,13 +1039,25 @@ export default function App() {
                     <div className="px-2 pb-1.5 text-[10px] font-bold uppercase tracking-wider text-[#B84228]">
                       Detected Tables ({activeTables.length})
                     </div>
-                    <TablePreview tables={activeTables} compact />
+                    <Suspense fallback={null}>
+                      <TablePreview tables={activeTables} compact />
+                    </Suspense>
                   </div>
                 )}
               </div>
             )}
 
-            {tab === "tables" && <TablePreview tables={activeTables} />}
+            {tab === "tables" && (
+              <Suspense
+                fallback={
+                  <div className="h-full flex items-center justify-center p-8 text-xs text-[#5A606D]">
+                    Loading tables…
+                  </div>
+                }
+              >
+                <TablePreview tables={activeTables} />
+              </Suspense>
+            )}
 
             {(tab === "text" || tab === "markdown" || tab === "json") && (
               <pre className="h-full overflow-auto p-3.5 text-xs leading-relaxed font-mono text-[#191C20] whitespace-pre-wrap break-words select-all">
@@ -994,7 +1066,15 @@ export default function App() {
             )}
 
             {tab === "certificate" && (
-              <CertificatePreview docType={activeDocType} fields={activeFields} />
+              <Suspense
+                fallback={
+                  <div className="h-full flex items-center justify-center p-8 text-xs text-[#5A606D]">
+                    Loading certificate preview…
+                  </div>
+                }
+              >
+                <CertificatePreview docType={activeDocType} fields={activeFields} />
+              </Suspense>
             )}
           </div>
         </section>

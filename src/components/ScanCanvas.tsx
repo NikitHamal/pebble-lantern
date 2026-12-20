@@ -13,8 +13,8 @@ import {
   ZoomOut,
 } from "lucide-react";
 import type { LineResult, TableResult } from "../lib/ocrClient";
-import type { ExtractedField } from "../lib/docParsers";
-import type { PageRotation } from "../lib/preprocess";
+import type { ExtractedField } from "../lib/docMeta";
+import type { PageRotation } from "../lib/pageRotation";
 
 interface ScanCanvasProps {
   imageUrl: string | null;

@@ -1,4 +1,4 @@
-import { DOC_META, type DocType, type ExtractedField } from "./docParsers";
+import { DOC_META, type DocType, type ExtractedField } from "./docMeta";
 import type { LineResult, TableResult } from "./ocrClient";
 import { escapeMarkdownCell, toMarkdownTable } from "./table";
 

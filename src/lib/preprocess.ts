@@ -4,12 +4,9 @@
 
 import { estimateSkewAngle, flatten } from "./detect";
 import { boundedSize } from "./limits";
+import { nextPageRotation, type PageRotation } from "./pageRotation";
 
-export type PageRotation = 0 | 90 | 180 | 270;
-
-export function nextPageRotation(rot: PageRotation): PageRotation {
-  return (((rot + 90) % 360) as PageRotation);
-}
+export { nextPageRotation, type PageRotation };
 
 /** Rotates a canvas clockwise by 0, 90, 180, or 270 degrees with white padding. */
 export function rotateCanvas90(source: HTMLCanvasElement, rotation: PageRotation): HTMLCanvasElement {
