@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { detectTables } from "../table";
+import { computeAdaptiveInkThreshold, detectTables } from "../table";
 
-// Reference baseline implementation (column-major band scanning with pebble-lantern's >= 3 thresholds).
+// Reference baseline implementation (brute-force column-major band scanning matching PR #12 thresholds).
 function baselineDetectTablesPebble(gray: Float32Array, W: number, H: number) {
   const cleanGray = new Float32Array(gray);
+  const { inkThr, paperLum } = computeAdaptiveInkThreshold(gray);
   const dark = new Uint8Array(W * H);
-  for (let i = 0; i < W * H; i++) dark[i] = gray[i] < 185 ? 1 : 0;
+  for (let i = 0; i < W * H; i++) dark[i] = gray[i] < inkThr ? 1 : 0;
 
   const clusterPositions = (vals: number[], tol = 6): number[] => {
     if (!vals.length) return [];
@@ -30,10 +31,12 @@ function baselineDetectTablesPebble(gray: Float32Array, W: number, H: number) {
     return out;
   };
 
-  const minHLine = Math.max(80, Math.floor(W * 0.22));
+  const minHLine = Math.max(60, Math.floor(W * 0.18));
   const hRaw: { pos: number; start: number; end: number }[] = [];
   for (let y = 0; y < H; y++) {
+    const yPrev = y > 0 ? (y - 1) * W : y * W;
     const off = y * W;
+    const yNext = y + 1 < H ? (y + 1) * W : y * W;
     let x = 0;
     while (x < W) {
       while (x < W && !dark[off + x]) x++;
@@ -41,45 +44,50 @@ function baselineDetectTablesPebble(gray: Float32Array, W: number, H: number) {
       const start = x;
       let gap = 0;
       let lastDark = x;
+      let darkCount = 0;
       while (x < W) {
-        if (dark[off + x]) {
+        if (dark[off + x] || dark[yPrev + x] || dark[yNext + x]) {
           lastDark = x;
+          darkCount++;
           gap = 0;
         } else {
           gap++;
-          if (gap > 3) break;
+          if (gap > 6) break;
         }
         x++;
       }
-      if (lastDark - start + 1 >= minHLine) hRaw.push({ pos: y, start, end: lastDark });
+      const len = lastDark - start + 1;
+      if (len >= minHLine && darkCount / len >= 0.72) hRaw.push({ pos: y, start, end: lastDark });
     }
   }
-  if (hRaw.length < 3) return { tables: [], cleanGray };
+  if (hRaw.length < 2) return { tables: [], cleanGray };
 
-  const hMerged: { pos: number; start: number; end: number }[] = [];
+  const hMerged: { pos: number; start: number; end: number; minPos: number; maxPos: number }[] = [];
   const sortedH = [...hRaw].sort((a, b) => a.pos - b.pos || a.start - b.start);
   const maxCollinearGap = Math.max(24, Math.floor(W * 0.08));
   for (const s of sortedH) {
     let merged = false;
     for (let k = hMerged.length - 1; k >= 0; k--) {
       const prev = hMerged[k];
-      if (s.pos - prev.pos > 5) break;
+      if (s.pos - prev.maxPos > 5) break;
       const overlap = Math.min(s.end, prev.end) - Math.max(s.start, prev.start);
       if (overlap >= -maxCollinearGap) {
         prev.start = Math.min(prev.start, s.start);
         prev.end = Math.max(prev.end, s.end);
-        prev.pos = Math.round((prev.pos + s.pos) / 2);
+        prev.minPos = Math.min(prev.minPos, s.pos);
+        prev.maxPos = Math.max(prev.maxPos, s.pos);
+        prev.pos = Math.round((prev.minPos + prev.maxPos) / 2);
         merged = true;
         break;
       }
     }
-    if (!merged) hMerged.push({ ...s });
+    if (!merged) hMerged.push({ ...s, minPos: s.pos, maxPos: s.pos });
   }
 
   const hLines = hMerged
     .filter((s) => s.end - s.start + 1 >= Math.max(100, Math.floor(W * 0.28)))
     .sort((a, b) => a.pos - b.pos);
-  if (hLines.length < 3) return { tables: [], cleanGray };
+  if (hLines.length < 2) return { tables: [], cleanGray };
 
   const findVerticalLinesInBand = (
     x0: number,
@@ -90,34 +98,47 @@ function baselineDetectTablesPebble(gray: Float32Array, W: number, H: number) {
   ): number[] => {
     const bandH = y1 - y0 + 1;
     if (bandH < 14) return [];
-    const minRun = Math.max(12, Math.floor(bandH * (requireEndpoints ? 0.85 : 0.55)));
+    const minRun = Math.max(12, Math.floor(bandH * (requireEndpoints ? 0.78 : 0.5)));
     const xs: number[] = [];
     for (let x = x0; x <= x1; x++) {
+      const xL = x > 0 ? x - 1 : x;
+      const xR = x + 1 < W ? x + 1 : x;
       let bestRun = 0,
+        bestDark = 0,
         bestStart = y1,
         bestEnd = y0,
-        cur = 0,
         curStart = y0,
+        curDark = 0,
         gap = 0,
-        lastDarkY = y0;
+        lastDarkY = y0,
+        active = false;
       for (let y = y0; y <= y1; y++) {
-        if (dark[y * W + x]) {
-          if (cur === 0) curStart = y;
-          cur++;
+        const row = y * W;
+        if (dark[row + x] || dark[row + xL] || dark[row + xR]) {
+          if (!active) {
+            active = true;
+            curStart = y;
+            curDark = 0;
+          }
+          curDark++;
           lastDarkY = y;
           gap = 0;
-          if (cur > bestRun) {
-            bestRun = cur;
+          const span = lastDarkY - curStart + 1;
+          if (span > bestRun) {
+            bestRun = span;
+            bestDark = curDark;
             bestStart = curStart;
             bestEnd = lastDarkY;
           }
-        } else {
+        } else if (active) {
           gap++;
-          if (gap > 2) cur = 0;
+          if (gap > 5) active = false;
         }
       }
-      if (bestRun >= minRun && (!requireEndpoints || (bestStart <= y0 + 4 && bestEnd >= y1 - 4))) {
-        xs.push(x);
+      if (bestRun >= minRun && bestDark / Math.max(1, bestRun) >= 0.72) {
+        if (!requireEndpoints || (bestStart <= y0 + 6 && bestEnd >= y1 - 6)) {
+          xs.push(x);
+        }
       }
     }
     return clusterPositions(xs, 6);
@@ -142,11 +163,11 @@ function baselineDetectTablesPebble(gray: Float32Array, W: number, H: number) {
           if (cur > bestRun) bestRun = cur;
         } else {
           gap++;
-          if (gap > 2) cur = 0;
+          if (gap > 5) cur = 0;
         }
       }
     }
-    return bestRun / span >= 0.8;
+    return bestRun / span >= 0.68;
   };
 
   const hasVerticalBorder = (x: number, y0: number, y1: number): boolean => {
@@ -167,11 +188,11 @@ function baselineDetectTablesPebble(gray: Float32Array, W: number, H: number) {
           if (cur > bestRun) bestRun = cur;
         } else {
           gap++;
-          if (gap > 2) cur = 0;
+          if (gap > 5) cur = 0;
         }
       }
     }
-    return bestRun / span >= 0.8;
+    return bestRun / span >= 0.68;
   };
 
   const used = new Uint8Array(hLines.length);
@@ -204,19 +225,20 @@ function baselineDetectTablesPebble(gray: Float32Array, W: number, H: number) {
         cand.pos,
         true
       );
-      if (vBetween.length >= 3) {
+      if (vBetween.length >= 2) {
         groupIdx.push(j);
         gx0 = Math.min(gx0, cand.start);
         gx1 = Math.max(gx1, cand.end);
       }
     }
-    if (groupIdx.length < 3) continue;
+    if (groupIdx.length < 2) continue;
 
     const rowYs = clusterPositions(
       groupIdx.map((idx) => hLines[idx].pos),
       6
     );
     const nRows = rowYs.length - 1;
+    if (nRows < 1) continue;
     const y0 = rowYs[0],
       y1 = rowYs[rowYs.length - 1];
 
@@ -233,16 +255,17 @@ function baselineDetectTablesPebble(gray: Float32Array, W: number, H: number) {
       }
     }
     const candXs = clusterPositions(allVXs, 6);
-    const minRowsForCol = nRows >= 3 ? 2 : 1;
+    const minRowsForCol = 1;
     const colXs = candXs.filter((vx) => {
       let count = 0;
       for (let r = 0; r < nRows; r++) if (hasVerticalBorder(vx, rowYs[r], rowYs[r + 1])) count++;
       return count >= minRowsForCol;
     });
-    if (colXs.length < 3) continue;
+    if (colXs.length < 2) continue;
+    const nCols = colXs.length - 1;
+    if (nRows * nCols < 2) continue;
 
     for (const idx of groupIdx) used[idx] = 1;
-    const nCols = colXs.length - 1;
 
     const hBorder = Array.from({ length: nRows + 1 }, (_, r) =>
       Array.from({ length: nCols }, (_, c) =>
@@ -262,7 +285,7 @@ function baselineDetectTablesPebble(gray: Float32Array, W: number, H: number) {
         if (!hBorder[r][c]) continue;
         for (let yy = Math.max(0, ry - padErase); yy <= Math.min(H - 1, ry + padErase); yy++) {
           for (let xx = Math.max(0, colXs[c] - padErase); xx <= Math.min(W - 1, colXs[c + 1] + padErase); xx++) {
-            cleanGray[yy * W + xx] = 250;
+            cleanGray[yy * W + xx] = paperLum;
           }
         }
       }

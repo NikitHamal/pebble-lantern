@@ -218,6 +218,53 @@ describe("automatic skew estimation & deskewing", () => {
     expect(mapped[0]).toBeGreaterThanOrEqual(0);
     expect(mapped[1]).toBeGreaterThanOrEqual(0);
   });
+
+  it("estimates skew across ±12 degrees with default ±15 degree range and skips sub-0.5 degree tilt", () => {
+    const w = 320,
+      h = 240;
+    const straight = new Float32Array(w * h).fill(250);
+    for (const y0 of [45, 75, 105, 135, 165, 195]) {
+      for (let y = y0; y < y0 + 5; y++) {
+        for (let x = 45; x < 275; x++) {
+          if ((x >> 2) % 3 !== 0) straight[y * w + x] = 35;
+        }
+      }
+    }
+
+    // Tiny 0.2 deg tilt should be skipped (returns 0) to avoid blurring clean PDFs
+    const tiny = rotateGray(straight, w, h, 0.2, 250);
+    expect(estimateSkewAngle(tiny, w, h)).toBe(0);
+
+    // +11.5 deg tilt
+    const plus11 = rotateGray(straight, w, h, 11.5, 250);
+    const estPlus = estimateSkewAngle(plus11, w, h);
+    expect(estPlus).toBeGreaterThan(10.5);
+    expect(estPlus).toBeLessThan(12.5);
+
+    // -12 deg tilt
+    const minus12 = rotateGray(straight, w, h, -12, 250);
+    const estMinus = estimateSkewAngle(minus12, w, h);
+    expect(estMinus).toBeGreaterThan(-13.0);
+    expect(estMinus).toBeLessThan(-11.0);
+  });
+
+  it("completes skew estimation on a 2200x1600 page within 150ms", () => {
+    const w = 2200,
+      h = 1600;
+    const big = new Float32Array(w * h).fill(248);
+    for (let y0 = 200; y0 < 1400; y0 += 120) {
+      for (let y = y0; y < y0 + 18; y++) {
+        for (let x = 200; x < 2000; x++) {
+          if ((x >> 4) % 3 !== 0) big[y * w + x] = 40;
+        }
+      }
+    }
+    const t0 = performance.now();
+    const angle = estimateSkewAngle(big, w, h);
+    const elapsed = performance.now() - t0;
+    expect(angle).toBe(0);
+    expect(elapsed).toBeLessThan(150);
+  });
 });
 
 describe("splitWideBox", () => {
