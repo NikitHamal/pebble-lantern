@@ -951,6 +951,19 @@ async function recognizeBoxes(
   });
 }
 
+export function finalizeDocumentOrder(
+  rawLines: LineResult[],
+  docBlocks: { box: Box; text: string }[],
+  hasTables: boolean,
+  mapLine: (line: LineResult) => LineResult
+): { orderedLines: LineResult[]; plainText: string } {
+  const orderedRawLines = orderRegions(rawLines);
+  const orderedLines = orderedRawLines.map(mapLine);
+  const orderedBlocks = hasTables ? orderRegions(docBlocks) : orderedRawLines;
+  const plainText = orderedBlocks.map((b) => b.text).join("\n\n");
+  return { orderedLines, plainText };
+}
+
 export async function checkCached(baseUrl: string): Promise<boolean> {
   if (typeof caches === "undefined") return false;
   try {
@@ -1035,7 +1048,7 @@ if (typeof self !== "undefined") {
       const { fl: rawGray } = flatten(lum, width, height, denoise);
       if (latestJobId !== jobId) return;
 
-      const results: LineResult[] = [];
+      const rawResults: LineResult[] = [];
       const droppedLines: LineResult[] = [];
       const tableResults: TableResult[] = [];
       const docBlocks: { box: Box; text: string }[] = [];
@@ -1053,7 +1066,7 @@ if (typeof self !== "undefined") {
         const line = await recognizeBox(model, rawGray, width, height, [0, 0, width, height], false);
         if (latestJobId !== jobId) return;
         if (keepLine(line)) {
-          results.push(line);
+          rawResults.push(line);
           docBlocks.push({ box: line.box, text: line.text });
           post({ type: "line", jobId, line });
         } else {
@@ -1103,8 +1116,6 @@ if (typeof self !== "undefined") {
           } else if (!detectedTables.length) {
             boxes = segmentLinesFallback(cleanGray, width, height);
           }
-        } else {
-          boxes = readingOrder(boxes);
         }
 
         const model = await pendingModel;
@@ -1128,8 +1139,8 @@ if (typeof self !== "undefined") {
           for (const rawLine of rawLines) {
             const line = mapLine(rawLine);
             if (keepLine(rawLine)) {
-              results.push(line);
-              docBlocks.push({ box: rawLine.box, text: line.text });
+              rawResults.push(rawLine);
+              docBlocks.push({ box: rawLine.box, text: rawLine.text });
               post({ type: "line", jobId, line });
             } else {
               droppedLines.push(line);
@@ -1189,7 +1200,7 @@ if (typeof self !== "undefined") {
               const line = mapLine(rawLine);
               if (keepLine(rawLine)) {
                 parts.push(line.text);
-                results.push(line);
+                rawResults.push(rawLine);
                 post({ type: "line", jobId, line });
               } else {
                 droppedLines.push(line);
@@ -1236,11 +1247,13 @@ if (typeof self !== "undefined") {
       }
 
       if (latestJobId !== jobId) return;
-      // Sort final document output in column-aware XY-cut reading order
-      const orderedLines = orderRegions(results);
-      const plainText = orderRegions(docBlocks)
-        .map((b) => b.text)
-        .join("\n\n");
+      // Sort final document output in deskewed coordinates before unrotating boxes for overlay display
+      const { orderedLines, plainText } = finalizeDocumentOrder(
+        rawResults,
+        docBlocks,
+        tableResults.length > 0,
+        mapLine
+      );
 
       post({
         type: "done",
