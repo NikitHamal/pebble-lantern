@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Check, Copy, Download, FileText, Plus, Trash2 } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Check, Copy, Download, FileText, Languages, Plus, Trash2 } from "lucide-react";
 import {
   buildMarkdown,
   DOC_META,
@@ -7,16 +7,14 @@ import {
   type DocType,
   type ExtractedField,
 } from "./lib/docParsers";
+import { applyFieldNormalization } from "./lib/fieldNormalizer";
 import {
-  bsToAd,
-  convertNepalArea,
-  neDigitsToAscii,
-  nprToWords,
-  snapDistrict,
-  snapMunicipality,
-  snapPersonName,
-  transliterateDeva,
-} from "./lib/nepaliGazetteer";
+  collectEntitiesFromFields,
+  createHttpTranslationProvider,
+  defaultOfflineTranslator,
+  translateTextWithProtection,
+  type TranslationProvider,
+} from "./lib/translator";
 import { ocrClient, type LineResult, type TableResult } from "./lib/ocrClient";
 import { ScanCanvas } from "./components/ScanCanvas";
 import { FieldEditor } from "./components/FieldEditor";
@@ -91,46 +89,6 @@ async function renderPageToCanvas(
   return { canvas: sourceCanvas, url, w: sourceCanvas.width, h: sourceCanvas.height, pageCount };
 }
 
-function buildFieldPatch(f: ExtractedField, rawText: string): Partial<ExtractedField> {
-  const val = rawText.trim();
-  const patch: Partial<ExtractedField> = { nepali: val, rawOcr: val, snapped: false };
-  if (f.key === "district" || f.key === "birthDistrict") {
-    const s = snapDistrict(val);
-    patch.nepali = s.nepali || val;
-    patch.english = s.english || transliterateDeva(neDigitsToAscii(val));
-    patch.snapped = s.snapped;
-    patch.badge = s.meta;
-  } else if (f.key === "municipality" || f.key === "birthMunicipality") {
-    const s = snapMunicipality(val);
-    patch.nepali = s.nepali || val;
-    patch.english = s.english || transliterateDeva(neDigitsToAscii(val));
-    patch.snapped = s.snapped;
-  } else if (
-    ["fullName", "fatherName", "motherName", "spouseName", "issuingOfficer", "ownerName", "taxpayerName", "applicantName"].includes(f.key)
-  ) {
-    const s = snapPersonName(val);
-    patch.nepali = s.nepali || val;
-    patch.english = s.english || transliterateDeva(neDigitsToAscii(val));
-    patch.snapped = s.snapped;
-  } else if (["dateOfBirth", "issueDate", "paymentDate"].includes(f.key)) {
-    const ad = bsToAd(val);
-    patch.english = ad ? `${neDigitsToAscii(val)} B.S. (${ad})` : transliterateDeva(neDigitsToAscii(val));
-    patch.badge = ad ? "B.S. → A.D." : undefined;
-  } else if (f.key === "area") {
-    const conv = convertNepalArea(val);
-    patch.english = conv ? `${neDigitsToAscii(val)} (${conv})` : neDigitsToAscii(val);
-  } else if (f.key === "totalPaid") {
-    patch.english = val ? `NPR ${neDigitsToAscii(val)}` : "";
-  } else if (
-    ["citizenshipNo", "fatherCitizenshipNo", "wardNo", "birthWardNo", "sheetNo", "kittaNo", "receiptNo", "fiscalYear", "refNo", "dispatchNo", "panNo"].includes(f.key)
-  ) {
-    patch.english = neDigitsToAscii(val);
-  } else {
-    patch.english = transliterateDeva(neDigitsToAscii(val));
-  }
-  return patch;
-}
-
 export default function App() {
   const [packet, setPacket] = useState<PacketDoc[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -138,6 +96,30 @@ export default function App() {
   const [defaultDocType, setDefaultDocType] = useState<DocType>("citizenship");
   const [blurBoost, setBlurBoost] = useState(true);
   const [copiedCode, setCopiedCode] = useState(false);
+
+  // Optional external translator configuration (disabled by default -> 100% offline, zero PII leaves browser).
+  const [showTranslatorConfig, setShowTranslatorConfig] = useState(false);
+  const [externalEnabled, setExternalEnabled] = useState(false);
+  const [externalEndpoint, setExternalEndpoint] = useState("");
+  const [externalApiKey, setExternalApiKey] = useState("");
+  const [translatedText, setTranslatedText] = useState("");
+  const [translationStatus, setTranslationStatus] = useState<{
+    providerId: string;
+    usedFallback: boolean;
+    error?: string;
+    loading: boolean;
+  }>({ providerId: defaultOfflineTranslator.id, usedFallback: false, loading: false });
+  const [textViewMode, setTextViewMode] = useState<"translated" | "raw">("translated");
+
+  const activeProvider: TranslationProvider = useMemo(() => {
+    if (externalEnabled && externalEndpoint.trim()) {
+      return createHttpTranslationProvider({
+        endpointUrl: externalEndpoint.trim(),
+        apiKey: externalApiKey.trim() || undefined,
+      });
+    }
+    return defaultOfflineTranslator;
+  }, [externalEnabled, externalEndpoint, externalApiKey]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const activeDoc = packet.find((d) => d.id === activeId) || packet[0] || null;
@@ -321,14 +303,8 @@ export default function App() {
     if (!activeDoc || !activePageCache) return;
     updateDoc(activeDoc.id, (d) => {
       const pg = d.pages[d.currentPage];
-      const target = pg.fields.find((f) => f.key === fieldKey);
-      if (!target) return d;
-      const patch = buildFieldPatch(target, text);
-      let nextFields = pg.fields.map((f) => (f.key === fieldKey ? { ...f, ...patch } : f));
-      if (fieldKey === "totalPaid") {
-        const words = nprToWords(text);
-        if (words) nextFields = nextFields.map((f) => (f.key === "amountWords" ? { ...f, english: words } : f));
-      }
+      if (!pg.fields.some((f) => f.key === fieldKey)) return d;
+      const nextFields = applyFieldNormalization(pg.fields, fieldKey, text, { recordRawOcr: true });
       return {
         ...d,
         pages: {
@@ -340,13 +316,49 @@ export default function App() {
   };
 
   const rawTextOut = activePageCache?.plainText || activeLines.map((l) => l.text).join("\n");
+
+  useEffect(() => {
+    let cancelled = false;
+    const controller = new AbortController();
+    if (!rawTextOut.trim()) {
+      setTranslatedText("");
+      setTranslationStatus({ providerId: activeProvider.id, usedFallback: false, loading: false });
+      return () => {
+        cancelled = true;
+        controller.abort();
+      };
+    }
+
+    setTranslationStatus((prev) => ({ ...prev, loading: true }));
+    const entities = collectEntitiesFromFields(activeFields);
+    translateTextWithProtection(rawTextOut, activeProvider, {
+      entities,
+      signal: controller.signal,
+    }).then((res) => {
+      if (cancelled) return;
+      setTranslatedText(res.text);
+      setTranslationStatus({
+        providerId: res.providerId,
+        usedFallback: res.usedFallback,
+        error: res.error,
+        loading: false,
+      });
+    });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [rawTextOut, activeFields, activeProvider]);
+
   const markdownOut = buildMarkdown(
     activeDoc?.name || "Document",
     activeDoc?.currentPage || 1,
     activeDocType,
     activeFields,
     activeLines,
-    activeTables
+    activeTables,
+    translatedText
   );
   const jsonOut = JSON.stringify(
     {
@@ -354,9 +366,19 @@ export default function App() {
       page: activeDoc?.currentPage || 1,
       pageCount: activeDoc?.pageCount || 1,
       documentType: activeDocType,
+      translationProvider: translationStatus.providerId,
       fields: Object.fromEntries(
-        activeFields.map((f) => [f.key, { nepali: f.nepali, english: f.english }])
+        activeFields.map((f) => [
+          f.key,
+          {
+            nepali: f.nepali,
+            english: f.english,
+            ...(f.snapped ? { snapped: true } : {}),
+            ...(f.badge ? { badge: f.badge } : {}),
+          },
+        ])
       ),
+      translatedText,
       tables: activeTables.map((t) => ({
         box: t.box,
         rows: t.rows,
@@ -376,7 +398,8 @@ export default function App() {
     2
   );
 
-  const activeRawContent = tab === "text" ? rawTextOut : tab === "markdown" ? markdownOut : jsonOut;
+  const activeTextContent = textViewMode === "translated" && translatedText ? translatedText : rawTextOut;
+  const activeRawContent = tab === "text" ? activeTextContent : tab === "markdown" ? markdownOut : jsonOut;
 
   const copyRaw = async () => {
     await navigator.clipboard.writeText(activeRawContent);
@@ -543,27 +566,111 @@ export default function App() {
               ))}
             </div>
 
-            {(tab === "text" || tab === "markdown" || tab === "json") && (
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={copyRaw}
-                  className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-xs font-medium text-[#1B365D] hover:bg-white cursor-pointer"
-                >
-                  {copiedCode ? <Check className="w-3.5 h-3.5 text-[#146C43]" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedCode ? "Copied" : "Copy"}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={downloadRaw}
-                  className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#DCE5F2] text-xs font-semibold text-[#1B365D] cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Save</span>
-                </button>
-              </div>
-            )}
+            <div className="flex items-center gap-1">
+              {tab === "text" && rawTextOut && (
+                <div className="flex items-center gap-0.5 p-0.5 rounded-full bg-[#DFD8CC]">
+                  <button
+                    type="button"
+                    onClick={() => setTextViewMode("translated")}
+                    className={`m3-flat px-2 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer ${
+                      textViewMode === "translated" ? "bg-[#1B365D] text-white" : "text-[#4E5563]"
+                    }`}
+                  >
+                    English
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTextViewMode("raw")}
+                    className={`m3-flat px-2 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer ${
+                      textViewMode === "raw" ? "bg-[#1B365D] text-white" : "text-[#4E5563]"
+                    }`}
+                  >
+                    Raw OCR
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setShowTranslatorConfig((v) => !v)}
+                title={
+                  activeProvider.isOffline
+                    ? "Offline Legal Glossary & 753-Level Gazetteer (click to configure optional external translator)"
+                    : `External translator: ${activeProvider.name}`
+                }
+                className={`m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer border ${
+                  !activeProvider.isOffline
+                    ? "bg-[#DCE5F2] border-[#1B365D]/30 text-[#1B365D]"
+                    : "bg-[#FAF8F5] border-[#D8D0C5] text-[#4E5563] hover:bg-white"
+                }`}
+              >
+                <Languages className="w-3.5 h-3.5" />
+                <span>{activeProvider.isOffline ? "Offline" : "External"}</span>
+              </button>
+
+              {(tab === "text" || tab === "markdown" || tab === "json") && (
+                <>
+                  <button
+                    type="button"
+                    onClick={copyRaw}
+                    className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-xs font-medium text-[#1B365D] hover:bg-white cursor-pointer"
+                  >
+                    {copiedCode ? <Check className="w-3.5 h-3.5 text-[#146C43]" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedCode ? "Copied" : "Copy"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={downloadRaw}
+                    className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#DCE5F2] text-xs font-semibold text-[#1B365D] cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Save</span>
+                  </button>
+                </>
+              )}
+            </div>
           </div>
+
+          {showTranslatorConfig && (
+            <div className="no-print shrink-0 px-3 py-2 bg-[#F3EFE8] border-b border-[#DFD8CC] text-xs space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 font-medium text-[#1B365D] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={externalEnabled}
+                    onChange={(e) => setExternalEnabled(e.target.checked)}
+                    className="accent-[#1B365D]"
+                  />
+                  <span>Enable optional external prose translator (entity-locked)</span>
+                </label>
+                <span className="text-[11px] text-[#5C6370]">
+                  {externalEnabled && externalEndpoint.trim()
+                    ? translationStatus.usedFallback
+                      ? `Fallback to offline glossary (${translationStatus.error || "provider error"})`
+                      : "Snapped places, names, B.S. dates & NPR amounts are locked before sending"
+                    : "100% offline · No document text leaves your browser"}
+                </span>
+              </div>
+              {externalEnabled && (
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                  <input
+                    type="url"
+                    value={externalEndpoint}
+                    onChange={(e) => setExternalEndpoint(e.target.value)}
+                    placeholder="https://libretranslate.example/translate"
+                    className="sm:col-span-8 px-2.5 py-1 rounded-lg bg-white border border-[#DED7CC] text-xs text-[#191C20] focus:outline-none focus:border-[#1B365D]"
+                  />
+                  <input
+                    type="password"
+                    value={externalApiKey}
+                    onChange={(e) => setExternalApiKey(e.target.value)}
+                    placeholder="Optional API key"
+                    className="sm:col-span-4 px-2.5 py-1 rounded-lg bg-white border border-[#DED7CC] text-xs text-[#191C20] focus:outline-none focus:border-[#1B365D]"
+                  />
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Active Output Content */}
           <div className="flex-1 min-h-0 overflow-hidden bg-[#FAF8F5]">

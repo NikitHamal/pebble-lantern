@@ -4,6 +4,24 @@
    Bikram Sambat (B.S.) -> Gregorian (A.D.) Date Conversion, NPR -> Words,
    and Nepal Land Area Conversions (Ropani & Bigha systems). */
 
+import {
+  HISTORICAL_VDC_ALIASES,
+  LOCAL_LEVEL_TYPE_LABELS,
+  NEPAL_LOCAL_LEVELS,
+  type HistoricalVdcAlias,
+  type LocalLevelEntry,
+  type LocalLevelType,
+} from "./nepalLocalLevels";
+
+export {
+  HISTORICAL_VDC_ALIASES,
+  LOCAL_LEVEL_TYPE_LABELS,
+  NEPAL_LOCAL_LEVELS,
+  type HistoricalVdcAlias,
+  type LocalLevelEntry,
+  type LocalLevelType,
+};
+
 export interface SnapResult {
   original: string;
   nepali: string;
@@ -106,100 +124,27 @@ export const NEPAL_DISTRICTS: DistrictEntry[] = [
   { ne: "कञ्चनपुर", en: "Kanchanpur", province: "Sudurpashchim", aliases: ["कंचनपुर"] },
 ];
 
-export const NEPAL_MUNICIPALITIES: Record<string, string> = {
-  "काठमाडौं": "Kathmandu",
-  "काठमाण्डौ": "Kathmandu",
-  "ललितपुर": "Lalitpur",
-  "भक्तपुर": "Bhaktapur",
-  "पोखरा": "Pokhara",
-  "विराटनगर": "Biratnagar",
-  "बिराटनगर": "Biratnagar",
-  "वीरगञ्ज": "Birgunj",
-  "भरतपुर": "Bharatpur",
-  "बुटवल": "Butwal",
-  "धरान": "Dharan",
-  "इटहरी": "Itahari",
-  "हेटौंडा": "Hetauda",
-  "जनकपुर": "Janakpur",
-  "जनकपुरधाम": "Janakpurdham",
-  "नेपालगञ्ज": "Nepalgunj",
-  "नेपालगंज": "Nepalgunj",
-  "धनगढी": "Dhangadhi",
-  "तुल्सीपुर": "Tulsipur",
-  "घोराही": "Ghorahi",
-  "कलैया": "Kalaiya",
-  "जीतपुरसिमरा": "Jitpur Simara",
-  "गौरादह": "Gauradaha",
-  "दमक": "Damak",
-  "बिर्तामोड": "Birtamod",
-  "मेचीनगर": "Mechinagar",
-  "भद्रपुर": "Bhadrapur",
-  "अर्जुनधारा": "Arjundhara",
-  "कन्काई": "Kankai",
-  "शिवसताक्षी": "Shivasatakshi",
-  "सुन्दरहरैंचा": "Sundarharaicha",
-  "बेलबारी": "Belbari",
-  "पथरी शनिश्चरे": "Pathari Shanishchare",
-  "उर्लाबारी": "Urlabari",
-  "इनरुवा": "Inaruwa",
-  "दुहबी": "Duhabi",
-  "बनेपा": "Banepa",
-  "धुलिखेल": "Dhulikhel",
-  "पनौती": "Panauti",
-  "कीर्तिपुर": "Kirtipur",
-  "मध्यपुर थिमी": "Madhyapur Thimi",
-  "सूर्यविनायक": "Suryabinayak",
-  "चाँगुनारायण": "Changunarayan",
-  "बूढानीलकण्ठ": "Budhanilkantha",
-  "टोखा": "Tokha",
-  "तारकेश्वर": "Tarakeshwar",
-  "नागार्जुन": "Nagarjun",
-  "चन्द्रागिरि": "Chandragiri",
-  "कागेश्वरी मनोहरा": "Kageshwari Manohara",
-  "गोकर्णेश्वर": "Gokarneshwar",
-  "शङ्खरापुर": "Shankharapur",
-  "दक्षिणकाली": "Dakshinkali",
-  "गोदावरी": "Godawari",
-  "महालक्ष्मी": "Mahalaxmi",
-  "सिद्धार्थनगर": "Siddharthanagar",
-  "तिलोत्तमा": "Tilottama",
-  "लुम्बिनी सांस्कृतिक": "Lumbini Sanskritik",
-  "तानसेन": "Tansen",
-  "व्यास": "Byas",
-  "शुक्लागण्डकी": "Shuklagandaki",
-  "गैँडाकोट": "Gaindakot",
-  "कावासोती": "Kawasoti",
-  "रत्ननगर": "Ratnanagar",
-  "खैरहनी": "Khairahani",
-  "राप्ती": "Rapti",
-  "बीरेन्द्रनगर": "Birendranagar",
-  "भीमदत्त": "Bhimdatta",
-  "टीकापुर": "Tikapur",
-  "लम्कीचुहा": "Lamkichuha",
-  "कोहलपुर": "Kohalpur",
-  "गुलरिया": "Gulariya",
-  "राजविराज": "Rajbiraj",
-  "लाहान": "Lahan",
-  "गौर": "Gaur",
-  "मलङ्गवा": "Malangwa",
-  "बर्दिबास": "Bardibas",
-  "त्रियुगा": "Triyuga",
-  "फिदिम": "Phidim",
-  "इलाम": "Ilam",
-  "धनकुटा": "Dhankuta",
-  "बागलुङ": "Baglung",
-  "बेनी": "Beni",
-  "पुतलीबजार": "Putalibazar",
-  "वालिङ": "Waling",
-  "कुश्मा": "Kushma",
-  "बेशीसहर": "Besisahar",
-  "चरीकोट": "Charikot",
-  "चौतारा": "Chautara",
-  "विदुर": "Bidur",
-  "नीलकण्ठ": "Nilkantha",
-  "कमलामाई": "Kamalamai",
-  "मन्थली": "Manthali",
-};
+/** Complete map of all 753 official Nepali local levels + spelling variants + historical VDC aliases. */
+export const NEPAL_MUNICIPALITIES: Record<string, string> = (() => {
+  const map: Record<string, string> = {};
+  for (const entry of NEPAL_LOCAL_LEVELS) {
+    if (!map[entry.ne]) map[entry.ne] = entry.en;
+    if (entry.aliases) {
+      for (const alias of entry.aliases) {
+        if (!map[alias]) map[alias] = entry.en;
+      }
+    }
+  }
+  for (const vdc of HISTORICAL_VDC_ALIASES) {
+    if (!map[vdc.ne]) map[vdc.ne] = vdc.en;
+    if (vdc.aliases) {
+      for (const alias of vdc.aliases) {
+        if (!map[alias]) map[alias] = vdc.en;
+      }
+    }
+  }
+  return map;
+})();
 
 export const NEPAL_CASTES: Record<string, string> = {
   "श्रेष्ठ": "Shrestha",
@@ -358,19 +303,24 @@ export function neDigitsToAscii(s: string): string {
   return s.replace(/[०-९]/g, (ch) => String(ch.charCodeAt(0) - 0x0966));
 }
 
+/** Confusion-normalized Devanagari key for fast indexing and distance comparison. */
+function normalizeDevaKey(s: string): string {
+  return s
+    .normalize("NFC")
+    .replace(/व/g, "ब")
+    .replace(/[शष]/g, "स")
+    .replace(/ण/g, "न")
+    .replace(/ी/g, "ि")
+    .replace(/ू/g, "ु")
+    .replace(/[ँं]/g, "ं")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /** Confusion-aware Devanagari edit distance (low cost for ब/व, श/ष/स, ण/न, ि/ी, ु/ू). */
 function devaDistance(a: string, b: string): number {
-  const norm = (s: string) =>
-    s
-      .normalize("NFC")
-      .replace(/व/g, "ब")
-      .replace(/[शष]/g, "स")
-      .replace(/ण/g, "न")
-      .replace(/ी/g, "ि")
-      .replace(/ू/g, "ु")
-      .replace(/[ँं]/g, "ं");
-  const s1 = norm(a);
-  const s2 = norm(b);
+  const s1 = normalizeDevaKey(a);
+  const s2 = normalizeDevaKey(b);
   if (s1 === s2) return 0;
   const m = s1.length;
   const n = s2.length;
@@ -484,65 +434,263 @@ export function snapDistrict(raw: string): SnapResult {
   return { original: raw, nepali: clean, english: transliterateDeva(clean), snapped: false };
 }
 
-/** Snap a raw OCR Municipality / VDC name against 100+ known Palikas & suffixes. */
-export function snapMunicipality(raw: string): SnapResult {
-  let clean = raw.trim();
+interface IndexedLocalLevel {
+  ne: string;
+  en: string;
+  district: string;
+  type: LocalLevelType | "VDC";
+  isOfficial: boolean;
+  normKeys: string[];
+}
+
+interface LocalLevelIndex {
+  byNormalizedNe: Map<string, IndexedLocalLevel[]>;
+  byEnglishLower: Map<string, IndexedLocalLevel[]>;
+  byDistrict: Map<string, IndexedLocalLevel[]>;
+  byLengthBucket: Map<number, Array<{ normKey: string; entry: IndexedLocalLevel }>>;
+}
+
+let cachedLocalLevelIndex: LocalLevelIndex | null = null;
+
+function getLocalLevelIndex(): LocalLevelIndex {
+  if (cachedLocalLevelIndex) return cachedLocalLevelIndex;
+
+  const byNormalizedNe = new Map<string, IndexedLocalLevel[]>();
+  const byEnglishLower = new Map<string, IndexedLocalLevel[]>();
+  const byDistrict = new Map<string, IndexedLocalLevel[]>();
+  const byLengthBucket = new Map<number, Array<{ normKey: string; entry: IndexedLocalLevel }>>();
+
+  const addEntry = (item: IndexedLocalLevel) => {
+    const distKey = item.district.toLowerCase();
+    const dList = byDistrict.get(distKey);
+    if (dList) dList.push(item);
+    else byDistrict.set(distKey, [item]);
+
+    const enKey = item.en.toLowerCase();
+    const eList = byEnglishLower.get(enKey);
+    if (eList) eList.push(item);
+    else byEnglishLower.set(enKey, [item]);
+
+    for (const nk of item.normKeys) {
+      const nList = byNormalizedNe.get(nk);
+      if (nList) nList.push(item);
+      else byNormalizedNe.set(nk, [item]);
+
+      const len = nk.length;
+      const bList = byLengthBucket.get(len);
+      if (bList) bList.push({ normKey: nk, entry: item });
+      else byLengthBucket.set(len, [{ normKey: nk, entry: item }]);
+    }
+  };
+
+  for (const lvl of NEPAL_LOCAL_LEVELS) {
+    const keys = new Set<string>([normalizeDevaKey(lvl.ne)]);
+    if (lvl.aliases) {
+      for (const a of lvl.aliases) keys.add(normalizeDevaKey(a));
+    }
+    addEntry({
+      ne: lvl.ne,
+      en: lvl.en,
+      district: lvl.district,
+      type: lvl.type,
+      isOfficial: true,
+      normKeys: Array.from(keys),
+    });
+  }
+
+  for (const vdc of HISTORICAL_VDC_ALIASES) {
+    const keys = new Set<string>([normalizeDevaKey(vdc.ne)]);
+    if (vdc.aliases) {
+      for (const a of vdc.aliases) keys.add(normalizeDevaKey(a));
+    }
+    addEntry({
+      ne: vdc.ne,
+      en: vdc.en,
+      district: vdc.district,
+      type: "VDC",
+      isOfficial: false,
+      normKeys: Array.from(keys),
+    });
+  }
+
+  cachedLocalLevelIndex = { byNormalizedNe, byEnglishLower, byDistrict, byLengthBucket };
+  return cachedLocalLevelIndex;
+}
+
+function resolveDistrictHint(districtHint?: string): string {
+  if (!districtHint || !districtHint.trim()) return "";
+  const trimmed = districtHint.trim();
+  const lower = trimmed.toLowerCase();
+  for (const d of NEPAL_DISTRICTS) {
+    if (d.en.toLowerCase() === lower || d.ne === trimmed || d.aliases?.includes(trimmed)) {
+      return d.en;
+    }
+  }
+  const snapped = snapDistrict(trimmed);
+  return snapped.meta ? snapped.english : "";
+}
+
+function pickBestCandidate(
+  candidates: IndexedLocalLevel[],
+  districtEn: string,
+  hintType: LocalLevelType | "VDC" | ""
+): IndexedLocalLevel {
+  if (candidates.length === 1) return candidates[0];
+  let pool = candidates;
+  if (districtEn) {
+    const distLower = districtEn.toLowerCase();
+    const inDist = pool.filter((c) => c.district.toLowerCase() === distLower);
+    if (inDist.length === 1) return inDist[0];
+    if (inDist.length > 1) pool = inDist;
+  }
+  if (hintType) {
+    const sameType = pool.filter((c) => c.type === hintType);
+    if (sameType.length >= 1) return sameType[0];
+  }
+  const official = pool.find((c) => c.isOfficial);
+  return official || pool[0];
+}
+
+function formatLocalLevelMeta(entry: IndexedLocalLevel): string {
+  const typeLabel =
+    entry.type === "VDC" ? "Historical VDC" : LOCAL_LEVEL_TYPE_LABELS[entry.type].en;
+  return `${entry.district} District · ${typeLabel}`;
+}
+
+/**
+ * Snap a raw OCR Municipality / Rural Municipality / Historical VDC name against all
+ * 753 official Nepali local levels + historical VDC aliases.
+ * Supports optional `districtHint` (Nepali or English) to disambiguate identically named
+ * local levels and pre-filters fuzzy candidates by district or token length before running `devaDistance`.
+ */
+export function snapMunicipality(raw: string, districtHint?: string): SnapResult {
+  const clean = raw.trim();
   if (!clean) return { original: raw, nepali: "", english: "", snapped: false };
 
   let suffixEn = "";
   let suffixNe = "";
-  if (/महानगरपालिका|म\.?\s*न\.?\s*पा\.?/.test(clean)) {
-    suffixEn = " Metropolitan City";
-    suffixNe = " महानगरपालिका";
-  } else if (/उपमहानगरपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?/.test(clean)) {
+  let hintType: LocalLevelType | "VDC" | "" = "";
+
+  if (/(?:उपमहानगरपालिका|(?<![\u0900-\u0963\u0966-\u097F])उ\.?\s*म\.?\s*न\.?\s*पा\.?(?![\u0900-\u0963\u0966-\u097F])|Sub-?Metropolitan(?:\s+City)?)/i.test(clean)) {
     suffixEn = " Sub-Metropolitan City";
     suffixNe = " उपमहानगरपालिका";
-  } else if (/नगरपालिका|न\.?\s*पा\.?/.test(clean)) {
-    suffixEn = " Municipality";
-    suffixNe = " नगरपालिका";
-  } else if (/गाउँपालिका|गा\.?\s*पा\.?/.test(clean)) {
+    hintType = "SMC";
+  } else if (/(?:महानगरपालिका|(?<![\u0900-\u0963\u0966-\u097F])म\.?\s*न\.?\s*पा\.?(?![\u0900-\u0963\u0966-\u097F])|Metropolitan(?:\s+City)?)/i.test(clean)) {
+    suffixEn = " Metropolitan City";
+    suffixNe = " महानगरपालिका";
+    hintType = "MC";
+  } else if (/(?:गाउँपालिका|(?<![\u0900-\u0963\u0966-\u097F])गा\.?\s*पा\.?(?![\u0900-\u0963\u0966-\u097F])|Rural\s+Municipality)/i.test(clean)) {
     suffixEn = " Rural Municipality";
     suffixNe = " गाउँपालिका";
-  } else if (/गा\.?\s*वि\.?\s*स\.?/.test(clean)) {
-    suffixEn = " VDC";
+    hintType = "RM";
+  } else if (/(?:नगरपालिका|(?<![\u0900-\u0963\u0966-\u097F])न\.?\s*पा\.?(?![\u0900-\u0963\u0966-\u097F])|Municipality)/i.test(clean)) {
+    suffixEn = " Municipality";
+    suffixNe = " नगरपालिका";
+    hintType = "M";
+  } else if (/(?:(?<![\u0900-\u0963\u0966-\u097F])गा\.?\s*[बव]ि\.?\s*स\.?(?![\u0900-\u0963\u0966-\u097F])|गाउँ\s*विकास\s*समिति|\bV\.?D\.?C\.?\b)/i.test(clean)) {
+    suffixEn = " V.D.C.";
     suffixNe = " गा.वि.स.";
+    hintType = "VDC";
   }
 
   const base = clean
-    .replace(/(उप)?महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*वि\.?\s*स\.?|गा\.?\s*पा\.?/g, "")
+    .replace(
+      /(उप)?महानगरपालिका|नगरपालिका|गाउँपालिका|गाउँ\s*विकास\s*समिति|(?<![\u0900-\u0963\u0966-\u097F])(?:उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)(?![\u0900-\u0963\u0966-\u097F])|Sub-?Metropolitan(?:\s+City)?|Metropolitan(?:\s+City)?|Rural\s+Municipality|Municipality|\bV\.?D\.?C\.?\b/gi,
+      ""
+    )
     .replace(/[:：,.\s]+/g, " ")
     .trim();
 
   if (!base) return { original: raw, nepali: clean, english: suffixEn.trim(), snapped: false };
 
-  let bestNe = "";
-  let bestEn = "";
-  let bestD = 99;
-  for (const [ne, en] of Object.entries(NEPAL_MUNICIPALITIES)) {
-    if (base === ne) {
-      return {
-        original: raw,
-        nepali: ne + suffixNe,
-        english: en + suffixEn,
-        snapped: false,
-      };
-    }
-    const d = devaDistance(base, ne);
-    if (d < bestD) {
-      bestD = d;
-      bestNe = ne;
-      bestEn = en;
-    }
-  }
-  const threshold = base.length <= 4 ? 1 : 2;
-  if (bestNe && bestD <= threshold) {
+  const idx = getLocalLevelIndex();
+  const districtEn = resolveDistrictHint(districtHint);
+  const baseNorm = normalizeDevaKey(base);
+
+  // 1. O(1) exact normalized Devanagari match
+  const exactNe = idx.byNormalizedNe.get(baseNorm);
+  if (exactNe && exactNe.length > 0) {
+    const chosen = pickBestCandidate(exactNe, districtEn, hintType);
     return {
       original: raw,
-      nepali: bestNe + suffixNe,
-      english: bestEn + suffixEn,
-      snapped: true,
+      nepali: chosen.ne + suffixNe,
+      english: chosen.en + suffixEn,
+      snapped: base !== chosen.ne,
+      meta: formatLocalLevelMeta(chosen),
     };
   }
+
+  // 2. O(1) exact English match (case-insensitive)
+  const exactEn = idx.byEnglishLower.get(base.toLowerCase());
+  if (exactEn && exactEn.length > 0) {
+    const chosen = pickBestCandidate(exactEn, districtEn, hintType);
+    return {
+      original: raw,
+      nepali: chosen.ne + suffixNe,
+      english: chosen.en + suffixEn,
+      snapped: false,
+      meta: formatLocalLevelMeta(chosen),
+    };
+  }
+
+  // 3. Pre-filtered fuzzy matching (filter by district first, then by normalized token length)
+  const threshold = baseNorm.length <= 4 ? 1 : 2;
+  let bestEntry: IndexedLocalLevel | null = null;
+  let bestD = 99;
+
+  const evalCandidateList = (list: IndexedLocalLevel[]) => {
+    for (const entry of list) {
+      for (const nk of entry.normKeys) {
+        if (Math.abs(nk.length - baseNorm.length) > threshold) continue;
+        const d = devaDistance(baseNorm, nk);
+        if (d < bestD || (d === bestD && bestEntry && !bestEntry.isOfficial && entry.isOfficial)) {
+          bestD = d;
+          bestEntry = entry;
+        }
+      }
+    }
+  };
+
+  if (districtEn) {
+    const districtEntries = idx.byDistrict.get(districtEn.toLowerCase());
+    if (districtEntries) {
+      evalCandidateList(districtEntries);
+    }
+  }
+
+  if (!bestEntry || bestD > threshold) {
+    const minLen = Math.max(1, baseNorm.length - threshold);
+    const maxLen = baseNorm.length + threshold;
+    for (let len = minLen; len <= maxLen; len++) {
+      const bucket = idx.byLengthBucket.get(len);
+      if (!bucket) continue;
+      for (const { normKey, entry } of bucket) {
+        const d = devaDistance(baseNorm, normKey);
+        if (
+          d < bestD ||
+          (d === bestD &&
+            bestEntry &&
+            ((districtEn && entry.district.toLowerCase() === districtEn.toLowerCase() && bestEntry.district.toLowerCase() !== districtEn.toLowerCase()) ||
+              (!bestEntry.isOfficial && entry.isOfficial)))
+        ) {
+          bestD = d;
+          bestEntry = entry;
+        }
+      }
+    }
+  }
+
+  if (bestEntry && bestD <= threshold) {
+    const chosen: IndexedLocalLevel = bestEntry;
+    return {
+      original: raw,
+      nepali: chosen.ne + suffixNe,
+      english: chosen.en + suffixEn,
+      snapped: true,
+      meta: formatLocalLevelMeta(chosen),
+    };
+  }
+
   return {
     original: raw,
     nepali: base + suffixNe,

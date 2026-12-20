@@ -1,0 +1,318 @@
+/* Shared Field Normalization Module
+   Single source of truth for normalizing Nepali field values into canonical Nepali + English
+   across initial document parsing (docParsers.ts), OCR line-to-field assignment (App.tsx),
+   and manual field edits (FieldEditor.tsx). */
+
+import type { ExtractedField } from "./docParsers";
+import {
+  bsToAd,
+  convertNepalArea,
+  neDigitsToAscii,
+  nprToWords,
+  snapDistrict,
+  snapMunicipality,
+  snapPersonName,
+} from "./nepaliGazetteer";
+import { translateLegalPhrase } from "./nepaliLegalGlossary";
+
+export interface FieldNormalizationContext {
+  /** Known district (Nepali or English) used to disambiguate identically named local levels. */
+  district?: string;
+}
+
+export interface NormalizedFieldResult {
+  patch: {
+    nepali: string;
+    english: string;
+    snapped: boolean;
+    badge?: string;
+  };
+  derivedPatches?: Record<string, Partial<ExtractedField>>;
+}
+
+const PERSON_NAME_KEYS = new Set([
+  "fullName",
+  "fatherName",
+  "motherName",
+  "spouseName",
+  "issuingOfficer",
+  "ownerName",
+  "taxpayerName",
+  "applicantName",
+]);
+
+const DATE_KEYS = new Set(["dateOfBirth", "issueDate", "paymentDate"]);
+
+const CODE_KEYS = new Set([
+  "citizenshipNo",
+  "fatherCitizenshipNo",
+  "sheetNo",
+  "kittaNo",
+  "receiptNo",
+  "refNo",
+  "dispatchNo",
+]);
+
+const DIGITS_ONLY_KEYS = new Set(["wardNo", "birthWardNo", "panNo"]);
+
+const OFFICE_PHRASE_PATTERN = /आन्तरिक\s*राजस्व\s*कार्यालय|करदाता\s*सेवा\s*कार्यालय|जिल्ला\s*प्रशासन\s*काया?र्?लय|मालपोत\s*कार्यालय/;
+
+/**
+ * Converts a Nepali administrative, legal, or general string into clean English
+ * using the deterministic legal glossary + administrative abbreviation rules
+ * before falling back to phonetic transliteration for unknown proper nouns.
+ */
+export function toCleanEnglish(val: string): string {
+  return translateLegalPhrase(val);
+}
+
+function normalizeOfficeWithPlace(val: string, districtHint?: string): { english: string; snapped: boolean } {
+  const daoMatch = val.match(/^(.*जिल्ला\s*प्रशासन\s*काया?र्?लय)\s*[,:\-·]?\s*(.*)$/);
+  if (daoMatch) {
+    const place = daoMatch[2].trim();
+    if (!place) return { english: "District Administration Office", snapped: false };
+    const ds = snapDistrict(place);
+    return {
+      english: `District Administration Office, ${ds.english || toCleanEnglish(place)}`,
+      snapped: ds.snapped,
+    };
+  }
+
+  const lroMatch = val.match(/^(.*मालपोत\s*कार्यालय)\s*[,:\-·]?\s*(.*)$/);
+  if (lroMatch) {
+    const place = lroMatch[2].trim();
+    if (!place) return { english: "Land Revenue Office", snapped: false };
+    const ds = snapDistrict(place);
+    return {
+      english: `Land Revenue Office, ${ds.english || toCleanEnglish(place)}`,
+      snapped: ds.snapped,
+    };
+  }
+
+  const iroMatch = val.match(/^(.*आन्तरिक\s*राजस्व\s*कार्यालय)\s*[,:\-·]?\s*(.*)$/);
+  if (iroMatch) {
+    const branch = iroMatch[2].trim();
+    if (!branch) return { english: "Inland Revenue Office", snapped: false };
+    const translated = toCleanEnglish(branch);
+    const munSnap = snapMunicipality(branch, districtHint);
+    const branchEn = munSnap.meta ? munSnap.english : translated;
+    return {
+      english: `Inland Revenue Office, ${branchEn}`,
+      snapped: munSnap.snapped,
+    };
+  }
+
+  const tsoMatch = val.match(/^(.*करदाता\s*सेवा\s*कार्यालय)\s*[,:\-·]?\s*(.*)$/);
+  if (tsoMatch) {
+    const branch = tsoMatch[2].trim();
+    if (!branch) return { english: "Taxpayer Service Office", snapped: false };
+    const translated = toCleanEnglish(branch);
+    const munSnap = snapMunicipality(branch, districtHint);
+    const branchEn = munSnap.meta ? munSnap.english : translated;
+    return {
+      english: `Taxpayer Service Office, ${branchEn}`,
+      snapped: munSnap.snapped,
+    };
+  }
+
+  return { english: toCleanEnglish(val), snapped: false };
+}
+
+/**
+ * Normalizes a raw Nepali/OCR field value for a given field key and optional context.
+ * Guaranteed to produce identical `nepali`, `english`, `snapped`, `badge`, and derived
+ * `amountWords` patches regardless of whether invoked from parsing, line assignment, or manual editing.
+ */
+export function normalizeFieldValue(
+  fieldKey: string,
+  rawText: string,
+  context?: FieldNormalizationContext
+): NormalizedFieldResult {
+  const val = rawText.trim();
+  const patch: NormalizedFieldResult["patch"] = {
+    nepali: val,
+    english: "",
+    snapped: false,
+    badge: undefined,
+  };
+
+  if (!val) {
+    if (fieldKey === "totalPaid") {
+      return {
+        patch,
+        derivedPatches: { amountWords: { english: "", badge: undefined } },
+      };
+    }
+    return { patch };
+  }
+
+  if (fieldKey === "district" || fieldKey === "birthDistrict") {
+    const s = snapDistrict(val);
+    patch.nepali = s.nepali || val;
+    patch.english = s.english || toCleanEnglish(val);
+    patch.snapped = s.snapped;
+    patch.badge = s.meta;
+    return { patch };
+  }
+
+  if (fieldKey === "municipality" || fieldKey === "birthMunicipality") {
+    if (OFFICE_PHRASE_PATTERN.test(val)) {
+      const officeRes = normalizeOfficeWithPlace(val, context?.district);
+      patch.nepali = val;
+      patch.english = officeRes.english;
+      patch.snapped = officeRes.snapped;
+      return { patch };
+    }
+    const s = snapMunicipality(val, context?.district);
+    patch.nepali = s.nepali || val;
+    patch.english = s.english || toCleanEnglish(val);
+    patch.snapped = s.snapped;
+    patch.badge = s.meta;
+    return { patch };
+  }
+
+  if (PERSON_NAME_KEYS.has(fieldKey)) {
+    if (/^x+$/i.test(val)) {
+      patch.nepali = val;
+      patch.english = "N/A";
+      patch.snapped = false;
+      return { patch };
+    }
+    const s = snapPersonName(val);
+    patch.nepali = s.nepali || val;
+    patch.english = s.english || toCleanEnglish(val);
+    patch.snapped = s.snapped;
+    return { patch };
+  }
+
+  if (DATE_KEYS.has(fieldKey)) {
+    const ad = bsToAd(val);
+    if (ad) {
+      const bsClean = neDigitsToAscii(val)
+        .replace(/[\u0900-\u097F]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      patch.english = bsClean ? `${bsClean} B.S. (${ad})` : ad;
+      patch.badge = "B.S. → A.D.";
+    } else {
+      patch.english = toCleanEnglish(val);
+      patch.badge = undefined;
+    }
+    return { patch };
+  }
+
+  if (fieldKey === "area") {
+    const conv = convertNepalArea(val);
+    patch.english = conv ? `${neDigitsToAscii(val)} (${conv})` : toCleanEnglish(val);
+    patch.badge = conv ? "Area Converted" : undefined;
+    return { patch };
+  }
+
+  if (fieldKey === "totalPaid") {
+    patch.english = `NPR ${neDigitsToAscii(val)}`;
+    const words = nprToWords(val);
+    return {
+      patch,
+      derivedPatches: {
+        amountWords: {
+          english: words,
+          badge: words ? "Auto-Words" : undefined,
+        },
+      },
+    };
+  }
+
+  if (fieldKey === "taxableIncome" || fieldKey === "taxPaid") {
+    patch.english = `NPR ${neDigitsToAscii(val)}`;
+    return { patch };
+  }
+
+  if (fieldKey === "fiscalYear") {
+    patch.english = neDigitsToAscii(val).replace(/\./g, "/");
+    return { patch };
+  }
+
+  if (DIGITS_ONLY_KEYS.has(fieldKey)) {
+    const digits = neDigitsToAscii(val).replace(/[^\d]/g, "");
+    patch.english = digits || toCleanEnglish(val);
+    return { patch };
+  }
+
+  if (CODE_KEYS.has(fieldKey)) {
+    patch.english = neDigitsToAscii(val);
+    return { patch };
+  }
+
+  if (fieldKey === "sex") {
+    patch.english = /महिला|female/i.test(val)
+      ? "Female"
+      : /पुरुष|पुरूष|पष|male/i.test(val)
+      ? "Male"
+      : toCleanEnglish(val);
+    return { patch };
+  }
+
+  if (fieldKey === "citizenshipType") {
+    patch.english = /[बव]ं?शज|तशज/.test(val)
+      ? "Descent"
+      : /अंगीकृत/.test(val)
+      ? "Naturalized"
+      : /जन्मसिद्ध|जन्मको\s*आधार/.test(val)
+      ? "By Birth"
+      : /सम्मानार्थ/.test(val)
+      ? "Honorary"
+      : toCleanEnglish(val);
+    return { patch };
+  }
+
+  if (fieldKey === "issuingOffice" || fieldKey === "office") {
+    const officeRes = normalizeOfficeWithPlace(val, context?.district);
+    patch.nepali = val;
+    patch.english = officeRes.english;
+    patch.snapped = officeRes.snapped;
+    return { patch };
+  }
+
+  // Issuing designation, landType, and any general legal/administrative text
+  patch.english = toCleanEnglish(val);
+  return { patch };
+}
+
+/** Resolves the relevant district context for a field from the current document's fields array. */
+export function getDistrictContextForField(
+  fields: readonly ExtractedField[],
+  fieldKey: string
+): FieldNormalizationContext {
+  const districtKey = fieldKey === "birthMunicipality" ? "birthDistrict" : "district";
+  const distField = fields.find((f) => f.key === districtKey) || fields.find((f) => f.key === "district");
+  const district = distField?.english?.trim() || distField?.nepali?.trim() || undefined;
+  return district ? { district } : {};
+}
+
+/**
+ * Convenience helper that normalizes a field value and returns the updated `ExtractedField[]`
+ * with both the primary patch and any derived patches (such as `amountWords`) applied.
+ */
+export function applyFieldNormalization(
+  fields: readonly ExtractedField[],
+  fieldKey: string,
+  rawText: string,
+  options?: { recordRawOcr?: boolean }
+): ExtractedField[] {
+  const ctx = getDistrictContextForField(fields, fieldKey);
+  const { patch, derivedPatches } = normalizeFieldValue(fieldKey, rawText, ctx);
+
+  return fields.map((f) => {
+    if (f.key === fieldKey) {
+      return {
+        ...f,
+        ...patch,
+        ...(options?.recordRawOcr ? { rawOcr: rawText.trim() } : {}),
+      };
+    }
+    if (derivedPatches && derivedPatches[f.key]) {
+      return { ...f, ...derivedPatches[f.key] };
+    }
+    return f;
+  });
+}
