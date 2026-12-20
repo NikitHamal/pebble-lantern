@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, Download, FileText, Languages, Plus, Trash2 } from "lucide-react";
 import {
+  buildJsonExport,
   buildMarkdown,
   DOC_META,
   parseDocument,
@@ -94,6 +95,7 @@ export default function App() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [tab, setTab] = useState<OutputTab>("fields");
   const [defaultDocType, setDefaultDocType] = useState<DocType>("citizenship");
+  const [draftFieldsByType, setDraftFieldsByType] = useState<Partial<Record<DocType, ExtractedField[]>>>({});
   const [blurBoost, setBlurBoost] = useState(true);
   const [copiedCode, setCopiedCode] = useState(false);
 
@@ -127,7 +129,7 @@ export default function App() {
 
   const fallbackParsed = parseDocument([], defaultDocType);
   const activeDocType = activePageCache?.docType ?? defaultDocType;
-  const activeFields = activePageCache?.fields ?? fallbackParsed.fields;
+  const activeFields = activePageCache?.fields ?? draftFieldsByType[defaultDocType] ?? fallbackParsed.fields;
   const activeLines =
     activeDoc !== null && activeDoc.scanningPage === activeDoc.currentPage
       ? activeDoc.liveLines
@@ -286,7 +288,16 @@ export default function App() {
   };
 
   const handleChangeField = (key: string, patch: Partial<ExtractedField>) => {
-    if (!activeDoc || !activePageCache) return;
+    if (!activeDoc || !activePageCache) {
+      setDraftFieldsByType((prev) => {
+        const base = prev[defaultDocType] ?? parseDocument([], defaultDocType).fields;
+        return {
+          ...prev,
+          [defaultDocType]: base.map((f) => (f.key === key ? { ...f, ...patch } : f)),
+        };
+      });
+      return;
+    }
     updateDoc(activeDoc.id, (d) => ({
       ...d,
       pages: {
@@ -360,43 +371,17 @@ export default function App() {
     activeTables,
     translatedText
   );
-  const jsonOut = JSON.stringify(
-    {
-      file: activeDoc?.name || null,
-      page: activeDoc?.currentPage || 1,
-      pageCount: activeDoc?.pageCount || 1,
-      documentType: activeDocType,
-      translationProvider: translationStatus.providerId,
-      fields: Object.fromEntries(
-        activeFields.map((f) => [
-          f.key,
-          {
-            nepali: f.nepali,
-            english: f.english,
-            ...(f.snapped ? { snapped: true } : {}),
-            ...(f.badge ? { badge: f.badge } : {}),
-          },
-        ])
-      ),
-      translatedText,
-      tables: activeTables.map((t) => ({
-        box: t.box,
-        rows: t.rows,
-        cols: t.cols,
-        grid: t.grid,
-        cells: t.cells,
-        markdown: t.markdown,
-      })),
-      lines: activeLines.map((l) => ({
-        text: l.text,
-        confidence: +l.confidence.toFixed(3),
-        box: l.box,
-        ...(l.review ? { review: true } : {}),
-      })),
-    },
-    null,
-    2
-  );
+  const jsonOut = buildJsonExport({
+    file: activeDoc?.name || null,
+    page: activeDoc?.currentPage || 1,
+    pageCount: activeDoc?.pageCount || 1,
+    documentType: activeDocType,
+    fields: activeFields,
+    tables: activeTables,
+    lines: activeLines,
+    translationProvider: translationStatus.providerId,
+    translatedText,
+  });
 
   const activeTextContent = textViewMode === "translated" && translatedText ? translatedText : rawTextOut;
   const activeRawContent = tab === "text" ? activeTextContent : tab === "markdown" ? markdownOut : jsonOut;

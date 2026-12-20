@@ -37,13 +37,14 @@ describe("753-local-level gazetteer and district-scoped disambiguation", () => {
     for (const entry of NEPAL_LOCAL_LEVELS) {
       const typeLabel = LOCAL_LEVEL_TYPE_LABELS[entry.type];
       const res = snapMunicipality(entry.ne, entry.district);
-      expect(res.english).toBe(entry.en);
-      expect(res.nepali).toBe(entry.ne);
-      expect(res.meta).toBe(`${entry.district} District · ${typeLabel.en}`);
+      expect(res.english).toBe(`${entry.en} ${typeLabel.en}`);
+      expect(res.nepali).toBe(`${entry.ne} ${typeLabel.ne}`);
+      expect(res.meta).toBe(entry.district);
 
       // Also verify with full administrative suffix attached
       const withSuffix = snapMunicipality(`${entry.ne} ${typeLabel.ne}`, entry.district);
       expect(withSuffix.english).toBe(`${entry.en} ${typeLabel.en}`);
+      expect(withSuffix.meta).toBe(entry.district);
     }
   });
 
@@ -51,41 +52,51 @@ describe("753-local-level gazetteer and district-scoped disambiguation", () => {
     // Godawari exists in both Lalitpur and Kailali
     const godawariLalitpur = snapMunicipality("गोदावरी नगरपालिका", "Lalitpur");
     expect(godawariLalitpur.english).toBe("Godawari Municipality");
-    expect(godawariLalitpur.meta).toBe("Lalitpur District · Municipality");
+    expect(godawariLalitpur.meta).toBe("Lalitpur");
 
     const godawariKailali = snapMunicipality("गोदावरी नगरपालिका", "कैलाली");
     expect(godawariKailali.english).toBe("Godawari Municipality");
-    expect(godawariKailali.meta).toBe("Kailali District · Municipality");
+    expect(godawariKailali.meta).toBe("Kailali");
 
     // Mahalaxmi exists in both Lalitpur and Dhankuta
-    expect(snapMunicipality("महालक्ष्मी", "धनकुटा").meta).toBe("Dhankuta District · Municipality");
-    expect(snapMunicipality("महालक्ष्मी", "ललितपुर").meta).toBe("Lalitpur District · Municipality");
+    expect(snapMunicipality("महालक्ष्मी", "धनकुटा").meta).toBe("Dhankuta");
+    expect(snapMunicipality("महालक्ष्मी", "ललितपुर").meta).toBe("Lalitpur");
 
     // Rapti is a Municipality in Chitwan and a Rural Municipality in Dang
-    expect(snapMunicipality("राप्ती", "Chitwan").meta).toBe("Chitwan District · Municipality");
-    expect(snapMunicipality("राप्ती", "Dang").meta).toBe("Dang District · Rural Municipality");
+    const raptiChitwan = snapMunicipality("राप्ती", "Chitwan");
+    expect(raptiChitwan.english).toBe("Rapti Municipality");
+    expect(raptiChitwan.meta).toBe("Chitwan");
+    const raptiDang = snapMunicipality("राप्ती", "Dang");
+    expect(raptiDang.english).toBe("Rapti Rural Municipality");
+    expect(raptiDang.meta).toBe("Dang");
 
     // Sunkoshi exists in Okhaldhunga, Sindhupalchok, and Sindhuli
-    expect(snapMunicipality("सुनकोशी", "Okhaldhunga").meta).toBe("Okhaldhunga District · Rural Municipality");
-    expect(snapMunicipality("सुनकोशी", "Sindhupalchok").meta).toBe("Sindhupalchok District · Rural Municipality");
-    expect(snapMunicipality("सुनकोशी", "सिन्धुली").meta).toBe("Sindhuli District · Rural Municipality");
+    expect(snapMunicipality("सुनकोशी", "Okhaldhunga").meta).toBe("Okhaldhunga");
+    expect(snapMunicipality("सुनकोशी", "Sindhupalchok").meta).toBe("Sindhupalchok");
+    expect(snapMunicipality("सुनकोशी", "सिन्धुली").meta).toBe("Sindhuli");
 
     // Triveni exists in Bajura (M), Rolpa (RM), Western Rukum (RM), and Salyan (RM)
-    expect(snapMunicipality("त्रिवेणी", "Bajura").meta).toBe("Bajura District · Municipality");
-    expect(snapMunicipality("त्रिवेणी", "Rolpa").meta).toBe("Rolpa District · Rural Municipality");
-    expect(snapMunicipality("त्रिवेणी", "Western Rukum").meta).toBe("Western Rukum District · Rural Municipality");
-    expect(snapMunicipality("त्रिवेणी", "Salyan").meta).toBe("Salyan District · Rural Municipality");
+    const tribeniBajura = snapMunicipality("त्रिवेणी", "Bajura");
+    expect(tribeniBajura.meta).toBe("Bajura");
+    expect(tribeniBajura.english).toContain("Municipality");
+    expect(snapMunicipality("त्रिवेणी", "Rolpa").meta).toBe("Rolpa");
+    expect(snapMunicipality("त्रिवेणी", "Western Rukum").meta).toBe("Western Rukum");
+    expect(snapMunicipality("त्रिवेणी", "Salyan").meta).toBe("Salyan");
 
     // Bagmati exists in Lalitpur (RM), Makwanpur (RM), and Sarlahi (M)
-    expect(snapMunicipality("बागमती", "Sarlahi").meta).toBe("Sarlahi District · Municipality");
-    expect(snapMunicipality("बागमती", "Makwanpur").meta).toBe("Makwanpur District · Rural Municipality");
+    const bagmatiSarlahi = snapMunicipality("बागमती", "Sarlahi");
+    expect(bagmatiSarlahi.english).toBe("Bagmati Municipality");
+    expect(bagmatiSarlahi.meta).toBe("Sarlahi");
+    const bagmatiMakwanpur = snapMunicipality("बागमती", "Makwanpur");
+    expect(bagmatiMakwanpur.english).toBe("Bagmati Rural Municipality");
+    expect(bagmatiMakwanpur.meta).toBe("Makwanpur");
   });
 
   it("resolves common historical VDC aliases and fuzzy OCR typos cleanly", () => {
     expect(HISTORICAL_VDC_ALIASES.length).toBeGreaterThan(30);
 
-    expect(snapMunicipality("जोरपाटी गा.वि.स.", "Kathmandu").english).toBe("Jorpati V.D.C.");
-    expect(snapMunicipality("इमाडोल गा.वि.स.", "Lalitpur").english).toBe("Imadol V.D.C.");
+    expect(snapMunicipality("जोरपाटी गा.वि.स.", "Kathmandu").english).toBe("Jorpati VDC");
+    expect(snapMunicipality("इमाडोल गा.वि.स.", "Lalitpur").english).toBe("Imadol VDC");
     expect(snapMunicipality("लेखनाथ", "Kaski").english).toBe("Lekhnath");
     expect(snapMunicipality("भैरहवा", "Rupandehi").english).toBe("Bhairahawa");
     expect(snapMunicipality("महेन्द्रनगर", "Kanchanpur").english).toBe("Mahendranagar");
@@ -94,7 +105,7 @@ describe("753-local-level gazetteer and district-scoped disambiguation", () => {
     const fuzzyRural = snapMunicipality("खडग नगरपालिका", "Saptari");
     expect(fuzzyRural.english).toBe("Khadak Municipality");
     expect(fuzzyRural.snapped).toBe(true);
-    expect(fuzzyRural.meta).toBe("Saptari District · Municipality");
+    expect(fuzzyRural.meta).toBe("Saptari");
   });
 
   it("pre-filters fuzzy matching fast enough for interactive typing", () => {

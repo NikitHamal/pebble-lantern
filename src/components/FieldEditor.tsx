@@ -70,6 +70,14 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField 
                     <span className="text-xs font-medium text-[#1B365D] truncate" title={f.label}>
                       {f.label}
                     </span>
+                    {f.badge && /mismatch/i.test(f.badge) && (
+                      <span
+                        title="Converted B.S. date differs from printed English A.D. date"
+                        className="shrink-0 px-1.5 py-0.5 rounded-full bg-[#FDE8E8] border border-[#F5B5B5] text-[10px] font-semibold text-[#9B1C1C]"
+                      >
+                        {f.badge}
+                      </span>
+                    )}
                     {f.snapped && f.rawOcr && (
                       <button
                         type="button"

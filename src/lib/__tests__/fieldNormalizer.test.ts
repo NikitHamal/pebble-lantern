@@ -67,7 +67,7 @@ describe("Shared field normalization consistency across parsing, line assignment
     const mun = withGodawari.find((f) => f.key === "municipality");
 
     expect(mun?.english).toBe("Godawari Municipality");
-    expect(mun?.badge).toBe("Kailali District · Municipality");
+    expect(mun?.badge).toBe("Kailali");
   });
 
   it("expands administrative abbreviations identically in toCleanEnglish", () => {

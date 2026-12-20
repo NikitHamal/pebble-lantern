@@ -7,8 +7,10 @@ import type { ExtractedField } from "./docParsers";
 import {
   bsToAd,
   convertNepalArea,
+  formatBsDateWithAd,
   neDigitsToAscii,
   nprToWords,
+  parseBsDate,
   snapDistrict,
   snapMunicipality,
   snapPersonName,
@@ -55,7 +57,7 @@ const CODE_KEYS = new Set([
 
 const DIGITS_ONLY_KEYS = new Set(["wardNo", "birthWardNo", "panNo"]);
 
-const OFFICE_PHRASE_PATTERN = /आन्तरिक\s*राजस्व\s*कार्यालय|करदाता\s*सेवा\s*कार्यालय|जिल्ला\s*प्रशासन\s*काया?र्?लय|मालपोत\s*कार्यालय/;
+const OFFICE_PHRASE_PATTERN = /आन्तरिक\s*राजस्व\s*कार्यालय|करदाता\s*सेवा\s*कार्यालय|जिल्ला\s*प्रशासन\s*का(?:र्?या?|या?र्?)लय|मालपोत\s*कार्यालय/;
 
 /**
  * Converts a Nepali administrative, legal, or general string into clean English
@@ -67,7 +69,7 @@ export function toCleanEnglish(val: string): string {
 }
 
 function normalizeOfficeWithPlace(val: string, districtHint?: string): { english: string; snapped: boolean } {
-  const daoMatch = val.match(/^(.*जिल्ला\s*प्रशासन\s*काया?र्?लय)\s*[,:\-·]?\s*(.*)$/);
+  const daoMatch = val.match(/^(.*जिल्ला\s*प्रशासन\s*का(?:र्?या?|या?र्?)लय)\s*[,:\-·]?\s*(.*)$/);
   if (daoMatch) {
     const place = daoMatch[2].trim();
     if (!place) return { english: "District Administration Office", snapped: false };
@@ -186,14 +188,11 @@ export function normalizeFieldValue(
   }
 
   if (DATE_KEYS.has(fieldKey)) {
-    const ad = bsToAd(val);
-    if (ad) {
-      const bsClean = neDigitsToAscii(val)
-        .replace(/[\u0900-\u097F]+/g, " ")
-        .replace(/\s+/g, " ")
-        .trim();
-      patch.english = bsClean ? `${bsClean} B.S. (${ad})` : ad;
-      patch.badge = "B.S. → A.D.";
+    const parsed = parseBsDate(val);
+    const ad = parsed ? bsToAd(val) : "";
+    if (parsed || ad) {
+      patch.english = formatBsDateWithAd(val, ad);
+      patch.badge = ad ? "B.S. → A.D." : undefined;
     } else {
       patch.english = toCleanEnglish(val);
       patch.badge = undefined;
@@ -202,7 +201,7 @@ export function normalizeFieldValue(
   }
 
   if (fieldKey === "area") {
-    const conv = convertNepalArea(val);
+    const conv = convertNepalArea(val, context?.district ? { district: context.district } : undefined);
     patch.english = conv ? `${neDigitsToAscii(val)} (${conv})` : toCleanEnglish(val);
     patch.badge = conv ? "Area Converted" : undefined;
     return { patch };
