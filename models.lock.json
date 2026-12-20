@@ -1,0 +1,23 @@
+{
+  "release": "v1.0.0-preview",
+  "assets": [
+    {
+      "name": "glyph-core.int8.onnx",
+      "url": "https://github.com/prashantchataut/ocr/releases/download/v1.0.0-preview/glyph-core.int8.onnx",
+      "bytes": 8925375,
+      "sha256": "7488f9a8e87fba364fd8a80baa20ddc9f472e35def92960dc5fe021fd40e4410"
+    },
+    {
+      "name": "charset.json",
+      "url": "https://github.com/prashantchataut/ocr/releases/download/v1.0.0-preview/charset.json",
+      "bytes": 708,
+      "sha256": "b7a681889dc183df478972db3ef1fd0ddd9730581ad741e2129b80b9ff9d1b7c"
+    },
+    {
+      "name": "det.onnx",
+      "url": "https://github.com/prashantchataut/ocr/releases/download/v1.0.0-preview/det.onnx",
+      "bytes": 2429873,
+      "sha256": "ee40e80071ba3a320d4efda75f3e22047a7d049e9bf7bcaaf9daea23fc21b935"
+    }
+  ]
+}

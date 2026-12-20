@@ -32,6 +32,7 @@ import {
   type LineResult,
 } from "./recognition";
 import { boxInsideTables, detectTables, toMarkdownTable } from "./table";
+import { checkCached, fetchCached } from "./assets";
 
 export type { LineResult };
 export type LayoutMode = "auto" | "notebook" | "line" | "scene";
@@ -87,7 +88,6 @@ type WorkerOut =
   | { type: "done"; jobId: number; lines: LineResult[]; tables: TableResult[]; plainText: string; totalMs: number; cached: boolean }
   | { type: "error"; jobId: number; message: string };
 
-const CACHE_NAME = "glyph-ocr-v1-preview-assets";
 const MODEL_FILE = "glyph-core.int8.onnx";
 const CHARSET_FILE = "charset.json";
 const DET_FILE = "det.onnx";
@@ -110,71 +110,6 @@ function configureOrt(baseUrl: string) {
   configuredOrt = true;
 }
 
-async function fetchCached(
-  url: string,
-  onProgress?: (loadedBytes: number, totalBytes: number) => void
-): Promise<{ buffer: ArrayBuffer; fromCache: boolean }> {
-  const hasCache = typeof caches !== "undefined";
-  if (hasCache) {
-    try {
-      const cache = await caches.open(CACHE_NAME);
-      const hit = await cache.match(url);
-      if (hit) {
-        return { buffer: await hit.arrayBuffer(), fromCache: true };
-      }
-    } catch {
-      // CacheStorage disabled in private mode; fall through to network
-    }
-  }
-
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Failed to fetch ${url.split("/").pop()} (${res.status})`);
-
-  const total = Number(res.headers.get("content-length") || 0);
-  let buffer: ArrayBuffer;
-
-  if (res.body && total > 0 && onProgress) {
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let loaded = 0;
-    let lastEmit = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        chunks.push(value);
-        loaded += value.byteLength;
-        const now = performance.now();
-        if (now - lastEmit > 80 || loaded >= total) {
-          lastEmit = now;
-          onProgress(loaded, total);
-        }
-      }
-    }
-    const merged = new Uint8Array(loaded);
-    let offset = 0;
-    for (const c of chunks) {
-      merged.set(c, offset);
-      offset += c.byteLength;
-    }
-    buffer = merged.buffer;
-  } else {
-    buffer = await res.arrayBuffer();
-  }
-
-  if (hasCache) {
-    try {
-      const cache = await caches.open(CACHE_NAME);
-      const contentType = url.endsWith(".json") ? "application/json" : "application/octet-stream";
-      await cache.put(url, new Response(buffer.slice(0), { headers: { "Content-Type": contentType } }));
-    } catch {
-      // Ignore quota or private-mode cache errors
-    }
-  }
-
-  return { buffer, fromCache: false };
-}
-
 async function getModel(baseUrl: string, jobId: number): Promise<LoadedModel> {
   configureOrt(baseUrl);
   if (!modelPromise) {
@@ -194,7 +129,7 @@ async function getModel(baseUrl: string, jobId: number): Promise<LoadedModel> {
         jobId,
         text: modelRes.fromCache ? "Initializing cached model…" : "Initializing WebAssembly model…",
         downloadPct: null,
-        cached: true,
+        cached: modelRes.fromCache,
       });
       const meta = JSON.parse(new TextDecoder().decode(charsetRes.buffer));
       const session = await ort.InferenceSession.create(modelRes.buffer, {
@@ -412,21 +347,6 @@ async function recognizeBox(
   };
 }
 
-async function checkCached(baseUrl: string): Promise<boolean> {
-  if (typeof caches === "undefined") return false;
-  try {
-    const cache = await caches.open(CACHE_NAME);
-    const modelsBase = new URL("models/", baseUrl).href;
-    const [m, c] = await Promise.all([
-      cache.match(modelsBase + MODEL_FILE),
-      cache.match(modelsBase + CHARSET_FILE),
-    ]);
-    return Boolean(m && c);
-  } catch {
-    return false;
-  }
-}
-
 (self as unknown as DedicatedWorkerGlobalScope).onmessage = async (ev: MessageEvent<WorkerIn>) => {
   const msg = ev.data;
 
@@ -610,6 +530,8 @@ async function checkCached(baseUrl: string): Promise<boolean> {
       docBlocks.sort((a, b) => a.y - b.y);
       const plainText = docBlocks.map((b) => b.text).join("\n\n");
 
+      const cached = await checkCached(baseUrl);
+      if (latestJobId !== jobId) return;
       post({
         type: "done",
         jobId,
@@ -617,7 +539,7 @@ async function checkCached(baseUrl: string): Promise<boolean> {
         tables: tableResults,
         plainText,
         totalMs: performance.now() - tStart,
-        cached: true,
+        cached,
       });
     } catch (err) {
       if (latestJobId !== jobId) return;

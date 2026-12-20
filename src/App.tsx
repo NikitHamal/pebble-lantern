@@ -17,6 +17,7 @@ import {
   snapPersonName,
   transliterateDeva,
 } from "./lib/nepaliGazetteer";
+import { boundedSize, isAbort } from "./lib/limits";
 import { ocrClient, type LineResult, type TableResult } from "./lib/ocrClient";
 import { ScanCanvas } from "./components/ScanCanvas";
 import { FieldEditor } from "./components/FieldEditor";
@@ -72,17 +73,23 @@ async function renderPageToCanvas(
     pageCount = pdf.numPages;
     const clampedPage = Math.max(1, Math.min(pageNumber, pageCount));
     const page = await pdf.getPage(clampedPage);
-    const vp = page.getViewport({ scale: 2.2 });
+    const base = page.getViewport({ scale: 1 });
+    const desired = boundedSize(base.width * 2.2, base.height * 2.2);
+    const vp = page.getViewport({
+      scale: Math.min(desired.width / base.width, desired.height / base.height),
+    });
     sourceCanvas = document.createElement("canvas");
-    sourceCanvas.width = vp.width;
-    sourceCanvas.height = vp.height;
-    await page.render({ canvasContext: sourceCanvas.getContext("2d")!, viewport: vp }).promise;
+    sourceCanvas.width = Math.max(1, Math.floor(vp.width));
+    sourceCanvas.height = Math.max(1, Math.floor(vp.height));
+    const ctx = sourceCanvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) throw new Error("Unable to render this PDF page.");
+    await page.render({ canvasContext: ctx, viewport: vp, background: "white" }).promise;
   } else {
     const bmp = await createImageBitmap(file);
-    const scale = Math.min(1, 2200 / Math.max(bmp.width, bmp.height));
+    const desired = boundedSize(bmp.width, bmp.height);
     sourceCanvas = document.createElement("canvas");
-    sourceCanvas.width = Math.round(bmp.width * scale);
-    sourceCanvas.height = Math.round(bmp.height * scale);
+    sourceCanvas.width = desired.width;
+    sourceCanvas.height = desired.height;
     sourceCanvas.getContext("2d")!.drawImage(bmp, 0, 0, sourceCanvas.width, sourceCanvas.height);
     bmp.close();
   }
@@ -140,6 +147,9 @@ export default function App() {
   const [copiedCode, setCopiedCode] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const scanAbortRef = useRef<AbortController | null>(null);
+  const scanTokenRef = useRef(0);
+  const activeDocScanRef = useRef(new Map<string, number>());
   const activeDoc = packet.find((d) => d.id === activeId) || packet[0] || null;
   const activePageCache = activeDoc ? activeDoc.pages[activeDoc.currentPage] ?? null : null;
 
@@ -168,6 +178,12 @@ export default function App() {
 
   const scanPage = useCallback(
     async (docId: string, file: File, pageNum: number, boost: boolean, forcedType?: DocType) => {
+      scanAbortRef.current?.abort();
+      const controller = new AbortController();
+      scanAbortRef.current = controller;
+      const token = ++scanTokenRef.current;
+      activeDocScanRef.current.set(docId, token);
+
       updateDoc(docId, (d) => ({
         ...d,
         currentPage: pageNum,
@@ -179,6 +195,7 @@ export default function App() {
 
       try {
         const { canvas, url, w, h, pageCount } = await renderPageToCanvas(file, pageNum);
+        controller.signal.throwIfAborted();
         updateDoc(docId, (d) => ({
           ...d,
           pageCount,
@@ -188,50 +205,50 @@ export default function App() {
           statusText: "Recognizing text…",
         }));
 
-        await new Promise<void>((resolve, reject) => {
-          const streamed: LineResult[] = [];
-          const streamedTables: TableResult[] = [];
-          ocrClient.run(
-            canvas,
-            "auto",
-            {
-              onStatus: (text) => updateDoc(docId, (d) => ({ ...d, statusText: text })),
-              onLine: (line) => {
-                streamed.push(line);
-                updateDoc(docId, (d) => ({ ...d, liveLines: [...streamed] }));
-              },
-              onTable: (table) => {
-                streamedTables.push(table);
-                updateDoc(docId, (d) => ({ ...d, liveTables: [...streamedTables] }));
-              },
-              onDone: (finalLines, finalTables, plainText, totalMs) => {
-                const parsed = parseDocument(finalLines, forcedType, finalTables);
-                const pageData: PageCache = {
-                  imageUrl: url,
-                  imageSize: { w, h },
-                  lines: finalLines,
-                  tables: finalTables,
-                  plainText: plainText || finalLines.map((l) => l.text).join("\n"),
-                  docType: parsed.docType,
-                  fields: parsed.fields,
-                  snappedCount: parsed.snappedCount,
-                  avgConfidence: parsed.avgConfidence,
-                  elapsedMs: totalMs,
-                };
-                updateDoc(docId, (d) => ({
-                  ...d,
-                  pages: { ...d.pages, [pageNum]: pageData },
-                  scanningPage: null,
-                  statusText: `${finalLines.length} lines${finalTables.length ? ` · ${finalTables.length} ${finalTables.length === 1 ? "table" : "tables"}` : ""} · ${(totalMs / 1000).toFixed(1)}s`,
-                }));
-                resolve();
-              },
-              onError: (msg) => reject(new Error(msg)),
-            },
-            { denoise: boost, suppressRed: false, deskew: true }
-          );
+        const streamed: LineResult[] = [];
+        const streamedTables: TableResult[] = [];
+        const result = await ocrClient.run(canvas, "auto", {
+          signal: controller.signal,
+          onStatus: (text) => updateDoc(docId, (d) => ({ ...d, statusText: text })),
+          onLine: (line) => {
+            streamed.push(line);
+            updateDoc(docId, (d) => ({ ...d, liveLines: [...streamed] }));
+          },
+          onTable: (table) => {
+            streamedTables.push(table);
+            updateDoc(docId, (d) => ({ ...d, liveTables: [...streamedTables] }));
+          },
+          denoise: boost,
+          suppressRed: false,
+          deskew: true,
         });
+
+        const parsed = parseDocument(result.lines, forcedType, result.tables);
+        const pageData: PageCache = {
+          imageUrl: url,
+          imageSize: { w, h },
+          lines: result.lines,
+          tables: result.tables,
+          plainText: result.plainText || result.lines.map((l) => l.text).join("\n"),
+          docType: parsed.docType,
+          fields: parsed.fields,
+          snappedCount: parsed.snappedCount,
+          avgConfidence: parsed.avgConfidence,
+          elapsedMs: result.totalMs,
+        };
+        updateDoc(docId, (d) => ({
+          ...d,
+          pages: { ...d.pages, [pageNum]: pageData },
+          scanningPage: null,
+          statusText: `${result.lines.length} lines${result.tables.length ? ` · ${result.tables.length} ${result.tables.length === 1 ? "table" : "tables"}` : ""} · ${(result.totalMs / 1000).toFixed(1)}s`,
+        }));
       } catch (err: unknown) {
+        if (isAbort(err)) {
+          if (activeDocScanRef.current.get(docId) === token) {
+            updateDoc(docId, (d) => ({ ...d, scanningPage: null }));
+          }
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         updateDoc(docId, (d) => ({ ...d, scanningPage: null, statusText: msg }));
       }
