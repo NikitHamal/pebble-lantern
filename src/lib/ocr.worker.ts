@@ -21,11 +21,13 @@ import {
   unrotateBox,
   type Box,
 } from "./detect";
+import { orderRegions } from "./layout";
 import {
   keepLine,
   makeGroups,
   REVIEW_CONFIDENCE_THRESHOLD,
   scriptDecode,
+  selectRetryResult,
   stitchWideSegments,
   summarizePath,
   type Groups,
@@ -421,13 +423,11 @@ async function recognizeBox(
     const py1 = Math.min(H, Math.round(y + h + py));
     const paddedBox: Box = [px0, py0, Math.max(0, px1 - px0), Math.max(0, py1 - py0)];
     const r2 = await runCrop(x - px, y - py, w + 2 * px, h + 2 * py);
-    r2.ms += r1.ms;
-    if (r2.text.trim() && (!r1.text.trim() || r2.score > r1.score)) {
-      r = r2;
+    const chosen = selectRetryResult({ ...r1, usedPadTta: false }, { ...r2, usedPadTta: true });
+    r = chosen;
+    usedPadTta = chosen.usedPadTta;
+    if (usedPadTta) {
       recognitionBox = paddedBox;
-      usedPadTta = true;
-    } else {
-      r = { ...r1, ms: r2.ms };
     }
   }
   return {
@@ -510,7 +510,7 @@ async function checkCached(baseUrl: string): Promise<boolean> {
       const results: LineResult[] = [];
       const droppedLines: LineResult[] = [];
       const tableResults: TableResult[] = [];
-      const docBlocks: { y: number; text: string }[] = [];
+      const docBlocks: { box: Box; text: string }[] = [];
 
       const mapLine = (rawLine: LineResult): LineResult => ({
         ...rawLine,
@@ -524,7 +524,7 @@ async function checkCached(baseUrl: string): Promise<boolean> {
         if (latestJobId !== jobId) return;
         if (keepLine(line)) {
           results.push(line);
-          docBlocks.push({ y: 0, text: line.text });
+          docBlocks.push({ box: line.box, text: line.text });
           post({ type: "line", jobId, line });
         } else {
           droppedLines.push(line);
@@ -584,7 +584,7 @@ async function checkCached(baseUrl: string): Promise<boolean> {
           const line = mapLine(rawLine);
           if (keepLine(rawLine)) {
             results.push(line);
-            docBlocks.push({ y: rawLine.box[1], text: line.text });
+            docBlocks.push({ box: rawLine.box, text: line.text });
             post({ type: "line", jobId, line });
           } else {
             droppedLines.push(line);
@@ -644,20 +644,22 @@ async function checkCached(baseUrl: string): Promise<boolean> {
             markdown,
           };
           tableResults.push(tRes);
-          docBlocks.push({ y: tbl.box[1], text: markdown });
+          docBlocks.push({ box: tbl.box, text: markdown });
           post({ type: "table", jobId, table: tRes });
         }
       }
 
       if (latestJobId !== jobId) return;
-      // Sort final document output in top-to-bottom reading order
-      docBlocks.sort((a, b) => a.y - b.y);
-      const plainText = docBlocks.map((b) => b.text).join("\n\n");
+      // Sort final document output in column-aware XY-cut reading order
+      const orderedLines = orderRegions(results);
+      const plainText = orderRegions(docBlocks)
+        .map((b) => b.text)
+        .join("\n\n");
 
       post({
         type: "done",
         jobId,
-        lines: results,
+        lines: orderedLines,
         droppedLines,
         tables: tableResults,
         plainText,
