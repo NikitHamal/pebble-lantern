@@ -513,12 +513,18 @@ export function boxInsideTables(box: Box, tables: DetectedTable[]): boolean {
   return false;
 }
 
+/** Escapes pipe characters and collapses newlines for safe GFM table cells. */
+export function escapeMarkdownCell(s: string): string {
+  return s.replace(/\|/g, "\\|").replace(/[\r\n]+/g, " ").trim();
+}
+
 /** Formats a 2D string grid into a clean GitHub-Flavored Markdown table. */
 export function toMarkdownTable(grid: string[][]): string {
   if (!grid.length) return "";
   const cols = Math.max(...grid.map((r) => r.length));
-  const esc = (s: string) => s.replace(/\|/g, "\\|").replace(/\n+/g, " ").trim();
-  const norm = grid.map((r) => Array.from({ length: cols }, (_, i) => esc(r[i] ?? "")));
+  if (cols <= 0) return "";
+  const norm = grid.map((r) => Array.from({ length: cols }, (_, i) => escapeMarkdownCell(r[i] ?? "")));
+  if (norm.every((r) => r.every((c) => !c))) return "";
   const header = `| ${norm[0].join(" | ")} |`;
   const sep = `| ${Array(cols).fill("---").join(" | ")} |`;
   const body = norm.slice(1).map((r) => `| ${r.join(" | ")} |`);
