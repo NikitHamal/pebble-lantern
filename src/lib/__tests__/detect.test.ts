@@ -195,6 +195,18 @@ describe("multi-column mergeRows & XY-cut readingOrder", () => {
     expect(mergeRows([label, value], 2.2)).toHaveLength(1);
   });
 
+  it("prevents merging boxes with mismatched heights (ratio > 1.8) on the same horizontal band", () => {
+    const heading: Box = [20, 90, 120, 40]; // h = 40
+    const field: Box = [150, 101, 100, 18]; // h = 18 -> ratio = 40/18 = 2.22 > 1.8, gap = 10px
+    expect(mergeRows([heading, field], 0.8)).toHaveLength(2);
+    expect(mergeRows([heading, field], 2.2)).toHaveLength(2);
+
+    // Similar heights (ratio = 28/20 = 1.4 <= 1.8) still merge when within gapH
+    const similarA: Box = [20, 96, 120, 28];
+    const similarB: Box = [150, 100, 100, 20];
+    expect(mergeRows([similarA, similarB], 0.8)).toHaveLength(1);
+  });
+
   it("orders full-width header first, then reads multi-row two-column regions column-by-column", () => {
     const header: Box = [20, 10, 460, 22];
     const left1: Box = [20, 60, 150, 20];
