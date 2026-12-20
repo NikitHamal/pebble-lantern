@@ -45,6 +45,74 @@ export interface ExportJsonPayload {
   }>;
 }
 
+export type ExportScope = "all" | "current";
+
+export interface ExportPageData {
+  page: number;
+  documentType: DocType;
+  fields: ExtractedField[];
+  tables: TableResult[];
+  lines: LineResult[];
+  plainText?: string;
+  translationProvider?: string;
+  translatedText?: string;
+}
+
+export interface MultiPageExportInput {
+  file: string | null;
+  pageCount: number;
+  pages: ExportPageData[];
+  translationProvider?: string;
+}
+
+export interface MultiPageExportPayload {
+  file: string | null;
+  pageCount: number;
+  scannedPages: number;
+  documentType: DocType;
+  translationProvider?: string;
+  pages: ExportJsonPayload[];
+}
+
+function buildPageMarkdownSections(
+  page: ExportPageData,
+  headingLevel: "##" | "###"
+): string[] {
+  const filled = page.fields.filter((f) => f.english.trim() || f.nepali.trim());
+  const tableRows = filled
+    .map((f) => {
+      const label = escapeMarkdownCell(f.label);
+      const nepali = escapeMarkdownCell(f.nepali) || "—";
+      const english = escapeMarkdownCell(f.english) || "—";
+      return `| ${label} | ${nepali} | ${english} |`;
+    })
+    .join("\n");
+  const rawLines = page.lines
+    .filter((l) => !l.isTableCell)
+    .map((l) => `- ${l.text}${l.review ? " _(review)_" : ""}`)
+    .join("\n");
+
+  const sections: string[] = [
+    "| Field | Nepali | English |",
+    "| :--- | :--- | :--- |",
+    tableRows || "| — | — | — |",
+  ];
+
+  if (page.translatedText?.trim()) {
+    sections.push("", `${headingLevel} Translated Text`, "", page.translatedText.trim());
+  }
+
+  const renderedTables = page.tables
+    .map((t) => (t.markdown && t.markdown.trim() ? t.markdown.trim() : toMarkdownTable(t.grid)))
+    .filter(Boolean);
+  if (renderedTables.length > 0) {
+    sections.push("", `${headingLevel} Detected Tables`, "", renderedTables.join("\n\n"));
+  }
+
+  sections.push("", `${headingLevel} Raw OCR Lines`, rawLines || "_No text detected._");
+  return sections;
+}
+
 /** Formats extracted fields, translated text, detected tables, and raw OCR lines into clean GitHub-Flavored Markdown. */
 export function buildMarkdown(
   docName: string,
@@ -55,41 +123,91 @@ export function buildMarkdown(
   tables: TableResult[] = [],
   translatedText = ""
 ): string {
-  const filled = fields.filter((f) => f.english.trim() || f.nepali.trim());
-  const tableRows = filled
-    .map((f) => {
-      const label = escapeMarkdownCell(f.label);
-      const nepali = escapeMarkdownCell(f.nepali) || "—";
-      const english = escapeMarkdownCell(f.english) || "—";
-      return `| ${label} | ${nepali} | ${english} |`;
-    })
-    .join("\n");
-  const rawLines = lines
-    .filter((l) => !l.isTableCell)
-    .map((l) => `- ${l.text}${l.review ? " _(review)_" : ""}`)
-    .join("\n");
-
   const sections: string[] = [
     `# ${DOC_META[docType].title} — ${docName} (Page ${pageNum})`,
     "",
-    "| Field | Nepali | English |",
-    "| :--- | :--- | :--- |",
-    tableRows || "| — | — | — |",
+    ...buildPageMarkdownSections(
+      {
+        page: pageNum,
+        documentType: docType,
+        fields,
+        lines,
+        tables,
+        translatedText,
+      },
+      "##"
+    ),
   ];
-
-  if (translatedText.trim()) {
-    sections.push("", "## Translated Text", "", translatedText.trim());
-  }
-
-  const renderedTables = tables
-    .map((t) => (t.markdown && t.markdown.trim() ? t.markdown.trim() : toMarkdownTable(t.grid)))
-    .filter(Boolean);
-  if (renderedTables.length > 0) {
-    sections.push("", "## Detected Tables", "", renderedTables.join("\n\n"));
-  }
-
-  sections.push("", "## Raw OCR Lines", rawLines || "_No text detected._");
   return sections.join("\n");
+}
+
+/** Formats multiple scanned pages into a single ordered plain-text or translated-text document. */
+export function buildMultiPageText(
+  pages: readonly ExportPageData[],
+  mode: "translated" | "raw" = "translated"
+): string {
+  if (pages.length === 0) return "";
+  const sorted = [...pages].sort((a, b) => a.page - b.page);
+  const pageText = (p: ExportPageData): string => {
+    const raw = (p.plainText ?? "").trim() || p.lines.map((l) => l.text).join("\n").trim();
+    if (mode === "translated" && p.translatedText?.trim()) {
+      return p.translatedText.trim();
+    }
+    return raw;
+  };
+
+  if (sorted.length === 1) {
+    return pageText(sorted[0]);
+  }
+
+  return sorted
+    .map((p) => {
+      const body = pageText(p);
+      return `=== Page ${p.page} ===\n${body || "(No text detected)"}`;
+    })
+    .join("\n\n");
+}
+
+/** Formats multiple scanned pages into one ordered GitHub-Flavored Markdown document. */
+export function buildMultiPageMarkdown(
+  docName: string,
+  pageCount: number,
+  pages: readonly ExportPageData[]
+): string {
+  if (pages.length === 0) return "";
+  const sorted = [...pages].sort((a, b) => a.page - b.page);
+  if (sorted.length === 1 && pageCount <= 1) {
+    const p = sorted[0];
+    return buildMarkdown(
+      docName,
+      p.page,
+      p.documentType,
+      p.fields,
+      p.lines,
+      p.tables,
+      p.translatedText ?? ""
+    );
+  }
+
+  const primaryDocType = sorted[0].documentType;
+  const pageSummary =
+    sorted.length === pageCount
+      ? `${pageCount} pages`
+      : `${sorted.length} of ${pageCount} pages`;
+
+  const blocks = sorted.map((p) =>
+    [
+      `## Page ${p.page} — ${DOC_META[p.documentType].title}`,
+      "",
+      ...buildPageMarkdownSections(p, "###"),
+    ].join("\n")
+  );
+
+  return [
+    `# ${DOC_META[primaryDocType].title} — ${docName} (${pageSummary})`,
+    "",
+    blocks.join("\n\n---\n\n"),
+  ].join("\n");
 }
 
 /** Builds the structured JSON export payload for an OCR page. */
@@ -130,9 +248,55 @@ export function buildExportPayload(input: ExportJsonInput): ExportJsonPayload {
   };
 }
 
+/** Builds a document-level JSON export payload containing an ordered `pages` array. */
+export function buildMultiPageExportPayload(
+  input: MultiPageExportInput
+): MultiPageExportPayload {
+  const sorted = [...input.pages].sort((a, b) => a.page - b.page);
+  const primaryDocType: DocType = sorted[0]?.documentType ?? "citizenship";
+  return {
+    file: input.file,
+    pageCount: input.pageCount,
+    scannedPages: sorted.length,
+    documentType: primaryDocType,
+    ...(input.translationProvider !== undefined
+      ? { translationProvider: input.translationProvider }
+      : {}),
+    pages: sorted.map((p) =>
+      buildExportPayload({
+        file: input.file,
+        page: p.page,
+        pageCount: input.pageCount,
+        documentType: p.documentType,
+        fields: p.fields,
+        tables: p.tables,
+        lines: p.lines,
+        translationProvider: p.translationProvider ?? input.translationProvider,
+        translatedText: p.translatedText,
+      })
+    ),
+  };
+}
+
 /** Serializes an OCR page export payload as pretty-printed JSON. */
 export function buildExportJson(input: ExportJsonInput): string {
   return JSON.stringify(buildExportPayload(input), null, 2);
+}
+
+/** Serializes a multi-page OCR export payload as pretty-printed JSON. */
+export function buildMultiPageExportJson(input: MultiPageExportInput): string {
+  return JSON.stringify(buildMultiPageExportPayload(input), null, 2);
+}
+
+/** Returns `${baseName}.${ext}` for full-document downloads and `${baseName}-p${currentPage}.${ext}` for single-page downloads. */
+export function buildExportFilename(
+  docName: string | null | undefined,
+  ext: string,
+  scope: ExportScope,
+  currentPage: number
+): string {
+  const baseName = (docName || "ocr").replace(/\.[^.]+$/, "");
+  return scope === "all" ? `${baseName}.${ext}` : `${baseName}-p${currentPage}.${ext}`;
 }
 
 /** Backwards-compatible alias for buildExportJson. */

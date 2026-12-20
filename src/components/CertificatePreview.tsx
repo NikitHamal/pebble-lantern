@@ -1,10 +1,26 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { Check, Copy, Download, Printer } from "lucide-react";
 import { DOC_META, type DocType, type ExtractedField } from "../lib/docParsers";
+import { buildExportFilename, type ExportScope } from "../lib/export";
+import {
+  mergePageFields,
+  resolveDocumentType,
+  type CertificatePageInput,
+} from "../lib/fieldMerge";
+
+export { mergePageFields, resolveDocumentType, type CertificatePageInput };
 
 interface CertificatePreviewProps {
   docType: DocType;
   fields: ExtractedField[];
+  pages?: CertificatePageInput[];
+  pageCount?: number;
+  currentPage?: number;
+  docName?: string;
+  exportScope?: ExportScope;
+  hasUnscannedPages?: boolean;
+  isPreparingExport?: boolean;
+  onPrepareAllPages?: () => Promise<CertificatePageInput[] | null>;
 }
 
 export function escapeHtml(value: string): string {
@@ -184,12 +200,138 @@ export function buildCertificateDocHtml(docType: DocType, fields: ExtractedField
           </body></html>`;
 }
 
-export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType, fields }) => {
-  const [copied, setCopied] = useState(false);
+function buildGenericPageTableHtml(docType: DocType, fields: ExtractedField[]): string {
   const meta = DOC_META[docType];
+  return `<div style="text-align:center;border-bottom:2px solid #000;padding-bottom:10px;margin-bottom:14px;">
+              <div style="font-weight:bold;font-size:12pt;">${escapeHtml(meta.headerTop)}</div>
+              <div style="font-size:10.5pt;">${escapeHtml(meta.headerSub)}</div>
+              <div style="font-weight:bold;font-size:13pt;text-decoration:underline;margin-top:6px;">${escapeHtml(meta.certTitle)}</div>
+            </div>
+            <table style="width:100%;border-collapse:collapse;font-size:10.5pt;">
+              ${fields
+                .filter((f) => f.english.trim())
+                .map(
+                  (f) =>
+                    `<tr><td style="padding:6px 10px;border:1px solid #000;font-weight:bold;width:40%;">${escapeHtml(f.label)}</td><td style="padding:6px 10px;border:1px solid #000;">${escapeHtml(f.english)}</td></tr>`
+                )
+                .join("")}
+            </table>`;
+}
+
+export function buildMultiPageCertificateDocHtml(
+  pages: readonly CertificatePageInput[],
+  fallbackDocType: DocType,
+  fallbackFields: ExtractedField[],
+  scope: ExportScope = "all"
+): string {
+  if (scope === "current" || pages.length <= 1) {
+    const single = pages[0];
+    return buildCertificateDocHtml(
+      single?.docType ?? fallbackDocType,
+      single?.fields ?? fallbackFields
+    );
+  }
+
+  const sorted = [...pages].sort((a, b) => a.page - b.page);
+  const resolvedType = resolveDocumentType(sorted, fallbackDocType);
+
+  if (resolvedType === "citizenship") {
+    const mergedFields = mergePageFields(sorted);
+    return buildCertificateDocHtml("citizenship", mergedFields);
+  }
+
+  const primaryMeta = DOC_META[resolvedType];
+  const totalPages = sorted.length;
+  const sections = sorted
+    .map((pg, idx) => {
+      const divider =
+        idx > 0
+          ? `<div style="page-break-before:always;border-top:1px dashed #666;margin:24px 0 18px;padding-top:14px;"></div>`
+          : "";
+      const pageLabel = `<div style="font-size:9.5pt;font-weight:bold;text-align:right;color:#444;margin-bottom:8px;">${escapeHtml(`Page ${pg.page} of ${totalPages}`)}</div>`;
+      return `${divider}${pageLabel}${buildGenericPageTableHtml(pg.docType, pg.fields)}`;
+    })
+    .join("");
+
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(primaryMeta.certTitle)}</title></head>
+          <body style="font-family:'Times New Roman',Georgia,serif;max-width:720px;margin:28px auto;color:#000;font-size:11pt;line-height:1.45;">
+            ${sections}
+          </body></html>`;
+}
+
+export function buildCertificatePlainText(
+  docType: DocType,
+  fields: ExtractedField[],
+  pages?: readonly CertificatePageInput[],
+  scope: ExportScope = "all"
+): string {
+  const formatSingle = (dt: DocType, fls: ExtractedField[]) => {
+    const meta = DOC_META[dt];
+    return [
+      meta.headerTop,
+      meta.headerSub,
+      meta.certTitle,
+      "",
+      ...fls.filter((f) => f.english.trim()).map((f) => `${f.label}: ${f.english}`),
+    ].join("\n");
+  };
+
+  if (scope === "current" || !pages || pages.length <= 1) {
+    return formatSingle(docType, fields);
+  }
+
+  const sorted = [...pages].sort((a, b) => a.page - b.page);
+  const resolvedType = resolveDocumentType(sorted, docType);
+
+  if (resolvedType === "citizenship") {
+    return formatSingle("citizenship", mergePageFields(sorted));
+  }
+
+  return sorted
+    .map((pg) => `--- Page ${pg.page} of ${sorted.length} ---\n${formatSingle(pg.docType, pg.fields)}`)
+    .join("\n\n");
+}
+
+export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
+  docType,
+  fields,
+  pages,
+  pageCount = 1,
+  currentPage = 1,
+  docName,
+  exportScope = "all",
+  hasUnscannedPages = false,
+  isPreparingExport = false,
+  onPrepareAllPages,
+}) => {
+  const [copied, setCopied] = useState(false);
+
+  const sortedPages = useMemo(
+    () => (pages ? [...pages].sort((a, b) => a.page - b.page) : []),
+    [pages]
+  );
+
+  const isAllPagesActive = exportScope === "all" && pageCount > 1;
+  const resolvedDocType = isAllPagesActive
+    ? resolveDocumentType(sortedPages, docType)
+    : docType;
+
+  const isMultiPageCitizenship =
+    isAllPagesActive && resolvedDocType === "citizenship" && sortedPages.length > 1;
+  const isMultiPageGeneric =
+    isAllPagesActive && resolvedDocType !== "citizenship" && sortedPages.length > 1;
+
+  const effectiveFields = useMemo(() => {
+    if (isMultiPageCitizenship) {
+      return mergePageFields(sortedPages);
+    }
+    return fields;
+  }, [fields, isMultiPageCitizenship, sortedPages]);
+
+  const meta = DOC_META[resolvedDocType];
 
   const getVal = (key: string, fallback = "") =>
-    fields.find((f) => f.key === key)?.english?.trim() || fallback;
+    effectiveFields.find((f) => f.key === key)?.english?.trim() || fallback;
 
   const { bs: dobBsParts, ad: dobAdParts } = splitDualDateParts(getVal("dateOfBirth"));
   const permAddr = [
@@ -200,62 +342,111 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
   ]
     .filter(Boolean)
     .join(", ");
-  const buildPlainText = () =>
-    [
-      meta.headerTop,
-      meta.headerSub,
-      meta.certTitle,
-      "",
-      ...fields.filter((f) => f.english.trim()).map((f) => `${f.label}: ${f.english}`),
-    ].join("\n");
 
-  const handleCopy = async () => {
-    await navigator.clipboard.writeText(buildPlainText());
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1400);
+  const resolvePagesForExport = async (): Promise<CertificatePageInput[] | null> => {
+    if (isAllPagesActive && hasUnscannedPages && onPrepareAllPages) {
+      return await onPrepareAllPages();
+    }
+    return sortedPages;
   };
 
-  const handleDownloadDoc = () => {
-    const html = buildCertificateDocHtml(docType, fields);
+  const handleCopy = async () => {
+    const readyPages = await resolvePagesForExport();
+    if (readyPages === null) return;
+    const text = buildCertificatePlainText(
+      docType,
+      fields,
+      readyPages.length > 0 ? readyPages : undefined,
+      isAllPagesActive ? "all" : "current"
+    );
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1400);
+    } catch {
+      // Clipboard write may be blocked if user gesture expired after a long batch scan.
+    }
+  };
+
+  const handleDownloadDoc = async () => {
+    const readyPages = await resolvePagesForExport();
+    if (readyPages === null) return;
+    const html = buildMultiPageCertificateDocHtml(
+      readyPages,
+      docType,
+      fields,
+      isAllPagesActive ? "all" : "current"
+    );
 
     const blob = new Blob([html], { type: "application/msword" });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = `${docType}-translation.doc`;
+    a.href = url;
+    a.download = docName
+      ? buildExportFilename(docName, "doc", isAllPagesActive ? "all" : "current", currentPage)
+      : `${resolvedDocType}-translation.doc`;
     a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handlePrint = async () => {
+    const readyPages = await resolvePagesForExport();
+    if (readyPages === null) return;
+    if (isAllPagesActive && hasUnscannedPages) {
+      await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+    }
+    window.print();
   };
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
-      <div className="no-print px-3 py-2 bg-[#EBE5DC] border-b border-[#DFD8CC] flex items-center justify-end gap-1.5">
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="m3-flat inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-xs font-medium text-[#1B365D] hover:bg-white cursor-pointer"
-        >
-          {copied ? <Check className="w-3.5 h-3.5 text-[#146C43]" /> : <Copy className="w-3.5 h-3.5" />}
-          <span>{copied ? "Copied" : "Copy"}</span>
-        </button>
-        <button
-          type="button"
-          onClick={handleDownloadDoc}
-          className="m3-flat inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[#DCE5F2] text-xs font-semibold text-[#1B365D] hover:bg-[#CBD8EC] cursor-pointer"
-        >
-          <Download className="w-3.5 h-3.5" />
-          <span>Word .doc</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => window.print()}
-          className="m3-flat inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[#1B365D] text-xs font-semibold text-white hover:bg-[#142847] cursor-pointer"
-        >
-          <Printer className="w-3.5 h-3.5" />
-          <span>Print / PDF</span>
-        </button>
+      <div className="no-print px-3 py-2 bg-[#EBE5DC] border-b border-[#DFD8CC] flex flex-wrap items-center justify-between gap-1.5">
+        <div className="text-[11px] font-medium text-[#4E5563]">
+          {isMultiPageCitizenship && (
+            <span>Merged from {sortedPages.length} pages</span>
+          )}
+          {isMultiPageGeneric && (
+            <span>Showing {sortedPages.length} of {pageCount} pages</span>
+          )}
+          {isAllPagesActive && hasUnscannedPages && (
+            <span className={isMultiPageCitizenship || isMultiPageGeneric ? "ml-2 text-[#7A2311]" : "text-[#7A2311]"}>
+              Export scans remaining pages
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={isPreparingExport}
+            onClick={handleCopy}
+            className="m3-flat inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-xs font-medium text-[#1B365D] hover:bg-white disabled:opacity-45 cursor-pointer"
+          >
+            {copied ? <Check className="w-3.5 h-3.5 text-[#146C43]" /> : <Copy className="w-3.5 h-3.5" />}
+            <span>{copied ? "Copied" : "Copy"}</span>
+          </button>
+          <button
+            type="button"
+            disabled={isPreparingExport}
+            onClick={handleDownloadDoc}
+            className="m3-flat inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[#DCE5F2] text-xs font-semibold text-[#1B365D] hover:bg-[#CBD8EC] disabled:opacity-45 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Word .doc</span>
+          </button>
+          <button
+            type="button"
+            disabled={isPreparingExport}
+            onClick={handlePrint}
+            className="m3-flat inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[#1B365D] text-xs font-semibold text-white hover:bg-[#142847] disabled:opacity-45 cursor-pointer"
+          >
+            <Printer className="w-3.5 h-3.5" />
+            <span>Print / PDF</span>
+          </button>
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto p-3 sm:p-4 bg-[#FAF8F5]">
-        {docType === "citizenship" ? (
+        {resolvedDocType === "citizenship" ? (
           <div className="print-only-sheet font-cert mx-auto max-w-[680px] bg-white border border-[#DFD8CC] p-6 sm:p-8 text-[#000] text-[13px] leading-[1.48]">
             {/* Official Header with Circular Coat of Arms Seal */}
             <div className="flex items-center justify-between mb-4">
@@ -448,19 +639,59 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
               Office nearby you.
             </div>
           </div>
+        ) : isMultiPageGeneric ? (
+          <div className="space-y-4">
+            {sortedPages.map((pg, idx) => {
+              const pageMeta = DOC_META[pg.docType];
+              return (
+                <div
+                  key={pg.page}
+                  className={`print-only-sheet font-cert mx-auto max-w-[680px] bg-white border border-[#DFD8CC] p-6 text-[#000] text-[13px] ${
+                    idx > 0 ? "print-page-break" : ""
+                  }`}
+                >
+                  <div className="text-right text-[11px] font-semibold text-[#4E5563] mb-2">
+                    Page {pg.page} of {sortedPages.length}
+                  </div>
+                  <div className="text-center border-b-2 border-black pb-3 mb-4">
+                    <div className="font-bold text-[15px]">{pageMeta.headerTop}</div>
+                    <div className="text-[13px]">{pageMeta.headerSub}</div>
+                    {pg.docType === "tax_clearance" && (
+                      <div className="italic text-[11.5px]">(Related to Rule 26 of the Income Tax Rules, 2002)</div>
+                    )}
+                    <div className="font-bold text-[15px] underline mt-1.5">{pageMeta.certTitle}</div>
+                  </div>
+                  <table className="w-full border-collapse border border-black text-[12.5px]">
+                    <tbody>
+                      {pg.fields
+                        .filter((f) => f.english.trim() || f.nepali.trim())
+                        .map((f) => (
+                          <tr key={f.key}>
+                            <td className="py-1.5 px-2.5 border border-black font-bold w-[40%] align-top">
+                              {f.label}
+                            </td>
+                            <td className="py-1.5 px-2.5 border border-black align-top">{f.english || "—"}</td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })}
+          </div>
         ) : (
           <div className="print-only-sheet font-cert mx-auto max-w-[680px] bg-white border border-[#DFD8CC] p-6 text-[#000] text-[13px]">
             <div className="text-center border-b-2 border-black pb-3 mb-4">
               <div className="font-bold text-[15px]">{meta.headerTop}</div>
               <div className="text-[13px]">{meta.headerSub}</div>
-              {docType === "tax_clearance" && (
+              {resolvedDocType === "tax_clearance" && (
                 <div className="italic text-[11.5px]">(Related to Rule 26 of the Income Tax Rules, 2002)</div>
               )}
               <div className="font-bold text-[15px] underline mt-1.5">{meta.certTitle}</div>
             </div>
             <table className="w-full border-collapse border border-black text-[12.5px]">
               <tbody>
-                {fields
+                {effectiveFields
                   .filter((f) => f.english.trim() || f.nepali.trim())
                   .map((f) => (
                     <tr key={f.key}>
