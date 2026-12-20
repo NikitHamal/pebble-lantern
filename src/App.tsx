@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, FileText, Plus, Trash2 } from "lucide-react";
 import {
+  buildJsonExport,
   buildMarkdown,
   DOC_META,
   parseDocument,
@@ -348,33 +349,15 @@ export default function App() {
     activeLines,
     activeTables
   );
-  const jsonOut = JSON.stringify(
-    {
-      file: activeDoc?.name || null,
-      page: activeDoc?.currentPage || 1,
-      pageCount: activeDoc?.pageCount || 1,
-      documentType: activeDocType,
-      fields: Object.fromEntries(
-        activeFields.map((f) => [f.key, { nepali: f.nepali, english: f.english }])
-      ),
-      tables: activeTables.map((t) => ({
-        box: t.box,
-        rows: t.rows,
-        cols: t.cols,
-        grid: t.grid,
-        cells: t.cells,
-        markdown: t.markdown,
-      })),
-      lines: activeLines.map((l) => ({
-        text: l.text,
-        confidence: +l.confidence.toFixed(3),
-        box: l.box,
-        ...(l.review ? { review: true } : {}),
-      })),
-    },
-    null,
-    2
-  );
+  const jsonOut = buildJsonExport({
+    file: activeDoc?.name || null,
+    page: activeDoc?.currentPage || 1,
+    pageCount: activeDoc?.pageCount || 1,
+    documentType: activeDocType,
+    fields: activeFields,
+    tables: activeTables,
+    lines: activeLines,
+  });
 
   const activeRawContent = tab === "text" ? rawTextOut : tab === "markdown" ? markdownOut : jsonOut;
 
