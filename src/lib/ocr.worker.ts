@@ -28,6 +28,7 @@ import { orderRegions } from "./layout";
 import {
   BATCH_MAX_SIZE,
   BATCH_MAX_WIDTH_RATIO,
+  computeRetryCrop,
   decodeAndSummarize,
   groupWidthBuckets,
   keepLine,
@@ -37,7 +38,9 @@ import {
   selectRetryResult,
   shouldRetryPadded,
   stitchWideSegments,
+  UNPADDED_CROP,
   validTimesteps,
+  type CropPadding,
   type Groups,
   type LineResult,
 } from "./recognition";
@@ -483,14 +486,56 @@ function rgbaToDbTensor(rgba: Uint8ClampedArray, W: number, H: number, nw: numbe
   return out;
 }
 
+export function grayToDbTensor(gray: ArrayLike<number>, W: number, H: number, nw: number, nh: number): Float32Array {
+  const out = new Float32Array(3 * nh * nw);
+  const sx = W / nw;
+  const sy = H / nh;
+  const plane = nh * nw;
+  for (let y = 0; y < nh; y++) {
+    const fy = Math.min(H - 1, Math.max(0, (y + 0.5) * sy - 0.5));
+    const y0 = fy | 0;
+    const y1 = Math.min(H - 1, y0 + 1);
+    const wy = fy - y0;
+    const row0 = y0 * W;
+    const row1 = y1 * W;
+    for (let x = 0; x < nw; x++) {
+      const fx = Math.min(W - 1, Math.max(0, (x + 0.5) * sx - 0.5));
+      const x0 = fx | 0;
+      const x1 = Math.min(W - 1, x0 + 1);
+      const wx = fx - x0;
+
+      const w00 = (1 - wx) * (1 - wy);
+      const w10 = wx * (1 - wy);
+      const w01 = (1 - wx) * wy;
+      const w11 = wx * wy;
+
+      const v =
+        (gray[row0 + x0] * w00 +
+          gray[row0 + x1] * w10 +
+          gray[row1 + x0] * w01 +
+          gray[row1 + x1] * w11) /
+        255;
+
+      const idx = y * nw + x;
+      out[idx] = (v - MEAN[0]) / STD[0];
+      out[plane + idx] = (v - MEAN[1]) / STD[1];
+      out[2 * plane + idx] = (v - MEAN[2]) / STD[2];
+    }
+  }
+  return out;
+}
+
 export async function detectBoxes(
   det: ort.InferenceSession,
-  rgba: Uint8ClampedArray,
+  pixels: Uint8ClampedArray | Uint8Array | Float32Array,
   W: number,
   H: number
 ): Promise<Box[]> {
   const { nh, nw } = dbInputSize(W, H);
-  const input = rgbaToDbTensor(rgba, W, H, nw, nh);
+  const input =
+    pixels instanceof Uint8ClampedArray && pixels.length === W * H * 4
+      ? rgbaToDbTensor(pixels, W, H, nw, nh)
+      : grayToDbTensor(pixels, W, H, nw, nh);
   const inputTensor = new ort.Tensor("float32", input, [1, 3, nh, nw]);
   let out: Record<string, ort.Tensor> | null = null;
   try {
@@ -569,13 +614,31 @@ function computeOutWidth(bw: number, bh: number, geo: Geometry): number {
   return Math.max(16, Math.min(geo.wmax, Math.round(((bw * geo.height) / Math.max(1, bh)) * geo.wstretch)));
 }
 
+function supportsWidthMask(session: ort.InferenceSession): boolean {
+  return session.inputNames.includes("widths");
+}
+
+function resolveImageInputName(session: ort.InferenceSession): string {
+  if (session.inputNames.includes("image")) return "image";
+  return session.inputNames.find((name) => name !== "widths") ?? session.inputNames[0];
+}
+
 export async function infer(m: LoadedModel, inp: Float32Array, W: number, relaxOrtho = false): Promise<InferResult> {
   const H = m.geo.height;
   const inputTensor = new ort.Tensor("float32", inp, [1, 1, H, W]);
+  const widthsTensor = supportsWidthMask(m.session)
+    ? new ort.Tensor("int64", BigInt64Array.from([BigInt(W)]), [1])
+    : null;
   let out: Record<string, ort.Tensor> | null = null;
   try {
     const t0 = performance.now();
-    out = await m.session.run({ [m.session.inputNames[0]]: inputTensor });
+    const feeds: Record<string, ort.Tensor> = {
+      [resolveImageInputName(m.session)]: inputTensor,
+    };
+    if (widthsTensor) {
+      feeds.widths = widthsTensor;
+    }
+    out = await m.session.run(feeds);
     const ms = performance.now() - t0;
     const lg = out[m.session.outputNames[0]];
     const [, T, K] = lg.dims;
@@ -583,6 +646,7 @@ export async function infer(m: LoadedModel, inp: Float32Array, W: number, relaxO
     return { ...decodeAndSummarize(data, T, K, m.groups, m.chars, relaxOrtho), ms };
   } finally {
     inputTensor.dispose?.();
+    widthsTensor?.dispose?.();
     if (out) {
       for (const tensor of Object.values(out)) {
         tensor?.dispose?.();
@@ -591,7 +655,7 @@ export async function infer(m: LoadedModel, inp: Float32Array, W: number, relaxO
   }
 }
 
-async function inferBatch(
+export async function inferBatch(
   m: LoadedModel,
   crops: readonly { data: Float32Array; outW: number; relaxOrtho: boolean }[],
   bucketW: number
@@ -601,12 +665,23 @@ async function inferBatch(
   const B = crops.length;
   const packed = packBatchTensor(crops, H, bucketW);
   const inputTensor = new ort.Tensor("float32", packed, [B, 1, H, bucketW]);
+  const widthsTensor = supportsWidthMask(m.session)
+    ? new ort.Tensor(
+        "int64",
+        BigInt64Array.from(crops, (crop) => BigInt(crop.outW)),
+        [B]
+      )
+    : null;
   let out: Record<string, ort.Tensor> | null = null;
   try {
     const t0 = performance.now();
-    out = await m.session.run({
-      [m.session.inputNames[0]]: inputTensor,
-    });
+    const feeds: Record<string, ort.Tensor> = {
+      [resolveImageInputName(m.session)]: inputTensor,
+    };
+    if (widthsTensor) {
+      feeds.widths = widthsTensor;
+    }
+    out = await m.session.run(feeds);
     const batchMs = performance.now() - t0;
     const lg = out[m.session.outputNames[0]];
     const [, T, K] = lg.dims;
@@ -623,6 +698,7 @@ async function inferBatch(
     return results;
   } finally {
     inputTensor.dispose?.();
+    widthsTensor?.dispose?.();
     if (out) {
       for (const tensor of Object.values(out)) {
         tensor?.dispose?.();
@@ -646,7 +722,8 @@ async function recognizeBox(
   H: number,
   box: Box,
   isTableCell = false,
-  prePadded = false
+  padding: CropPadding = UNPADDED_CROP,
+  bounds?: Box
 ): Promise<LineResult> {
   const geoH = m.geo.height;
   const pieces = splitWideBox(gray, W, H, box, m.geo.wmax / (geoH * m.geo.wstretch));
@@ -655,7 +732,7 @@ async function recognizeBox(
     const overlaps: boolean[] = [];
     for (let i = 0; i < pieces.length; i++) {
       overlaps.push(i > 0 && pieces[i][0] < pieces[i - 1][0] + pieces[i - 1][2]);
-      parts.push(await recognizeBox(m, gray, W, H, pieces[i], isTableCell, prePadded));
+      parts.push(await recognizeBox(m, gray, W, H, pieces[i], isTableCell, padding, bounds));
     }
     const characters = parts.reduce((n, part) => n + Array.from(part.text).length, 0);
     const weightedConf =
@@ -682,9 +759,9 @@ async function recognizeBox(
     };
   }
 
-  const runCrop = async (bx: number, by: number, bw: number, bh: number) => {
+  const runCrop = async (bx: number, by: number, bw: number, bh: number, clipBounds?: Box) => {
     const outW = computeOutWidth(bw, bh, m.geo);
-    return infer(m, resizeRegion(gray, W, H, bx, by, bw, bh, outW, geoH, 250), outW, isTableCell);
+    return infer(m, resizeRegion(gray, W, H, bx, by, bw, bh, outW, geoH, 250, clipBounds), outW, isTableCell);
   };
   const [x, y, w, h] = box;
   const r1 = await runCrop(x, y, w, h);
@@ -692,19 +769,14 @@ async function recognizeBox(
   let r = r1;
   let recognitionBox: Box = box;
   let usedPadTta = false;
-  if (shouldRetryPadded(r1.text, r1.conf, prePadded)) {
-    const px = h * 0.5, py = h * 0.25;
-    const px0 = Math.max(0, Math.round(x - px));
-    const py0 = Math.max(0, Math.round(y - py));
-    const px1 = Math.min(W, Math.round(x + w + px));
-    const py1 = Math.min(H, Math.round(y + h + py));
-    const paddedBox: Box = [px0, py0, Math.max(0, px1 - px0), Math.max(0, py1 - py0)];
-    const r2 = await runCrop(x - px, y - py, w + 2 * px, h + 2 * py);
+  if (shouldRetryPadded(r1.text, r1.conf, padding)) {
+    const retry = computeRetryCrop(box, W, H, padding, bounds);
+    const r2 = await runCrop(retry.bx, retry.by, retry.bw, retry.bh, retry.clipBounds);
     const chosen = selectRetryResult({ ...r1, usedPadTta: false }, { ...r2, usedPadTta: true });
     r = chosen;
     usedPadTta = chosen.usedPadTta;
     if (usedPadTta) {
-      recognitionBox = paddedBox;
+      recognitionBox = retry.paddedBox;
     }
   }
   return {
@@ -723,7 +795,8 @@ async function recognizeBox(
 type BatchBoxInput = {
   box: Box;
   isTableCell: boolean;
-  prePadded: boolean;
+  padding: CropPadding;
+  bounds?: Box;
 };
 
 type LeafCrop = {
@@ -731,7 +804,8 @@ type LeafCrop = {
   box: Box;
   outW: number;
   isTableCell: boolean;
-  prePadded: boolean;
+  padding: CropPadding;
+  bounds?: Box;
 };
 
 type ParentMeta = {
@@ -741,7 +815,7 @@ type ParentMeta = {
   overlaps: boolean[];
 };
 
-async function recognizeBoxes(
+export async function recognizeBoxes(
   m: LoadedModel,
   gray: ArrayLike<number>,
   W: number,
@@ -757,7 +831,7 @@ async function recognizeBoxes(
   const leaves: LeafCrop[] = [];
   const parents: ParentMeta[] = [];
   for (let i = 0; i < inputs.length; i++) {
-    const { box, isTableCell, prePadded } = inputs[i];
+    const { box, isTableCell, padding, bounds } = inputs[i];
     const pieces = splitWideBox(gray, W, H, box, maxAspect);
     const leafIndices: number[] = [];
     const overlaps: boolean[] = [];
@@ -771,7 +845,8 @@ async function recognizeBoxes(
         box: piece,
         outW: computeOutWidth(piece[2], piece[3], m.geo),
         isTableCell,
-        prePadded,
+        padding,
+        bounds,
       });
     }
     parents.push({ box, isTableCell, leafIndices, overlaps });
@@ -781,7 +856,8 @@ async function recognizeBoxes(
   const leafRawConf: number[] = new Array(leaves.length);
   const leafUsedPadTta: boolean[] = new Array(leaves.length).fill(false);
   const leafRecognitionBox: Box[] = leaves.map((leaf) => leaf.box);
-  const buckets = groupWidthBuckets(leaves, BATCH_MAX_SIZE, BATCH_MAX_WIDTH_RATIO);
+  const maxBatchSize = supportsWidthMask(m.session) ? BATCH_MAX_SIZE : 1;
+  const buckets = groupWidthBuckets(leaves, maxBatchSize, BATCH_MAX_WIDTH_RATIO);
   let completedLeaves = 0;
 
   for (const bucket of buckets) {
@@ -805,38 +881,47 @@ async function recognizeBoxes(
     onProgress?.(Math.min(inputs.length, Math.ceil((completedLeaves / leaves.length) * inputs.length)), inputs.length);
   }
 
-  const retryItems: { leaf: LeafCrop; bx: number; by: number; bw: number; bh: number; paddedBox: Box; outW: number }[] = [];
+  const retryItems: {
+    leaf: LeafCrop;
+    bx: number;
+    by: number;
+    bw: number;
+    bh: number;
+    paddedBox: Box;
+    clipBounds?: Box;
+    outW: number;
+  }[] = [];
   for (let i = 0; i < leaves.length; i++) {
     const leaf = leaves[i];
     const r = leafResults[i];
-    if (shouldRetryPadded(r.text, r.conf, leaf.prePadded)) {
-      const [x, y, w, h] = leaf.box;
-      const px = h * 0.5;
-      const py = h * 0.25;
-      const bw = w + 2 * px;
-      const bh = h + 2 * py;
-      const px0 = Math.max(0, Math.round(x - px));
-      const py0 = Math.max(0, Math.round(y - py));
-      const px1 = Math.min(W, Math.round(x + w + px));
-      const py1 = Math.min(H, Math.round(y + h + py));
+    if (shouldRetryPadded(r.text, r.conf, leaf.padding)) {
+      const retry = computeRetryCrop(leaf.box, W, H, leaf.padding, leaf.bounds);
       retryItems.push({
         leaf,
-        bx: x - px,
-        by: y - py,
-        bw,
-        bh,
-        paddedBox: [px0, py0, Math.max(0, px1 - px0), Math.max(0, py1 - py0)],
-        outW: computeOutWidth(bw, bh, m.geo),
+        ...retry,
+        outW: computeOutWidth(retry.bw, retry.bh, m.geo),
       });
     }
   }
 
   if (retryItems.length > 0) {
-    const retryBuckets = groupWidthBuckets(retryItems, BATCH_MAX_SIZE, BATCH_MAX_WIDTH_RATIO);
+    const retryBuckets = groupWidthBuckets(retryItems, maxBatchSize, BATCH_MAX_WIDTH_RATIO);
     for (const bucket of retryBuckets) {
       if (latestJobId !== jobId) return null;
       const resized = bucket.items.map((item) => ({
-        data: resizeRegion(gray, W, H, item.bx, item.by, item.bw, item.bh, item.outW, geoH, 250),
+        data: resizeRegion(
+          gray,
+          W,
+          H,
+          item.bx,
+          item.by,
+          item.bw,
+          item.bh,
+          item.outW,
+          geoH,
+          250,
+          item.clipBounds
+        ),
         outW: item.outW,
         relaxOrtho: item.leaf.isTableCell,
       }));
@@ -911,6 +996,19 @@ async function recognizeBoxes(
       review: parts.some((part) => part.review) || weightedConf < REVIEW_CONFIDENCE_THRESHOLD,
     };
   });
+}
+
+export function finalizeDocumentOrder(
+  rawLines: LineResult[],
+  docBlocks: { box: Box; text: string }[],
+  hasTables: boolean,
+  mapLine: (line: LineResult) => LineResult
+): { orderedLines: LineResult[]; plainText: string } {
+  const orderedRawLines = orderRegions(rawLines);
+  const orderedLines = orderedRawLines.map(mapLine);
+  const orderedBlocks = hasTables ? orderRegions(docBlocks) : orderedRawLines;
+  const plainText = orderedBlocks.map((b) => b.text).join("\n\n");
+  return { orderedLines, plainText };
 }
 
 export async function checkCached(baseUrl: string): Promise<boolean> {
@@ -997,7 +1095,7 @@ if (typeof self !== "undefined") {
       const { fl: rawGray } = flatten(lum, width, height, denoise);
       if (latestJobId !== jobId) return;
 
-      const results: LineResult[] = [];
+      const rawResults: LineResult[] = [];
       const droppedLines: LineResult[] = [];
       const tableResults: TableResult[] = [];
       const docBlocks: { box: Box; text: string }[] = [];
@@ -1015,7 +1113,7 @@ if (typeof self !== "undefined") {
         const line = await recognizeBox(model, rawGray, width, height, [0, 0, width, height], false);
         if (latestJobId !== jobId) return;
         if (keepLine(line)) {
-          results.push(line);
+          rawResults.push(line);
           docBlocks.push({ box: line.box, text: line.text });
           post({ type: "line", jobId, line });
         } else {
@@ -1040,14 +1138,14 @@ if (typeof self !== "undefined") {
               : "Detecting text…",
         });
 
-        let boxes = await detectBoxes(det, workRgba, width, height);
+        let boxes = await detectBoxes(det, cleanGray, width, height);
         if (latestJobId !== jobId) return;
 
         if (detectedTables.length) {
           boxes = boxes.filter((b) => !boxInsideTables(b, detectedTables));
         }
 
-        let prePaddedLines = false;
+        let linePadding: CropPadding = UNPADDED_CROP;
         if (effectiveMode === "notebook") {
           if (boxes.length) {
             const gapH = mode === "notebook" ? 2.2 : 0.8;
@@ -1061,12 +1159,10 @@ if (typeof self !== "undefined") {
                 return [x0, y0, x1 - x0, y1 - y0] as Box;
               })
             );
-            prePaddedLines = true;
+            linePadding = { prePaddedX: true, prePaddedY: false };
           } else if (!detectedTables.length) {
             boxes = segmentLinesFallback(cleanGray, width, height);
           }
-        } else {
-          boxes = readingOrder(boxes);
         }
 
         const model = await pendingModel;
@@ -1080,7 +1176,7 @@ if (typeof self !== "undefined") {
             cleanGray,
             width,
             height,
-            boxes.map((box) => ({ box, isTableCell: false, prePadded: prePaddedLines })),
+            boxes.map((box) => ({ box, isTableCell: false, padding: linePadding })),
             jobId,
             (done, total) => {
               post({ type: "status", jobId, text: `Reading text line ${done} of ${total}…` });
@@ -1090,8 +1186,8 @@ if (typeof self !== "undefined") {
           for (const rawLine of rawLines) {
             const line = mapLine(rawLine);
             if (keepLine(rawLine)) {
-              results.push(line);
-              docBlocks.push({ box: rawLine.box, text: line.text });
+              rawResults.push(rawLine);
+              docBlocks.push({ box: rawLine.box, text: rawLine.text });
               post({ type: "line", jobId, line });
             } else {
               droppedLines.push(line);
@@ -1110,8 +1206,15 @@ if (typeof self !== "undefined") {
 
           for (const cell of tbl.cells) {
             const startIdx = cellCropInputs.length;
-            for (const crop of cell.cropBoxes) {
-              cellCropInputs.push({ box: crop, isTableCell: true, prePadded: true });
+            for (let ci = 0; ci < cell.cropBoxes.length; ci++) {
+              const crop = cell.cropBoxes[ci];
+              const clampedY = Boolean(cell.cropClampedY[ci]);
+              cellCropInputs.push({
+                box: crop,
+                isTableCell: true,
+                padding: { prePaddedX: true, prePaddedY: !clampedY },
+                bounds: cell.cellBox,
+              });
             }
             cellCropRanges.push([startIdx, cellCropInputs.length]);
           }
@@ -1151,14 +1254,16 @@ if (typeof self !== "undefined") {
               const line = mapLine(rawLine);
               if (keepLine(rawLine)) {
                 parts.push(line.text);
-                results.push(line);
+                rawResults.push(rawLine);
                 post({ type: "line", jobId, line });
               } else {
                 droppedLines.push(line);
               }
             }
             const text = parts.join(" ").trim();
-            grid[cell.row][cell.col] = text;
+            if (cell.row >= 0 && cell.row < tbl.rows && cell.col >= 0 && cell.col < tbl.cols) {
+              grid[cell.row][cell.col] = text;
+            }
             cellResults.push({
               row: cell.row,
               col: cell.col,
@@ -1169,6 +1274,18 @@ if (typeof self !== "undefined") {
           }
 
           const markdown = toMarkdownTable(grid);
+          for (const cell of cellResults) {
+            if (!cell.text) continue;
+            const rStart = Math.max(0, cell.row);
+            const cStart = Math.max(0, cell.col);
+            const rEnd = Math.min(tbl.rows, cell.row + Math.max(1, cell.rowSpan));
+            const cEnd = Math.min(tbl.cols, cell.col + Math.max(1, cell.colSpan));
+            for (let r = rStart; r < rEnd; r++) {
+              for (let c = cStart; c < cEnd; c++) {
+                if (!grid[r][c]) grid[r][c] = cell.text;
+              }
+            }
+          }
           const tRes: TableResult = {
             box: mapBox(tbl.box),
             rows: tbl.rows,
@@ -1184,11 +1301,13 @@ if (typeof self !== "undefined") {
       }
 
       if (latestJobId !== jobId) return;
-      // Sort final document output in column-aware XY-cut reading order
-      const orderedLines = orderRegions(results);
-      const plainText = orderRegions(docBlocks)
-        .map((b) => b.text)
-        .join("\n\n");
+      // Sort final document output in deskewed coordinates before unrotating boxes for overlay display
+      const { orderedLines, plainText } = finalizeDocumentOrder(
+        rawResults,
+        docBlocks,
+        tableResults.length > 0,
+        mapLine
+      );
 
       post({
         type: "done",

@@ -534,3 +534,611 @@ describe("pebble-lantern ocr.worker overlapped model loading", () => {
     expect(ry + rh).toBeGreaterThan(by + bh);
   });
 });
+
+describe("finalizeDocumentOrder under worker deskew", () => {
+  it("keeps orderedLines and plainText in identical row-by-row order while unrotating returned boxes", async () => {
+    const { finalizeDocumentOrder } = await import("../ocr.worker");
+    const { unrotateBox } = await import("../detect");
+    const width = 800;
+    const height = 600;
+    const appliedDeskew = 8; // non-zero deskew angle where unrotating tilts right column upward
+
+    const mapBox = (box: [number, number, number, number]) =>
+      unrotateBox(box, width, height, appliedDeskew);
+    const mapLine = <T extends { box: [number, number, number, number]; recognitionBox?: [number, number, number, number] }>(
+      rawLine: T
+    ): T => ({
+      ...rawLine,
+      box: mapBox(rawLine.box),
+      recognitionBox: rawLine.recognitionBox ? mapBox(rawLine.recognitionBox) : undefined,
+    });
+
+    const mkLine = (text: string, box: [number, number, number, number]) => ({
+      box,
+      recognitionBox: box,
+      text,
+      confidence: 0.95,
+      ms: 5,
+    });
+
+    // Deskewed coordinates of a 3-row two-column Nepali form
+    const rawLines = [
+      mkLine("काठमाडौँ", [420, 152, 200, 34]),
+      mkLine("नाम :", [60, 100, 110, 20]),
+      mkLine("२०५०-०५-१२", [420, 212, 180, 34]),
+      mkLine("ठेगाना :", [60, 160, 110, 20]),
+      mkLine("राम बहादुर", [420, 92, 220, 34]),
+      mkLine("जन्म मिति :", [60, 220, 120, 20]),
+    ];
+    const docBlocks = rawLines.map((l) => ({ box: l.box, text: l.text }));
+
+    const { orderedLines, plainText } = finalizeDocumentOrder(rawLines, docBlocks, false, mapLine);
+
+    const expectedTexts = [
+      "नाम :",
+      "राम बहादुर",
+      "ठेगाना :",
+      "काठमाडौँ",
+      "जन्म मिति :",
+      "२०५०-०५-१२",
+    ];
+    expect(orderedLines.map((l) => l.text)).toEqual(expectedTexts);
+    expect(plainText).toBe(expectedTexts.join("\n\n"));
+
+    // Returned boxes must be mapped back to original image space via unrotateBox
+    const nameLine = orderedLines[0];
+    const rawNameBox: [number, number, number, number] = [60, 100, 110, 20];
+    expect(nameLine.box).toEqual(unrotateBox(rawNameBox, width, height, appliedDeskew));
+    expect(nameLine.box).not.toEqual(rawNameBox);
+    expect(nameLine.recognitionBox).toEqual(unrotateBox(rawNameBox, width, height, appliedDeskew));
+  });
+
+  it("preserves mixed non-table lines and table block ordering in deskewed coordinates", async () => {
+    const { finalizeDocumentOrder } = await import("../ocr.worker");
+    const { unrotateBox } = await import("../detect");
+    const width = 800;
+    const height = 600;
+    const appliedDeskew = -6;
+
+    const mapBox = (box: [number, number, number, number]) =>
+      unrotateBox(box, width, height, appliedDeskew);
+    const mapLine = <T extends { box: [number, number, number, number]; recognitionBox?: [number, number, number, number] }>(
+      rawLine: T
+    ): T => ({
+      ...rawLine,
+      box: mapBox(rawLine.box),
+      recognitionBox: rawLine.recognitionBox ? mapBox(rawLine.recognitionBox) : undefined,
+    });
+
+    const mkLine = (text: string, box: [number, number, number, number], isTableCell = false) => ({
+      box,
+      recognitionBox: box,
+      text,
+      confidence: 0.95,
+      ms: 5,
+      isTableCell,
+    });
+
+    const left1 = mkLine("Left 1", [20, 50, 200, 20]);
+    const left2 = mkLine("Left 2", [20, 110, 200, 20]);
+    const left3 = mkLine("Left 3", [20, 150, 200, 20]);
+    const rightHeading = mkLine("Right Heading", [340, 50, 200, 22]);
+    const tableCell = mkLine("Cell A", [350, 110, 80, 20], true);
+    const tableBox: [number, number, number, number] = [340, 100, 200, 80];
+
+    const rawLines = [tableCell, left2, rightHeading, left1, left3];
+    const docBlocks = [
+      { box: tableBox, text: "| Cell A |" },
+      { box: left2.box, text: left2.text },
+      { box: rightHeading.box, text: rightHeading.text },
+      { box: left1.box, text: left1.text },
+      { box: left3.box, text: left3.text },
+    ];
+
+    const { orderedLines, plainText } = finalizeDocumentOrder(rawLines, docBlocks, true, mapLine);
+
+    expect(orderedLines.map((l) => l.text)).toEqual([
+      "Left 1",
+      "Left 2",
+      "Left 3",
+      "Right Heading",
+      "Cell A",
+    ]);
+    expect(plainText).toBe(["Left 1", "Left 2", "Left 3", "Right Heading", "| Cell A |"].join("\n\n"));
+    expect(orderedLines[0].box).toEqual(unrotateBox(left1.box, width, height, appliedDeskew));
+  });
+});
+
+describe("DBNet grayscale input (grayToDbTensor, detectBoxes, and cleanGray worker feed)", () => {
+  const MEAN = [0.485, 0.456, 0.406];
+  const STD = [0.229, 0.224, 0.225];
+
+  function decodeChannelGray(tensor: Float32Array, nh: number, nw: number, x: number, y: number) {
+    const plane = nh * nw;
+    const idx = y * nw + x;
+    const c0 = tensor[idx] * STD[0] + MEAN[0];
+    const c1 = tensor[plane + idx] * STD[1] + MEAN[1];
+    const c2 = tensor[2 * plane + idx] * STD[2] + MEAN[2];
+    return { c0, c1, c2 };
+  }
+
+  it("replicates normalized grayscale across all 3 channels in detectBoxes", async () => {
+    const { detectBoxes, grayToDbTensor } = await import("../ocr.worker");
+    const W = 64;
+    const H = 64;
+    const gray = new Uint8Array(W * H).fill(200);
+    for (let y = 16; y < 48; y++) {
+      for (let x = 16; x < 48; x++) gray[y * W + x] = 40;
+    }
+
+    let capturedData: Float32Array | null = null;
+    let capturedDims: number[] = [];
+    const detSession = {
+      inputNames: ["x"],
+      outputNames: ["prob"],
+      run: vi.fn(async (feeds: Record<string, { data: Float32Array; dims: number[] }>) => {
+        capturedData = feeds.x.data;
+        capturedDims = feeds.x.dims;
+        const [, , nh, nw] = feeds.x.dims;
+        return { prob: { dims: [1, 1, nh, nw], data: new Float32Array(nh * nw) } };
+      }),
+    };
+
+    await detectBoxes(detSession as never, gray, W, H);
+    expect(capturedData).not.toBeNull();
+    const [, c, nh, nw] = capturedDims;
+    expect(c).toBe(3);
+
+    // Direct tensor match with grayToDbTensor
+    const expected = grayToDbTensor(gray, W, H, nw, nh);
+    expect(capturedData!.length).toBe(expected.length);
+    expect(capturedData![0]).toBeCloseTo(expected[0], 6);
+
+    // Bright corner pixel (~200/255) and dark center pixel (~40/255) replicated across all 3 channels
+    const corner = decodeChannelGray(capturedData!, nh, nw, 2, 2);
+    expect(corner.c0).toBeCloseTo(200 / 255, 2);
+    expect(corner.c1).toBeCloseTo(200 / 255, 2);
+    expect(corner.c2).toBeCloseTo(200 / 255, 2);
+
+    const center = decodeChannelGray(capturedData!, nh, nw, Math.floor(nw / 2), Math.floor(nh / 2));
+    expect(center.c0).toBeCloseTo(40 / 255, 2);
+    expect(center.c1).toBeCloseTo(40 / 255, 2);
+    expect(center.c2).toBeCloseTo(40 / 255, 2);
+  });
+
+  it("feeds flattened, red-suppressed cleanGray to DBNet in notebook mode while preserving crimson headers in auto mode", async () => {
+    const W = 160;
+    const H = 160;
+    const buildPage = () => {
+      const rgba = new Uint8ClampedArray(W * H * 4);
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          const i = (y * W + x) * 4;
+          // Left half dark shadow (140), right half bright paper (245)
+          const bg = x < W / 2 ? 140 : 245;
+          rgba[i] = bg;
+          rgba[i + 1] = bg;
+          rgba[i + 2] = bg;
+          rgba[i + 3] = 255;
+        }
+      }
+      // Red horizontal stripe (crimson header / red notebook line) across y=30..36, x=90..150 (<18% coverage)
+      for (let y = 30; y <= 36; y++) {
+        for (let x = 90; x < 150; x++) {
+          const i = (y * W + x) * 4;
+          rgba[i] = 190;
+          rgba[i + 1] = 30;
+          rgba[i + 2] = 30;
+        }
+      }
+      return rgba.buffer;
+    };
+
+    const runAndCaptureDbTensor = async (mode: "notebook" | "auto") => {
+      const { cachesApi } = makeFakeCaches();
+      vi.stubGlobal("caches", cachesApi);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (url.endsWith("det.onnx")) return new Response(new Uint8Array([2]));
+          if (url.endsWith("glyph-core.int8.onnx")) return new Response(new Uint8Array([1]));
+          return new Response(CHARSET_JSON);
+        })
+      );
+
+      let captured: { data: Float32Array; dims: number[] } | null = null;
+      const detSession = {
+        inputNames: ["x"],
+        outputNames: ["prob"],
+        run: vi.fn(async (feeds: Record<string, { data: Float32Array; dims: number[] }>) => {
+          captured = { data: new Float32Array(feeds.x.data), dims: [...feeds.x.dims] };
+          const [, , nh, nw] = feeds.x.dims;
+          return { prob: { dims: [1, 1, nh, nw], data: new Float32Array(nh * nw) } };
+        }),
+      };
+      createSessionImpl = async (buffer) =>
+        new Uint8Array(buffer)[0] === 2 ? detSession : makeFakeRecSession();
+
+      const { dispatch } = await loadWorker();
+      await dispatch({
+        type: "run",
+        jobId: 1,
+        baseUrl: "https://example.test/",
+        rgba: buildPage(),
+        width: W,
+        height: H,
+        mode,
+        options: { deskew: false, denoise: true },
+      });
+      return captured!;
+    };
+
+    const nbTensor = await runAndCaptureDbTensor("notebook");
+    const [, , nh, nw] = nbTensor.dims;
+    const sx = (x: number) => Math.floor((x / W) * nw);
+    const sy = (y: number) => Math.floor((y / H) * nh);
+
+    // Shaded left paper is illumination-flattened near white (>0.85, vs raw 140/255 = 0.55)
+    const nbShadow = decodeChannelGray(nbTensor.data, nh, nw, sx(25), sy(100));
+    expect(nbShadow.c0).toBeGreaterThan(0.85);
+    expect(nbShadow.c0).toBeCloseTo(nbShadow.c1, 4);
+    expect(nbShadow.c0).toBeCloseTo(nbShadow.c2, 4);
+
+    // Red notebook stripe is suppressed in notebook mode (>0.70) and equal across all 3 channels
+    const nbRed = decodeChannelGray(nbTensor.data, nh, nw, sx(120), sy(33));
+    expect(nbRed.c0).toBeGreaterThan(0.7);
+    expect(nbRed.c0).toBeCloseTo(nbRed.c1, 4);
+    expect(nbRed.c0).toBeCloseTo(nbRed.c2, 4);
+
+    // In auto mode, crimson header is preserved as dark ink (<0.45) while shadow is still flattened
+    const autoTensor = await runAndCaptureDbTensor("auto");
+    const autoShadow = decodeChannelGray(autoTensor.data, nh, nw, sx(25), sy(100));
+    expect(autoShadow.c0).toBeGreaterThan(0.85);
+
+    const autoCrimson = decodeChannelGray(autoTensor.data, nh, nw, sx(120), sy(33));
+    expect(autoCrimson.c0).toBeLessThan(0.45);
+    expect(autoCrimson.c0).toBeCloseTo(autoCrimson.c1, 4);
+    expect(autoCrimson.c0).toBeCloseTo(autoCrimson.c2, 4);
+  });
+
+  it("feeds table-gridline-erased cleanGray to DBNet when bordered tables are detected", async () => {
+    const W = 240;
+    const H = 200;
+    const rgba = new Uint8ClampedArray(W * H * 4);
+    rgba.fill(255);
+    // Draw a crisp 2x2 bordered table from x=20..220, y=20..180
+    const drawHLine = (y: number) => {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let x = 20; x <= 220; x++) {
+          const i = ((y + dy) * W + x) * 4;
+          rgba[i] = 20;
+          rgba[i + 1] = 20;
+          rgba[i + 2] = 20;
+        }
+      }
+    };
+    const drawVLine = (x: number) => {
+      for (let y = 20; y <= 180; y++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const i = (y * W + (x + dx)) * 4;
+          rgba[i] = 20;
+          rgba[i + 1] = 20;
+          rgba[i + 2] = 20;
+        }
+      }
+    };
+    drawHLine(20);
+    drawHLine(100);
+    drawHLine(180);
+    drawVLine(20);
+    drawVLine(120);
+    drawVLine(220);
+
+    const { cachesApi } = makeFakeCaches();
+    vi.stubGlobal("caches", cachesApi);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("det.onnx")) return new Response(new Uint8Array([2]));
+        if (url.endsWith("glyph-core.int8.onnx")) return new Response(new Uint8Array([1]));
+        return new Response(CHARSET_JSON);
+      })
+    );
+
+    let captured: { data: Float32Array; dims: number[] } | null = null;
+    const detSession = {
+      inputNames: ["x"],
+      outputNames: ["prob"],
+      run: vi.fn(async (feeds: Record<string, { data: Float32Array; dims: number[] }>) => {
+        captured = { data: new Float32Array(feeds.x.data), dims: [...feeds.x.dims] };
+        const [, , nh, nw] = feeds.x.dims;
+        return { prob: { dims: [1, 1, nh, nw], data: new Float32Array(nh * nw) } };
+      }),
+    };
+    createSessionImpl = async (buffer) =>
+      new Uint8Array(buffer)[0] === 2 ? detSession : makeFakeRecSession();
+
+    const { dispatch } = await loadWorker();
+    await dispatch({
+      type: "run",
+      jobId: 1,
+      baseUrl: "https://example.test/",
+      rgba: rgba.buffer,
+      width: W,
+      height: H,
+      mode: "notebook",
+      options: { deskew: false, denoise: true },
+    });
+
+    expect(captured).not.toBeNull();
+    const [, , nh, nw] = captured!.dims;
+    // Sample midpoint of the inner horizontal table gridline (x=70, y=100):
+    // cleanGray erases the gridline to paper (>0.80), whereas raw workRgba had dark ink (20/255 = 0.08)
+    const tx = Math.floor((70 / W) * nw);
+    const ty = Math.floor((100 / H) * nh);
+    const gridPx = decodeChannelGray(captured!.data, nh, nw, tx, ty);
+    expect(gridPx.c0).toBeGreaterThan(0.8);
+    expect(gridPx.c0).toBeCloseTo(gridPx.c1, 4);
+    expect(gridPx.c0).toBeCloseTo(gridPx.c2, 4);
+  });
+});
+
+describe("pebble-lantern ocr.worker vertical-margin retry gating", () => {
+  function setupCachedFetch() {
+    const { cachesApi } = makeFakeCaches();
+    vi.stubGlobal("caches", cachesApi);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("det.onnx")) return new Response(DEFAULT_DET_BYTES);
+        if (url.endsWith("glyph-core.int8.onnx")) return new Response(DEFAULT_MODEL_BYTES);
+        return new Response(CHARSET_JSON);
+      })
+    );
+  }
+
+  function makeLowConfLogits(batchSize: number): Float32Array {
+    // 2 timesteps, 4 classes (0=blank, 1='a', 2='b', 3='c')
+    // t=0: class 1 ('a') logit 1.2 vs 0 -> conf = exp(1.2)/(3+exp(1.2)) ≈ 0.525 (< 0.85)
+    // t=1: blank logit 5
+    const out = new Float32Array(batchSize * 2 * 4);
+    for (let b = 0; b < batchSize; b++) {
+      out.set([0, 1.2, 0, 0, 5, -5, -5, -5], b * 8);
+    }
+    return out;
+  }
+
+  function makeHighConfLogits(batchSize: number, classIdx = 2): Float32Array {
+    // t=0: classIdx logit 5 vs -5 -> conf ≈ 0.9998 (>= 0.85)
+    // t=1: blank logit 5
+    const out = new Float32Array(batchSize * 2 * 4);
+    for (let b = 0; b < batchSize; b++) {
+      const t0 = [-5, -5, -5, -5];
+      t0[classIdx] = 5;
+      out.set([...t0, 5, -5, -5, -5], b * 8);
+    }
+    return out;
+  }
+
+  it("retries low-confidence merged notebook/auto lines vertically without double-padding horizontally", async () => {
+    setupCachedFetch();
+    const recCalls: { dims: number[]; data: Float32Array }[] = [];
+    const recSession = {
+      inputNames: ["input"],
+      outputNames: ["output"],
+      run: vi.fn(async (feeds: Record<string, { dims: number[]; data: Float32Array }>) => {
+        const input = feeds.input;
+        recCalls.push({ dims: [...input.dims], data: new Float32Array(input.data) });
+        const B = input.dims[0];
+        const data = recCalls.length === 1 ? makeLowConfLogits(B) : makeHighConfLogits(B, 2);
+        return { output: { dims: [B, 2, 4], data } };
+      }),
+    };
+    const detSession = makeFakeDetSession();
+    createSessionImpl = async (buffer) =>
+      new Uint8Array(buffer)[0] === 2 ? detSession : recSession;
+
+    const { posted, dispatch } = await loadWorker();
+    await dispatch({
+      type: "run",
+      jobId: 1,
+      baseUrl: "https://example.test/",
+      rgba: makePageRgba(200, 200),
+      width: 200,
+      height: 200,
+      mode: "auto",
+      options: { deskew: false, denoise: false },
+    });
+
+    expect(recCalls).toHaveLength(2);
+    const done = posted.find((m) => m.type === "done") as {
+      lines: Array<{
+        box: [number, number, number, number];
+        recognitionBox?: [number, number, number, number];
+        text: string;
+        confidence: number;
+        rawConfidence?: number;
+        usedPadTta?: boolean;
+      }>;
+    };
+    expect(done).toBeDefined();
+    expect(done.lines).toHaveLength(1);
+    const line = done.lines[0];
+    expect(line.text).toBe("b");
+    expect(line.usedPadTta).toBe(true);
+    expect(line.rawConfidence).toBeLessThan(0.85);
+    expect(line.confidence).toBeGreaterThanOrEqual(0.85);
+    // Horizontal span stays identical (no redundant 0.5*h horizontal expansion), vertical span expands
+    expect(line.recognitionBox?.[0]).toBe(line.box[0]);
+    expect(line.recognitionBox?.[2]).toBe(line.box[2]);
+    expect(line.recognitionBox![1]).toBeLessThan(line.box[1]);
+    expect(line.recognitionBox![3]).toBeGreaterThan(line.box[3]);
+  });
+
+  it("keeps high-confidence merged notebook/auto lines on a single inference pass", async () => {
+    setupCachedFetch();
+    const recSession = {
+      inputNames: ["input"],
+      outputNames: ["output"],
+      run: vi.fn(async (feeds: Record<string, { dims: number[] }>) => {
+        const B = feeds.input.dims[0];
+        return { output: { dims: [B, 2, 4], data: makeHighConfLogits(B, 1) } };
+      }),
+    };
+    const detSession = makeFakeDetSession();
+    createSessionImpl = async (buffer) =>
+      new Uint8Array(buffer)[0] === 2 ? detSession : recSession;
+
+    const { posted, dispatch } = await loadWorker();
+    await dispatch({
+      type: "run",
+      jobId: 1,
+      baseUrl: "https://example.test/",
+      rgba: makePageRgba(200, 200),
+      width: 200,
+      height: 200,
+      mode: "notebook",
+      options: { deskew: false, denoise: false },
+    });
+
+    expect(recSession.run).toHaveBeenCalledTimes(1);
+    const done = posted.find((m) => m.type === "done") as {
+      lines: Array<{ text: string; usedPadTta?: boolean; confidence: number }>;
+    };
+    expect(done.lines).toHaveLength(1);
+    expect(done.lines[0].text).toBe("a");
+    expect(done.lines[0].usedPadTta).toBe(false);
+    expect(done.lines[0].confidence).toBeGreaterThanOrEqual(0.85);
+  });
+
+  it("skips retry on unclamped non-empty table cells while retrying vertically clamped cells within cell bounds", async () => {
+    setupCachedFetch();
+    const W = 320;
+    const H = 200;
+    const rgba = new Uint8ClampedArray(W * H * 4).fill(255);
+    const paintRect = (x0: number, y0: number, x1: number, y1: number, val = 20) => {
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const idx = (y * W + x) * 4;
+          rgba[idx] = val;
+          rgba[idx + 1] = val;
+          rgba[idx + 2] = val;
+        }
+      }
+    };
+    // 3-row x 2-col table:
+    // Row 0: y=20..84 (tall, unclamped)
+    // Row 1: y=84..108 (tight 24px row, vertically clamped)
+    // Row 2: y=108..148 (adjacent row below with dark ink near top border to verify no bleed)
+    const ys = [20, 84, 108, 148];
+    const xs = [30, 175, 290];
+    for (const y of ys) paintRect(xs[0], y, xs[2], y, 25);
+    for (const x of xs) paintRect(x, ys[0], x, ys[3], 25);
+
+    // Row 0, Col 0: unclamped ink (y=46..58, inkH=13, py=3 -> 43..61 inside 21..83)
+    paintRect(70, 46, 130, 58, 25);
+    // Row 1, Col 0: vertically clamped text-like strokes (top matra y=87..89, shirorekha y=93..95, lower matra y=103..105)
+    // inkH=19, py=4 -> 83..109 clamped to 85..107 without forming a solid vertical divider
+    paintRect(70, 87, 130, 89, 25);
+    paintRect(70, 93, 130, 95, 25);
+    paintRect(70, 103, 130, 105, 25);
+    // Row 2, Col 0: dark ink just below shared border (y=111..120) — must not bleed into Row 1 retry
+    paintRect(70, 111, 130, 120, 25);
+
+    // Empty detector map so only table cells are recognized
+    const emptyDetSession = {
+      inputNames: ["x"],
+      outputNames: ["prob"],
+      run: vi.fn(async (feeds: Record<string, { dims: number[] }>) => {
+        const [, , nh, nw] = feeds.x.dims;
+        return { prob: { dims: [1, 1, nh, nw], data: new Float32Array(nh * nw) } };
+      }),
+    };
+
+    const pass1Calls: { dims: number[]; data: Float32Array }[] = [];
+    const retryCalls: { dims: number[]; data: Float32Array }[] = [];
+    let pass1Remaining = 3; // 3 populated cells: Row 0 (unclamped), Row 1 (clamped), Row 2 (unclamped)
+    const recSession = {
+      inputNames: ["input"],
+      outputNames: ["output"],
+      run: vi.fn(async (feeds: Record<string, { dims: number[]; data: Float32Array }>) => {
+        const input = feeds.input;
+        const B = input.dims[0];
+        const call = { dims: [...input.dims], data: new Float32Array(input.data) };
+        if (pass1Remaining > 0) {
+          pass1Remaining -= B;
+          pass1Calls.push(call);
+          return { output: { dims: [B, 2, 4], data: makeLowConfLogits(B) } };
+        }
+        retryCalls.push(call);
+        return { output: { dims: [B, 2, 4], data: makeHighConfLogits(B, 2) } };
+      }),
+    };
+
+    createSessionImpl = async (buffer) =>
+      new Uint8Array(buffer)[0] === 2 ? emptyDetSession : recSession;
+
+    const { posted, dispatch } = await loadWorker();
+    await dispatch({
+      type: "run",
+      jobId: 1,
+      baseUrl: "https://example.test/",
+      rgba: rgba.buffer,
+      width: W,
+      height: H,
+      mode: "notebook",
+      options: { deskew: false, denoise: false },
+    });
+
+    const done = posted.find((m) => m.type === "done") as {
+      lines: Array<{
+        box: [number, number, number, number];
+        recognitionBox?: [number, number, number, number];
+        text: string;
+        usedPadTta?: boolean;
+        isTableCell?: boolean;
+      }>;
+    };
+    expect(done).toBeDefined();
+    expect(pass1Calls.reduce((n, c) => n + c.dims[0], 0)).toBe(3);
+    // Unclamped Row 0 and Row 2 skip retry; only the vertically clamped Row 1 cell enters retry
+    expect(retryCalls).toHaveLength(1);
+    expect(retryCalls[0].dims[0]).toBe(1);
+
+    const row0Line = done.lines.find((l) => l.box[1] >= 20 && l.box[1] < 84);
+    const row1Line = done.lines.find((l) => l.box[1] >= 84 && l.box[1] < 108);
+    expect(row0Line).toBeDefined();
+    expect(row1Line).toBeDefined();
+
+    // Unclamped Row 0 cell skipped retry
+    expect(row0Line?.usedPadTta).toBe(false);
+    expect(row0Line?.text).toBe("a");
+
+    // Vertically clamped Row 1 cell retried and adopted 'b', bounded inside its cellBox [30, 84, 145, 24]
+    expect(row1Line?.usedPadTta).toBe(true);
+    expect(row1Line?.text).toBe("b");
+    const recBox = row1Line!.recognitionBox!;
+    expect(recBox[0]).toBe(row1Line!.box[0]);
+    expect(recBox[2]).toBe(row1Line!.box[2]);
+    expect(recBox[1]).toBeGreaterThanOrEqual(84);
+    expect(recBox[1] + recBox[3]).toBeLessThanOrEqual(108);
+
+    // Check that every retry tensor's top/bottom outer padded row remains paper-white (> 0.9)
+    // rather than bleeding dark ink across erased borders from neighboring cells
+    for (const retryCall of retryCalls) {
+      const [B, , outH, outW] = retryCall.dims;
+      for (let b = 0; b < B; b++) {
+        const planeOff = b * outH * outW;
+        const bottomRowOff = planeOff + (outH - 1) * outW;
+        let minTop = 1;
+        let minBottom = 1;
+        for (let u = 0; u < outW; u++) {
+          minTop = Math.min(minTop, retryCall.data[planeOff + u]);
+          minBottom = Math.min(minBottom, retryCall.data[bottomRowOff + u]);
+        }
+        expect(minTop).toBeGreaterThan(0.9);
+        expect(minBottom).toBeGreaterThan(0.9);
+      }
+    }
+  });
+});
