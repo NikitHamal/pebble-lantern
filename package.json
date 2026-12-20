@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "assets:setup": "node scripts/setup-assets.mjs",
+    "assets:verify": "node scripts/setup-assets.mjs --verify"
   },
   "dependencies": {
     "lucide-react": "^0.475.0",

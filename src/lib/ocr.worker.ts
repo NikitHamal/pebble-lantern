@@ -6,6 +6,7 @@
    script-aware CTC recognition without ever blocking the browser UI thread. */
 
 import * as ort from "onnxruntime-web/wasm";
+import manifest from "../../models.lock.json";
 import {
   dbBoxes,
   dbInputSize,
@@ -87,10 +88,34 @@ type WorkerOut =
   | { type: "done"; jobId: number; lines: LineResult[]; tables: TableResult[]; plainText: string; totalMs: number; cached: boolean }
   | { type: "error"; jobId: number; message: string };
 
-const CACHE_NAME = "glyph-ocr-v1-preview-assets";
+export const CACHE_NAME =
+  "glyph-ocr-" + manifest.assets.map((asset) => asset.sha256.slice(0, 12)).join("-");
 const MODEL_FILE = "glyph-core.int8.onnx";
 const CHARSET_FILE = "charset.json";
 const DET_FILE = "det.onnx";
+const SHA256_HEADER = "X-Glyph-SHA256";
+
+class SecureContextRequiredError extends Error {}
+
+export async function verifyAsset(buffer: ArrayBuffer, name: string) {
+  const asset = manifest.assets.find((entry) => entry.name === name);
+  if (!asset || buffer.byteLength !== asset.bytes) {
+    throw new Error(`Invalid model asset: ${name}. Run asset setup or reload to retry.`);
+  }
+  if (typeof crypto === "undefined" || !crypto.subtle) {
+    throw new SecureContextRequiredError(
+      "Model verification requires HTTPS or localhost. Open the secure version of this site."
+    );
+  }
+  const digest = await crypto.subtle.digest("SHA-256", buffer);
+  const hash = Array.from(new Uint8Array(digest))
+    .map((n) => n.toString(16).padStart(2, "0"))
+    .join("");
+  if (hash !== asset.sha256) {
+    throw new Error(`Model integrity check failed: ${name}. Reload to download a verified copy.`);
+  }
+  return asset;
+}
 
 let configuredOrt = false;
 let modelPromise: Promise<LoadedModel> | null = null;
@@ -110,63 +135,107 @@ function configureOrt(baseUrl: string) {
   configuredOrt = true;
 }
 
-async function fetchCached(
+export async function fetchCached(
   url: string,
   onProgress?: (loadedBytes: number, totalBytes: number) => void
 ): Promise<{ buffer: ArrayBuffer; fromCache: boolean }> {
-  const hasCache = typeof caches !== "undefined";
-  if (hasCache) {
+  const name = new URL(url).pathname.split("/").pop() ?? "";
+  const asset = manifest.assets.find((entry) => entry.name === name);
+  if (!asset) {
+    throw new Error(`Unknown model asset: ${name}`);
+  }
+
+  let cache: Cache | undefined;
+  if (typeof caches !== "undefined") {
     try {
-      const cache = await caches.open(CACHE_NAME);
+      cache = await caches.open(CACHE_NAME);
       const hit = await cache.match(url);
       if (hit) {
-        return { buffer: await hit.arrayBuffer(), fromCache: true };
+        const buffer = await hit.arrayBuffer();
+        try {
+          await verifyAsset(buffer, name);
+          return { buffer, fromCache: true };
+        } catch (err) {
+          if (err instanceof SecureContextRequiredError) throw err;
+          await cache.delete(url);
+        }
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof SecureContextRequiredError) throw err;
       // CacheStorage disabled in private mode; fall through to network
     }
   }
 
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Failed to fetch ${url.split("/").pop()} (${res.status})`);
-
-  const total = Number(res.headers.get("content-length") || 0);
-  let buffer: ArrayBuffer;
-
-  if (res.body && total > 0 && onProgress) {
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let loaded = 0;
-    let lastEmit = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        chunks.push(value);
-        loaded += value.byteLength;
-        const now = performance.now();
-        if (now - lastEmit > 80 || loaded >= total) {
-          lastEmit = now;
-          onProgress(loaded, total);
-        }
-      }
-    }
-    const merged = new Uint8Array(loaded);
-    let offset = 0;
-    for (const c of chunks) {
-      merged.set(c, offset);
-      offset += c.byteLength;
-    }
-    buffer = merged.buffer;
-  } else {
-    buffer = await res.arrayBuffer();
+  if (typeof crypto === "undefined" || !crypto.subtle) {
+    throw new SecureContextRequiredError(
+      "Model verification requires HTTPS or localhost. Open the secure version of this site."
+    );
   }
 
-  if (hasCache) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Failed to fetch ${name} (${res.status})`);
+
+  const merged = new Uint8Array(asset.bytes);
+  let loaded = 0;
+
+  if (res.body) {
+    const reader = res.body.getReader();
+    let lastEmit = 0;
     try {
-      const cache = await caches.open(CACHE_NAME);
-      const contentType = url.endsWith(".json") ? "application/json" : "application/octet-stream";
-      await cache.put(url, new Response(buffer.slice(0), { headers: { "Content-Type": contentType } }));
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          if (loaded + value.byteLength > asset.bytes) {
+            throw new Error(`Invalid model asset size: ${name} exceeds expected ${asset.bytes} bytes.`);
+          }
+          merged.set(value, loaded);
+          loaded += value.byteLength;
+          if (onProgress) {
+            const now = performance.now();
+            if (now - lastEmit > 80 || loaded >= asset.bytes) {
+              lastEmit = now;
+              onProgress(loaded, asset.bytes);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
+    } finally {
+      reader.releaseLock();
+    }
+  } else {
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.byteLength > asset.bytes) {
+      throw new Error(`Invalid model asset size: ${name} exceeds expected ${asset.bytes} bytes.`);
+    }
+    merged.set(bytes);
+    loaded = bytes.byteLength;
+  }
+
+  if (loaded !== asset.bytes) {
+    throw new Error(
+      `Invalid model asset size: ${name} (expected ${asset.bytes} bytes, received ${loaded} bytes).`
+    );
+  }
+
+  const buffer = merged.buffer;
+  await verifyAsset(buffer, name);
+
+  if (cache) {
+    try {
+      const contentType = name.endsWith(".json") ? "application/json" : "application/octet-stream";
+      await cache.put(
+        url,
+        new Response(buffer.slice(0), {
+          headers: {
+            "Content-Type": contentType,
+            [SHA256_HEADER]: asset.sha256,
+          },
+        })
+      );
     } catch {
       // Ignore quota or private-mode cache errors
     }
@@ -412,16 +481,21 @@ async function recognizeBox(
   };
 }
 
-async function checkCached(baseUrl: string): Promise<boolean> {
+export async function checkCached(baseUrl: string): Promise<boolean> {
   if (typeof caches === "undefined") return false;
   try {
     const cache = await caches.open(CACHE_NAME);
     const modelsBase = new URL("models/", baseUrl).href;
-    const [m, c] = await Promise.all([
-      cache.match(modelsBase + MODEL_FILE),
-      cache.match(modelsBase + CHARSET_FILE),
-    ]);
-    return Boolean(m && c);
+    const requiredNames = [MODEL_FILE, CHARSET_FILE];
+    const matches = await Promise.all(
+      requiredNames.map(async (name) => {
+        const asset = manifest.assets.find((entry) => entry.name === name);
+        if (!asset) return false;
+        const hit = await cache.match(modelsBase + name);
+        return hit?.headers.get(SHA256_HEADER) === asset.sha256;
+      })
+    );
+    return matches.every(Boolean);
   } catch {
     return false;
   }
