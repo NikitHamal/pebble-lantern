@@ -28,6 +28,7 @@ export type Groups = {
 };
 
 export const REVIEW_CONFIDENCE_THRESHOLD = 0.85;
+export const DEFAULT_BORDER_FILL = 250;
 export const PAD_PIXEL_VALUE = 250 / 255;
 export const BATCH_MAX_SIZE = 8;
 export const BATCH_MAX_WIDTH_RATIO = 1.25;
@@ -180,6 +181,64 @@ export function computeRetryCrop(
     paddedBox: [px0, py0, Math.max(0, px1 - px0), Math.max(0, py1 - py0)],
     clipBounds,
   };
+}
+
+/** Computes the median grayscale intensity along the four border edges of `box` directly from `src`
+ *  without allocating a full-crop buffer. Falls back to `fallback` (250) on degenerate crops. */
+export function borderMedianGrey(
+  src: ArrayLike<number>,
+  sw: number,
+  sh: number,
+  box: Box,
+  fallback = DEFAULT_BORDER_FILL
+): number {
+  const [bx, by, bw, bh] = box;
+  if (!(sw > 0 && sh > 0 && bw > 0 && bh > 0)) return fallback;
+  const x0 = Math.max(0, Math.floor(bx));
+  const y0 = Math.max(0, Math.floor(by));
+  const x1 = Math.min(sw - 1, Math.ceil(bx + bw) - 1);
+  const y1 = Math.min(sh - 1, Math.ceil(by + bh) - 1);
+  if (x1 < x0 || y1 < y0) return fallback;
+
+  const vals: number[] = [];
+  const len = src.length;
+  for (let x = x0; x <= x1; x++) {
+    const topIdx = y0 * sw + x;
+    if (topIdx < len) {
+      const v = src[topIdx];
+      if (Number.isFinite(v)) vals.push(v);
+    }
+    if (y1 > y0) {
+      const botIdx = y1 * sw + x;
+      if (botIdx < len) {
+        const v = src[botIdx];
+        if (Number.isFinite(v)) vals.push(v);
+      }
+    }
+  }
+  for (let y = y0 + 1; y < y1; y++) {
+    const rowOff = y * sw;
+    const leftIdx = rowOff + x0;
+    if (leftIdx < len) {
+      const v = src[leftIdx];
+      if (Number.isFinite(v)) vals.push(v);
+    }
+    if (x1 > x0) {
+      const rightIdx = rowOff + x1;
+      if (rightIdx < len) {
+        const v = src[rightIdx];
+        if (Number.isFinite(v)) vals.push(v);
+      }
+    }
+  }
+  if (vals.length === 0) return fallback;
+  vals.sort((a, b) => a - b);
+  return Math.max(0, Math.min(255, Math.round(vals[vals.length >> 1])));
+}
+
+/** Computes horizontal overlap flags between consecutive wide-line segment boxes. */
+export function computeSegmentOverlaps(boxes: readonly Box[]): boolean[] {
+  return boxes.map((box, i) => i > 0 && box[0] < boxes[i - 1][0] + boxes[i - 1][2]);
 }
 
 export function makeGroups(chars: string): Groups {
@@ -377,7 +436,9 @@ export function scriptDecode(
   return decodeWithProbs(d, T, K, g, relaxOrtho).ids;
 }
 
-/** Single-pass CTC decode and path scoring reusing softmax probabilities from `scriptDecode`. */
+/** Single-pass CTC decode and path scoring reusing softmax probabilities from `scriptDecode`.
+ *  Separates non-blank and blank mean log-probabilities so extra blank padding frames do not
+ *  penalize short tokens during pad-TTA retry selection. */
 export function decodeAndSummarize(
   d: Float32Array,
   T: number,
@@ -393,26 +454,35 @@ export function decodeAndSummarize(
     conf = 0,
     n = 0,
     nonBlank = 0,
-    logp = 0;
+    nonBlankLogp = 0,
+    blank = 0,
+    blankLogp = 0;
   for (let t = 0; t < T; t++) {
     const best = ids[t];
     const base = t * K;
-    logp += d[base + best] - logNorm[t];
+    const lp = d[base + best] - logNorm[t];
     if (best !== 0) {
       nonBlank++;
+      nonBlankLogp += lp;
       if (best !== prev) {
         text += vocabulary[best - 1] ?? "";
         conf += P[base + best];
         n++;
       }
+    } else {
+      blank++;
+      blankLogp += lp;
     }
     prev = best;
   }
-  return { text, conf: n ? conf / n : 0, score: nonBlank ? logp / nonBlank : -Infinity };
+  const score = nonBlank
+    ? nonBlankLogp / nonBlank + (blank ? blankLogp / blank : 0)
+    : -Infinity;
+  return { text, conf: n ? conf / n : 0, score };
 }
 
-/** Score the selected CTC path using true selected-token log-probability normalized by
- *  non-blank emission steps so blank-heavy padded crops do not win retry comparisons unfairly. */
+/** Score the selected CTC path using separate mean log-probabilities for non-blank and blank
+ *  frames so extra blank padding frames neither inflate nor penalize short tokens on retry. */
 export function summarizePath(
   data: Float32Array,
   steps: number,
@@ -426,7 +496,9 @@ export function summarizePath(
     conf = 0,
     n = 0,
     nonBlank = 0,
-    logp = 0;
+    nonBlankLogp = 0,
+    blank = 0,
+    blankLogp = 0;
   for (let t = 0; t < steps; t++) {
     let bv = -Infinity,
       z = 0;
@@ -437,18 +509,24 @@ export function summarizePath(
     for (let k = 0; k < classes; k++) z += Math.exp(data[t * classes + k] - bv);
     const best = ids[t];
     const lp = data[t * classes + best] - bv - Math.log(z);
-    logp += lp;
     if (best !== 0) {
       nonBlank++;
+      nonBlankLogp += lp;
       if (best !== prev) {
         text += vocabulary[best - 1] ?? "";
         conf += Math.exp(lp);
         n++;
       }
+    } else {
+      blank++;
+      blankLogp += lp;
     }
     prev = best;
   }
-  return { text, conf: n ? conf / n : 0, score: nonBlank ? logp / nonBlank : -Infinity };
+  const score = nonBlank
+    ? nonBlankLogp / nonBlank + (blank ? blankLogp / blank : 0)
+    : -Infinity;
+  return { text, conf: n ? conf / n : 0, score };
 }
 
 /** Choose between the initial crop result and a padded TTA retry result.
