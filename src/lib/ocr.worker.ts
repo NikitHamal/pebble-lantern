@@ -463,8 +463,8 @@ async function checkCached(baseUrl: string): Promise<boolean> {
       let appliedDeskew = 0;
       if (enableDeskew && effectiveMode !== "line") {
         const quickLum = suppressRedMarks(rgba, width, height, false);
-        const skew = estimateSkewAngle(quickLum, width, height, 10);
-        if (Math.abs(skew) >= 0.4) {
+        const skew = estimateSkewAngle(quickLum, width, height, 15);
+        if (Math.abs(skew) >= 0.5) {
           appliedDeskew = -skew;
           workRgba = rotateRgba(rgba, width, height, appliedDeskew, 250);
         }

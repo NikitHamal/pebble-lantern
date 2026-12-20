@@ -18,15 +18,19 @@ import {
   transliterateDeva,
 } from "./lib/nepaliGazetteer";
 import { ocrClient, type LineResult, type TableResult } from "./lib/ocrClient";
+import { nextPageRotation, prepareCanvas, type PageRotation } from "./lib/preprocess";
 import { ScanCanvas } from "./components/ScanCanvas";
 import { FieldEditor } from "./components/FieldEditor";
 import { CertificatePreview } from "./components/CertificatePreview";
+import { TablePreview } from "./components/TablePreview";
 
-type OutputTab = "fields" | "text" | "markdown" | "json" | "certificate";
+type OutputTab = "fields" | "tables" | "text" | "markdown" | "json" | "certificate";
 
 interface PageCache {
   imageUrl: string;
   imageSize: { w: number; h: number };
+  rotation: PageRotation;
+  deskewAngle: number;
   lines: LineResult[];
   tables: TableResult[];
   plainText: string;
@@ -43,6 +47,7 @@ interface PacketDoc {
   file: File;
   pageCount: number;
   currentPage: number;
+  rotations: Record<number, PageRotation>;
   pages: Record<number, PageCache>;
   scanningPage: number | null;
   statusText: string;
@@ -56,8 +61,17 @@ const DOC_TYPES: DocType[] = ["citizenship", "lalpurja", "tax_receipt", "tax_cle
 
 async function renderPageToCanvas(
   file: File,
-  pageNumber = 1
-): Promise<{ canvas: HTMLCanvasElement; url: string; w: number; h: number; pageCount: number }> {
+  pageNumber = 1,
+  rotation: PageRotation = 0
+): Promise<{
+  canvas: HTMLCanvasElement;
+  url: string;
+  w: number;
+  h: number;
+  pageCount: number;
+  rotation: PageRotation;
+  deskewAngle: number;
+}> {
   let sourceCanvas: HTMLCanvasElement;
   let pageCount = 1;
 
@@ -87,8 +101,17 @@ async function renderPageToCanvas(
     bmp.close();
   }
 
-  const url = sourceCanvas.toDataURL("image/jpeg", 0.9);
-  return { canvas: sourceCanvas, url, w: sourceCanvas.width, h: sourceCanvas.height, pageCount };
+  const prepared = prepareCanvas(sourceCanvas, rotation, true, 15);
+  const url = prepared.canvas.toDataURL("image/jpeg", 0.9);
+  return {
+    canvas: prepared.canvas,
+    url,
+    w: prepared.canvas.width,
+    h: prepared.canvas.height,
+    pageCount,
+    rotation: prepared.rotation,
+    deskewAngle: prepared.deskewAngle,
+  };
 }
 
 function buildFieldPatch(f: ExtractedField, rawText: string): Partial<ExtractedField> {
@@ -154,8 +177,17 @@ export default function App() {
     activeDoc !== null && activeDoc.scanningPage === activeDoc.currentPage
       ? activeDoc.liveTables
       : activePageCache?.tables ?? [];
-  const activeImageUrl = activePageCache?.imageUrl ?? activeDoc?.liveImageUrl ?? null;
-  const activeImageSize = activePageCache?.imageSize ?? activeDoc?.liveImageSize ?? null;
+  const activeImageUrl =
+    activeDoc !== null && activeDoc.scanningPage === activeDoc.currentPage
+      ? activeDoc.liveImageUrl ?? activePageCache?.imageUrl ?? null
+      : activePageCache?.imageUrl ?? activeDoc?.liveImageUrl ?? null;
+  const activeImageSize =
+    activeDoc !== null && activeDoc.scanningPage === activeDoc.currentPage
+      ? activeDoc.liveImageSize ?? activePageCache?.imageSize ?? null
+      : activePageCache?.imageSize ?? activeDoc?.liveImageSize ?? null;
+  const activeRotation: PageRotation =
+    activeDoc ? activeDoc.rotations[activeDoc.currentPage] ?? activePageCache?.rotation ?? 0 : 0;
+  const activeDeskewAngle = activePageCache?.deskewAngle ?? 0;
   const isScanning = activeDoc !== null && activeDoc.scanningPage !== null;
 
   useEffect(() => {
@@ -167,25 +199,40 @@ export default function App() {
   }, []);
 
   const scanPage = useCallback(
-    async (docId: string, file: File, pageNum: number, boost: boolean, forcedType?: DocType) => {
+    async (
+      docId: string,
+      file: File,
+      pageNum: number,
+      boost: boolean,
+      forcedType?: DocType,
+      rotation: PageRotation = 0
+    ) => {
       updateDoc(docId, (d) => ({
         ...d,
         currentPage: pageNum,
         scanningPage: pageNum,
-        statusText: `Scanning page ${pageNum}…`,
+        rotations: { ...d.rotations, [pageNum]: rotation },
+        statusText: `Preparing page ${pageNum}…`,
         liveLines: [],
         liveTables: [],
       }));
 
       try {
-        const { canvas, url, w, h, pageCount } = await renderPageToCanvas(file, pageNum);
+        const { canvas, url, w, h, pageCount, deskewAngle } = await renderPageToCanvas(
+          file,
+          pageNum,
+          rotation
+        );
         updateDoc(docId, (d) => ({
           ...d,
           pageCount,
           currentPage: Math.min(pageNum, pageCount),
           liveImageUrl: url,
           liveImageSize: { w, h },
-          statusText: "Recognizing text…",
+          statusText:
+            Math.abs(deskewAngle) >= 0.5
+              ? `Deskewed ${deskewAngle > 0 ? "-" : "+"}${Math.abs(deskewAngle).toFixed(1)}° · Recognizing text…`
+              : "Recognizing text…",
         }));
 
         await new Promise<void>((resolve, reject) => {
@@ -209,6 +256,8 @@ export default function App() {
                 const pageData: PageCache = {
                   imageUrl: url,
                   imageSize: { w, h },
+                  rotation,
+                  deskewAngle,
                   lines: finalLines,
                   tables: finalTables,
                   plainText: plainText || finalLines.map((l) => l.text).join("\n"),
@@ -228,7 +277,7 @@ export default function App() {
               },
               onError: (msg) => reject(new Error(msg)),
             },
-            { denoise: boost, suppressRed: false, deskew: true }
+            { denoise: boost, suppressRed: false, deskew: false }
           );
         });
       } catch (err: unknown) {
@@ -252,6 +301,7 @@ export default function App() {
         file,
         pageCount: 1,
         currentPage: 1,
+        rotations: { 1: 0 },
         pages: {},
         scanningPage: null,
         statusText: "",
@@ -265,7 +315,7 @@ export default function App() {
       setActiveId(created[0].id);
 
       for (const doc of created) {
-        await scanPage(doc.id, doc.file, 1, blurBoost);
+        await scanPage(doc.id, doc.file, 1, blurBoost, undefined, 0);
       }
     },
     [blurBoost, scanPage]
@@ -275,14 +325,22 @@ export default function App() {
   const handlePageChange = (nextPage: number) => {
     if (!activeDoc) return;
     if (activeDoc.pages[nextPage]) {
+      const cached = activeDoc.pages[nextPage];
       updateDoc(activeDoc.id, (d) => ({
         ...d,
         currentPage: nextPage,
-        statusText: `${d.pages[nextPage].lines.length} lines (cached)`,
+        statusText: `${cached.lines.length} lines${cached.tables.length ? ` · ${cached.tables.length} ${cached.tables.length === 1 ? "table" : "tables"}` : ""} (cached)`,
       }));
     } else {
-      scanPage(activeDoc.id, activeDoc.file, nextPage, blurBoost);
+      const rot = activeDoc.rotations[nextPage] ?? 0;
+      scanPage(activeDoc.id, activeDoc.file, nextPage, blurBoost, undefined, rot);
     }
+  };
+
+  const handleRotatePage = () => {
+    if (!activeDoc || isScanning) return;
+    const nextRot = nextPageRotation(activeRotation);
+    scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, nextRot);
   };
 
   const handleSwitchDocType = (newType: DocType) => {
@@ -490,9 +548,12 @@ export default function App() {
             imageUrl={activeImageUrl}
             imageSize={activeImageSize}
             lines={activeLines}
+            tables={activeTables}
             fields={activeFields}
             pageCount={activeDoc?.pageCount ?? 1}
             currentPage={activeDoc?.currentPage ?? 1}
+            rotation={activeRotation}
+            deskewAngle={activeDeskewAngle}
             isRunning={isScanning}
             statusText={activeDoc?.statusText ?? ""}
             blurBoost={blurBoost}
@@ -500,21 +561,22 @@ export default function App() {
               const next = !blurBoost;
               setBlurBoost(next);
               if (activeDoc) {
-                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, next, activeDocType);
+                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, next, activeDocType, activeRotation);
               }
             }}
+            onRotate={handleRotatePage}
             onFileSelected={(file) => handleFilesAdded([file])}
             onPageChange={handlePageChange}
             onAssignLineToField={handleAssignLineToField}
             onRescan={() => {
               if (activeDoc) {
-                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType);
+                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, activeRotation);
               }
             }}
           />
         </section>
 
-        {/* RIGHT PANE: Side OCR Output (Fields | Text | Markdown | JSON | Certificate) */}
+        {/* RIGHT PANE: Side OCR Output (Fields | Tables | Text | Markdown | JSON | Certificate) */}
         <section className="lg:col-span-7 min-h-[52vh] lg:min-h-0 lg:h-full flex flex-col bg-[#F3EFE8] rounded-2xl border border-[#DFD8CC] overflow-hidden">
           {/* Segmented Output Tabs */}
           <div className="no-print shrink-0 px-2.5 py-2 bg-[#EBE5DC] border-b border-[#DFD8CC] flex flex-wrap items-center justify-between gap-1.5">
@@ -522,6 +584,7 @@ export default function App() {
               {(
                 [
                   ["fields", "Fields"],
+                  ["tables", activeTables.length ? `Tables (${activeTables.length})` : "Tables"],
                   ["text", "Text"],
                   ["markdown", "Markdown"],
                   ["json", "JSON"],
@@ -568,8 +631,20 @@ export default function App() {
           {/* Active Output Content */}
           <div className="flex-1 min-h-0 overflow-hidden bg-[#FAF8F5]">
             {tab === "fields" && (
-              <FieldEditor fields={activeFields} onChangeField={handleChangeField} />
+              <div className="h-full overflow-y-auto">
+                <FieldEditor fields={activeFields} onChangeField={handleChangeField} />
+                {activeTables.length > 0 && (
+                  <div className="px-3 pb-3">
+                    <div className="px-2 pb-1.5 text-[10px] font-bold uppercase tracking-wider text-[#B84228]">
+                      Detected Tables ({activeTables.length})
+                    </div>
+                    <TablePreview tables={activeTables} compact />
+                  </div>
+                )}
+              </div>
             )}
+
+            {tab === "tables" && <TablePreview tables={activeTables} />}
 
             {(tab === "text" || tab === "markdown" || tab === "json") && (
               <pre className="h-full overflow-auto p-3.5 text-xs leading-relaxed font-mono text-[#191C20] whitespace-pre-wrap break-words select-all">

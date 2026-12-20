@@ -129,7 +129,7 @@ export function estimateSkewAngle(
   gray: ArrayLike<number>,
   w: number,
   h: number,
-  maxAngleDeg = 10
+  maxAngleDeg = 15
 ): number {
   if (w < 40 || h < 40) return 0;
   const maxDim = 360;
@@ -221,7 +221,7 @@ export function estimateSkewAngle(
     }
   }
 
-  if (Math.abs(bestAngle) < 0.4 || bestScore < zeroScore * 1.05) {
+  if (Math.abs(bestAngle) < 0.5 || bestScore < zeroScore * 1.05) {
     return 0;
   }
   return Math.round(bestAngle * 10) / 10;
