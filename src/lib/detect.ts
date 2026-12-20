@@ -3,7 +3,9 @@
 
 import { orderRegions } from "./layout";
 import { boundedSize } from "./limits";
+import { splitBoxBySoftValley, type SoftValleySplitOptions } from "./softValley";
 
+export { splitBoxBySoftValley, type SoftValleySplitOptions };
 export type Box = [number, number, number, number]; // x, y, w, h
 
 function boxMean(
@@ -930,46 +932,45 @@ export function mergeBoxes(input: Box[]): Box[] {
   return active;
 }
 
-/** Splits vertically merged handwritten line boxes at the deepest horizontal ink valley. */
+const FALLBACK_SINGLE_LINE_H = 26;
+const ABSOLUTE_MAX_LINE_H = 55;
+
+/** Splits vertically merged line boxes at their deepest smoothed horizontal ink valleys. */
 export function splitTallBoxes(boxes: Box[], flGray: ArrayLike<number>, W: number, H: number): Box[] {
-  if (boxes.length < 4) return boxes;
-  const hs = boxes.map((b) => b[3]).sort((a, b) => a - b);
-  const medH = hs[hs.length >> 1];
+  if (!boxes.length) return boxes;
+  let baseH: number;
+  if (boxes.length >= 4) {
+    const hs = boxes.map((b) => b[3]).sort((a, b) => a - b);
+    baseH = Math.max(12, hs[Math.floor((hs.length - 1) * 0.25)]);
+  } else {
+    baseH = FALLBACK_SINGLE_LINE_H;
+  }
+  const maxLineHeight = Math.min(1.65 * baseH, ABSOLUTE_MAX_LINE_H);
+  const minBandHeight = Math.max(10, Math.min(14, Math.round(baseH * 0.45)));
   const out: Box[] = [];
-  const maybeSplit = (b: Box, depth: number) => {
-    const [x, y, w, h] = b;
-    if (depth >= 2 || h <= 1.65 * medH || w < 1.5 * h) { out.push(b); return; }
-    const x0 = Math.max(0, Math.floor(x)), x1 = Math.min(W, Math.ceil(x + w));
-    const y0 = Math.max(0, Math.floor(y)), y1 = Math.min(H, Math.ceil(y + h));
-    const bh = y1 - y0, bw = x1 - x0;
-    if (bh < 24 || bw < 12) { out.push(b); return; }
-    const prof = new Float32Array(bh);
-    let sum = 0;
-    for (let yy = 0; yy < bh; yy++) {
-      let s = 0;
-      const off = (y0 + yy) * W;
-      for (let xx = x0; xx < x1; xx++) s += 255 - flGray[off + xx];
-      prof[yy] = s / bw;
-      sum += prof[yy];
-    }
-    const mean = sum / bh;
-    const a = Math.floor(bh * 0.28), c = Math.floor(bh * 0.72);
-    if (c <= a + 2) { out.push(b); return; }
-    let idx = a, best = prof[a];
-    for (let yy = a + 1; yy < c; yy++) if (prof[yy] < best) { best = prof[yy]; idx = yy; }
-    if (best < 0.65 * mean && idx >= 12 && bh - idx >= 12) {
-      maybeSplit([x, y, w, idx + 2], depth + 1);
-      maybeSplit([x, y + idx - 2, w, h - idx + 2], depth + 1);
-    } else {
-      out.push(b);
-    }
-  };
-  for (const b of boxes) maybeSplit(b, 0);
+  for (const b of boxes) {
+    const parts = splitBoxBySoftValley(b, flGray, W, H, {
+      maxLineHeight,
+      minBandHeight,
+      maxDepth: 5,
+      valleyRatio: 0.65,
+      overlapPx: 2,
+      minWidth: 8,
+    });
+    for (const p of parts) out.push(p);
+  }
   return out;
 }
 
-/** Groups detector boxes into handwritten text rows without jumping across page gutters. */
-export function mergeRows(boxes: Box[], gapH = 2.2, ov = 0.4, dcy = 0.6, maxHeightRatio = 1.8): Box[] {
+/** Groups detector boxes into handwritten text rows without jumping across page gutters or staircasing vertically. */
+export function mergeRows(
+  boxes: Box[],
+  gapH = 2.2,
+  ov = 0.4,
+  dcy = 0.6,
+  maxHeightRatio = 1.8,
+  maxUnionHeightRatio = 1.8
+): Box[] {
   const rows: {
     x0: number;
     y0: number;
@@ -979,6 +980,8 @@ export function mergeRows(boxes: Box[], gapH = 2.2, ov = 0.4, dcy = 0.6, maxHeig
     lastY: number;
     lastH: number;
     lastCy: number;
+    sumH: number;
+    count: number;
   }[] = [];
   for (const b of [...boxes].sort((a, c) => a[0] - c[0])) {
     const bx = b[0],
@@ -998,12 +1001,17 @@ export function mergeRows(boxes: Box[], gapH = 2.2, ov = 0.4, dcy = 0.6, maxHeig
       const maxH = r.lastH > bh ? r.lastH : bh;
       const rBottom = r.lastY + r.lastH;
       const oy = (rBottom < bBottom ? rBottom : bBottom) - (r.lastY > by ? r.lastY : by);
+      const unionY0 = r.y0 < by ? r.y0 : by;
+      const unionY1 = r.y1 > bBottom ? r.y1 : bBottom;
+      const unionH = unionY1 - unionY0;
+      const refLineH = (r.sumH + bh) / (r.count + 1);
       if (
         minH > 0 &&
         maxH / minH <= maxHeightRatio &&
         oy > ov * minH &&
         dist < dcy * maxH &&
-        bx - r.lastX1 < gapH * maxH
+        bx - r.lastX1 < gapH * maxH &&
+        unionH <= maxUnionHeightRatio * refLineH
       ) {
         bestDist = dist;
         bestIdx = i;
@@ -1019,6 +1027,8 @@ export function mergeRows(boxes: Box[], gapH = 2.2, ov = 0.4, dcy = 0.6, maxHeig
       r.lastY = by;
       r.lastH = bh;
       r.lastCy = bCy;
+      r.sumH += bh;
+      r.count += 1;
     } else {
       rows.push({
         x0: bx,
@@ -1029,6 +1039,8 @@ export function mergeRows(boxes: Box[], gapH = 2.2, ov = 0.4, dcy = 0.6, maxHeig
         lastY: by,
         lastH: bh,
         lastCy: bCy,
+        sumH: bh,
+        count: 1,
       });
     }
   }
@@ -1112,6 +1124,15 @@ export function splitWideBox(
 /** Converts a DB probability map into bounding boxes in original image coordinates. */
 export function dbBoxes(pm: ArrayLike<number>, nh: number, nw: number, W: number, H: number): Box[] {
   const sx = nw / W, sy = nh / H;
+  const downX = Math.min(1, sx);
+  const downY = Math.min(1, sy);
+  const minBw = Math.max(2, Math.round(3 * downX));
+  const minBh = Math.max(2, Math.round(3 * downY));
+  const scaledMinArea = Math.max(6, Math.round(12 * downX * downY));
+  const largeFaintArea = Math.max(20, Math.round(40 * downX * downY));
+  const compactBoxThresh = 0.72;
+  const faintBoxThresh = 0.42;
+
   const lab = new Int32Array(nh * nw), queue = new Int32Array(nh * nw);
   const boxes: Box[] = [];
   let id = 0;
@@ -1141,7 +1162,15 @@ export function dbBoxes(pm: ArrayLike<number>, nh: number, nw: number, W: number
       }
     }
     const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
-    if (bw < 3 || bh < 3 || area < 12 || sum / area < DB.boxThresh) continue;
+    if (bw < minBw || bh < minBh || area < scaledMinArea) continue;
+    const meanProb = sum / area;
+    const isCompact = bw < 3 || bh < 3 || area < 12;
+    const minProb = isCompact
+      ? compactBoxThresh
+      : area >= largeFaintArea
+        ? faintBoxThresh
+        : DB.boxThresh;
+    if (meanProb < minProb) continue;
     const dd = (area * DB.unclip) / (2 * (bw + bh));
     const ax0 = Math.max(0, Math.floor((x0 - dd) / sx)), ay0 = Math.max(0, Math.floor((y0 - dd) / sy));
     const ax1 = Math.min(W, Math.ceil((x0 + bw + dd) / sx)), ay1 = Math.min(H, Math.ceil((y0 + bh + dd) / sy));

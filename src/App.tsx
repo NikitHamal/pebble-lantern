@@ -12,6 +12,7 @@ import type {
   ExportPageInput,
   FieldEditDiff,
 } from "./lib/datasetExport";
+import { countDatasetExportItems } from "./lib/datasetCounts";
 import type { TranslationProvider } from "./lib/translator";
 import {
   TRANSLATION_DEBOUNCE_MS,
@@ -1730,15 +1731,8 @@ export default function App() {
 
   const datasetItemCounts = useMemo(
     () =>
-      packet.reduce(
-        (acc, doc) => {
-          for (const pg of Object.values(doc.pages)) {
-            acc.verified += pg.fields.filter((f) => f.userEdited && f.nepali.trim() && f.sourceBox).length;
-            acc.hard += pg.droppedLines.length;
-          }
-          return acc;
-        },
-        { verified: 0, hard: 0 }
+      countDatasetExportItems(
+        packet.flatMap((doc) => Object.values(doc.pages))
       ),
     [packet]
   );
@@ -1749,19 +1743,25 @@ export default function App() {
     setIsExportingDataset(true);
     setExportFailedPages([]);
     try {
+      const {
+        applyDeskewRotationToCanvas,
+        buildActiveLearningBundle,
+        downloadZipBytes,
+      } = await import("./lib/datasetExport");
       const pageInputs: ExportPageInput[] = [];
       for (const doc of packet) {
-        const sortedPages = Object.entries(doc.pages).sort(
-          ([a], [b]) => Number(a) - Number(b)
-        );
-        for (const [pageKey, pg] of sortedPages) {
-          const pageNumber = Number(pageKey);
-          const cachedEntry = getMatchingPreparedCanvas(
+        const sortedPages = Object.entries(doc.pages)
+          .map(([pageKey, pg]) => ({ pageNumber: Number(pageKey), pg }))
+          .sort((a, b) => a.pageNumber - b.pageNumber);
+        for (const { pageNumber, pg } of sortedPages) {
+          const cached = getMatchingPreparedCanvas(
             rawCanvasesRef.current,
             doc.id,
             pageNumber,
             pg.rotation
           );
+          const hasMatchingCanvas =
+            cached !== null && Math.abs(cached.deskewAngle - pg.deskewAngle) < 0.01;
           pageInputs.push({
             docId: doc.id,
             docName: doc.name,
@@ -1770,8 +1770,10 @@ export default function App() {
             blurBoost: pg.blurBoost,
             suppressRedMarks: pg.suppressRedMarks,
             fields: pg.fields,
+            lines: pg.lines,
+            tables: pg.tables,
             droppedLines: pg.droppedLines,
-            rawCanvas: cachedEntry?.canvas ?? null,
+            rawCanvas: hasMatchingCanvas ? cached.canvas : null,
             loadRawCanvas: async () => {
               const liveCached = getMatchingPreparedCanvas(
                 rawCanvasesRef.current,
@@ -1779,7 +1781,7 @@ export default function App() {
                 pageNumber,
                 pg.rotation
               );
-              if (liveCached) {
+              if (liveCached && Math.abs(liveCached.deskewAngle - pg.deskewAngle) < 0.01) {
                 return { canvas: liveCached.canvas, temporary: false };
               }
               evictOldestPreparedCanvases(
@@ -1793,12 +1795,19 @@ export default function App() {
                 pageNumber,
                 pg.rotation
               );
+              if (Math.abs(pg.deskewAngle) >= 0.5) {
+                const deskewed = applyDeskewRotationToCanvas(rendered.canvas, pg.deskewAngle);
+                if (deskewed !== rendered.canvas) {
+                  rendered.canvas.width = 0;
+                  rendered.canvas.height = 0;
+                }
+                return { canvas: deskewed, temporary: true };
+              }
               return { canvas: rendered.canvas, temporary: true };
             },
           });
         }
       }
-      const { buildActiveLearningBundle, downloadZipBytes } = await import("./lib/datasetExport");
       const bundle = await buildActiveLearningBundle(pageInputs, undefined, {
         consentStatus: selection.consentStatus,
         licenseStatus: selection.licenseStatus,
@@ -2100,7 +2109,7 @@ export default function App() {
                 title={
                   packet.length === 0
                     ? "Open and edit a document to export an active-learning dataset bundle"
-                    : `Export ZIP (${datasetItemCounts.verified} verified edits, ${datasetItemCounts.hard} dropped lines)`
+                    : `Export ZIP (${datasetItemCounts.verified} verified edits [${datasetItemCounts.verifiedFields} fields, ${datasetItemCounts.verifiedTableCells} table cells], ${datasetItemCounts.hard} hard crops [${datasetItemCounts.reviewLines} review lines, ${datasetItemCounts.droppedLines} dropped lines${datasetItemCounts.ambiguousEdits > 0 ? `, ${datasetItemCounts.ambiguousEdits} ambiguous edits` : ""}])`
                 }
                 className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-xs font-semibold text-[#1B365D] hover:bg-white disabled:opacity-45 cursor-pointer"
               >
