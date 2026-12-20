@@ -22,11 +22,14 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField 
   const groups = Array.from(new Set(fields.map((f) => f.group)));
 
   const handleNepaliEdit = (f: ExtractedField, val: string, isRevert = false) => {
+    const initialRawOcr = f.initialRawOcr ?? f.rawOcr ?? f.nepali;
     const ctx = getDistrictContextForField(fields, f.key);
     const { patch, derivedPatches } = normalizeFieldValue(f.key, val, ctx);
     onChangeField(
       f.key,
-      isRevert ? { ...patch, nepali: val, snapped: false } : patch
+      isRevert
+        ? { ...patch, nepali: val, snapped: false, userEdited: true, ...(initialRawOcr ? { initialRawOcr } : {}) }
+        : { ...patch, userEdited: true, ...(initialRawOcr ? { initialRawOcr } : {}) }
     );
     if (derivedPatches) {
       for (const [derivedKey, derivedPatch] of Object.entries(derivedPatches)) {

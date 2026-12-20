@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Copy, Download, FileText, Languages, Plus, Trash2 } from "lucide-react";
+import { Archive, Check, Copy, Download, FileText, Languages, Plus, Trash2 } from "lucide-react";
 import {
   DOC_META,
   parseDocument,
@@ -7,6 +7,12 @@ import {
   type ExtractedField,
 } from "./lib/docParsers";
 import { applyFieldNormalization } from "./lib/fieldNormalizer";
+import {
+  buildActiveLearningBundle,
+  downloadZipBytes,
+  type ExportPageInput,
+  type FieldEditDiff,
+} from "./lib/datasetExport";
 import {
   collectEntitiesFromFields,
   createHttpTranslationProvider,
@@ -33,10 +39,14 @@ interface PageCache {
   rotation: PageRotation;
   deskewAngle: number;
   lines: LineResult[];
+  droppedLines: LineResult[];
   tables: TableResult[];
   plainText: string;
   docType: DocType;
   fields: ExtractedField[];
+  editDiffs: FieldEditDiff[];
+  blurBoost: boolean;
+  suppressRedMarks: boolean;
   snappedCount: number;
   avgConfidence: number;
   elapsedMs: number;
@@ -65,6 +75,7 @@ async function renderPageToCanvas(
   pageNumber = 1,
   rotation: PageRotation = 0
 ): Promise<{
+  canvas: HTMLCanvasElement;
   rgba: ArrayBuffer;
   url: string;
   w: number;
@@ -145,6 +156,7 @@ async function renderPageToCanvas(
   try {
     const imgData = preparedCtx.getImageData(0, 0, prepared.canvas.width, prepared.canvas.height);
     return {
+      canvas: prepared.canvas,
       rgba: imgData.data.buffer,
       url,
       w: prepared.canvas.width,
@@ -168,6 +180,7 @@ export default function App() {
   const [blurBoost, setBlurBoost] = useState(false);
   const [notebookMode, setNotebookMode] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [isExportingDataset, setIsExportingDataset] = useState(false);
 
   // Optional external translator configuration (disabled by default -> 100% offline, zero PII leaves browser).
   const [showTranslatorConfig, setShowTranslatorConfig] = useState(false);
@@ -194,6 +207,7 @@ export default function App() {
   }, [externalEnabled, externalEndpoint, externalApiKey]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const rawCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const packetRef = useRef<PacketDoc[]>(packet);
   packetRef.current = packet;
   const mountedRef = useRef(true);
@@ -226,7 +240,39 @@ export default function App() {
   const isScanning = activeDoc !== null && activeDoc.scanningPage !== null;
 
   useEffect(() => {
+    const canvases = rawCanvasesRef.current;
+    return () => {
+      canvases.forEach((c) => {
+        c.width = 0;
+        c.height = 0;
+      });
+      canvases.clear();
+    };
+  }, []);
+
+  useEffect(() => {
     return ocrClient.subscribeCache(() => {});
+  }, []);
+
+  const storeRawCanvas = useCallback((docId: string, pageNum: number, canvas: HTMLCanvasElement) => {
+    const key = `${docId}:${pageNum}`;
+    const prev = rawCanvasesRef.current.get(key);
+    if (prev && prev !== canvas) {
+      prev.width = 0;
+      prev.height = 0;
+    }
+    rawCanvasesRef.current.set(key, canvas);
+  }, []);
+
+  const releaseDocCanvases = useCallback((docId: string) => {
+    const prefix = `${docId}:`;
+    for (const [key, canvas] of rawCanvasesRef.current.entries()) {
+      if (key.startsWith(prefix)) {
+        canvas.width = 0;
+        canvas.height = 0;
+        rawCanvasesRef.current.delete(key);
+      }
+    }
   }, []);
 
   useEffect(() => {
@@ -269,19 +315,23 @@ export default function App() {
       }));
 
       try {
-        const { rgba, url, w, h, pageCount, deskewAngle } = await renderPageToCanvas(
+        const { canvas, rgba, url, w, h, pageCount, deskewAngle } = await renderPageToCanvas(
           file,
           pageNum,
           rotation
         );
         if (!mountedRef.current || !packetRef.current.some((d) => d.id === docId)) {
           if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+          canvas.width = 0;
+          canvas.height = 0;
           return;
         }
+        const clampedPage = Math.max(1, Math.min(pageNum, pageCount));
+        storeRawCanvas(docId, clampedPage, canvas);
         updateDoc(docId, (d) => ({
           ...d,
           pageCount,
-          currentPage: Math.min(pageNum, pageCount),
+          currentPage: clampedPage,
           liveImageUrl: url,
           liveImageSize: { w, h },
           statusText:
@@ -290,6 +340,7 @@ export default function App() {
               : "Recognizing text…",
         }));
 
+        const suppressRedMarks = notebook;
         await new Promise<void>((resolve, reject) => {
           const streamed: LineResult[] = [];
           const streamedTables: TableResult[] = [];
@@ -306,7 +357,7 @@ export default function App() {
                 streamedTables.push(table);
                 updateDoc(docId, (d) => ({ ...d, liveTables: [...streamedTables] }));
               },
-              onDone: (finalLines, finalTables, plainText, totalMs) => {
+              onDone: (finalLines, finalTables, plainText, totalMs, _cached, droppedLines) => {
                 const parsed = parseDocument(finalLines, forcedType, finalTables);
                 const pageData: PageCache = {
                   imageUrl: url,
@@ -314,17 +365,21 @@ export default function App() {
                   rotation,
                   deskewAngle,
                   lines: finalLines,
+                  droppedLines,
                   tables: finalTables,
                   plainText: plainText || finalLines.map((l) => l.text).join("\n"),
                   docType: parsed.docType,
                   fields: parsed.fields,
+                  editDiffs: [],
+                  blurBoost: boost,
+                  suppressRedMarks,
                   snappedCount: parsed.snappedCount,
                   avgConfidence: parsed.avgConfidence,
                   elapsedMs: totalMs,
                 };
                 updateDoc(docId, (d) => ({
                   ...d,
-                  pages: { ...d.pages, [pageNum]: pageData },
+                  pages: { ...d.pages, [clampedPage]: pageData },
                   scanningPage: null,
                   statusText: `${finalLines.length} lines${finalTables.length ? ` · ${finalTables.length} ${finalTables.length === 1 ? "table" : "tables"}` : ""} · ${(totalMs / 1000).toFixed(1)}s`,
                 }));
@@ -345,7 +400,7 @@ export default function App() {
         }));
       }
     },
-    [updateDoc]
+    [storeRawCanvas, updateDoc]
   );
 
   const handleFilesAdded = useCallback(
@@ -432,24 +487,74 @@ export default function App() {
       });
       return;
     }
-    updateDoc(activeDoc.id, (d) => ({
-      ...d,
-      pages: {
-        ...d.pages,
-        [d.currentPage]: {
-          ...d.pages[d.currentPage],
-          fields: d.pages[d.currentPage].fields.map((f) => (f.key === key ? { ...f, ...patch } : f)),
+    updateDoc(activeDoc.id, (d) => {
+      const pg = d.pages[d.currentPage];
+      if (!pg) return d;
+      const prevField = pg.fields.find((f) => f.key === key);
+      if (!prevField) return d;
+
+      const initialRawOcr =
+        prevField.initialRawOcr ?? patch.initialRawOcr ?? prevField.rawOcr ?? prevField.nepali;
+      const isNepaliChanged = patch.nepali !== undefined && patch.nepali !== prevField.nepali;
+      const nextField: ExtractedField = {
+        ...prevField,
+        ...patch,
+        ...(initialRawOcr ? { initialRawOcr } : {}),
+        ...(isNepaliChanged ? { userEdited: true } : {}),
+      };
+
+      const nextDiffs: FieldEditDiff[] = isNepaliChanged
+        ? [
+            ...pg.editDiffs,
+            {
+              fieldKey: key,
+              fieldLabel: prevField.label,
+              initialRawOcr: initialRawOcr || "",
+              previousNepali: prevField.nepali,
+              correctedNepali: nextField.nepali,
+              previousEnglish: prevField.english,
+              correctedEnglish: nextField.english,
+              sourceBox: nextField.sourceBox,
+              sourceConfidence: nextField.sourceConfidence,
+              editedAt: new Date().toISOString(),
+            },
+          ]
+        : pg.editDiffs;
+
+      return {
+        ...d,
+        pages: {
+          ...d.pages,
+          [d.currentPage]: {
+            ...pg,
+            fields: pg.fields.map((f) => (f.key === key ? nextField : f)),
+            editDiffs: nextDiffs,
+          },
         },
-      },
-    }));
+      };
+    });
   };
 
-  const handleAssignLineToField = (fieldKey: string, text: string) => {
+  const handleAssignLineToField = (fieldKey: string, line: LineResult) => {
     if (!activeDoc || !activePageCache) return;
     updateDoc(activeDoc.id, (d) => {
       const pg = d.pages[d.currentPage];
       if (!pg.fields.some((f) => f.key === fieldKey)) return d;
-      const nextFields = applyFieldNormalization(pg.fields, fieldKey, text, { recordRawOcr: true });
+      const text = line.text.trim();
+      const nextFields = applyFieldNormalization(pg.fields, fieldKey, text, { recordRawOcr: true }).map((f) =>
+        f.key === fieldKey
+          ? {
+              ...f,
+              sourceBox: line.box,
+              sourceRecognitionBox: line.recognitionBox,
+              sourceConfidence: line.confidence,
+              sourceRawConfidence: line.rawConfidence,
+              sourceUsedPadTta: line.usedPadTta,
+              initialRawOcr: text,
+              userEdited: false,
+            }
+          : f
+      );
       return {
         ...d,
         pages: {
@@ -536,6 +641,47 @@ export default function App() {
     a.click();
   };
 
+  const datasetItemCounts = packet.reduce(
+    (acc, doc) => {
+      for (const pg of Object.values(doc.pages)) {
+        acc.verified += pg.fields.filter((f) => f.userEdited && f.nepali.trim() && f.sourceBox).length;
+        acc.hard += pg.droppedLines.length;
+      }
+      return acc;
+    },
+    { verified: 0, hard: 0 }
+  );
+  const totalExportItems = datasetItemCounts.verified + datasetItemCounts.hard;
+
+  const handleExportDataset = async () => {
+    if (isExportingDataset || packet.length === 0) return;
+    setIsExportingDataset(true);
+    try {
+      const pageInputs: ExportPageInput[] = [];
+      for (const doc of packet) {
+        for (const [pageKey, pg] of Object.entries(doc.pages)) {
+          const pageNumber = Number(pageKey);
+          pageInputs.push({
+            docId: doc.id,
+            docName: doc.name,
+            pageNumber,
+            docType: pg.docType,
+            blurBoost: pg.blurBoost,
+            suppressRedMarks: pg.suppressRedMarks,
+            fields: pg.fields,
+            droppedLines: pg.droppedLines,
+            rawCanvas: rawCanvasesRef.current.get(`${doc.id}:${pageNumber}`) ?? null,
+          });
+        }
+      }
+      const bundle = await buildActiveLearningBundle(pageInputs);
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      downloadZipBytes(bundle.zipBytes, `pebble-lantern-dataset-${stamp}.zip`);
+    } finally {
+      setIsExportingDataset(false);
+    }
+  };
+
   return (
     <div className="h-screen flex flex-col bg-[#FAF8F5] text-[#191C20] overflow-hidden">
       <input
@@ -578,6 +724,7 @@ export default function App() {
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
+                        releaseDocCanvases(doc.id);
                         setPacket((prev) => {
                           const next = prev.filter((x) => x.id !== doc.id);
                           if (activeId === doc.id) setActiveId(next[0]?.id ?? null);
@@ -739,7 +886,6 @@ export default function App() {
                 <Languages className="w-3.5 h-3.5" />
                 <span>{activeProvider.isOffline ? "Offline" : "External"}</span>
               </button>
-
               {(tab === "text" || tab === "markdown" || tab === "json") && (
                 <>
                   <button
@@ -760,6 +906,25 @@ export default function App() {
                   </button>
                 </>
               )}
+              <button
+                type="button"
+                disabled={isExportingDataset || packet.length === 0}
+                onClick={handleExportDataset}
+                title={
+                  packet.length === 0
+                    ? "Open and edit a document to export an active-learning dataset bundle"
+                    : `Export ZIP (${datasetItemCounts.verified} verified edits, ${datasetItemCounts.hard} dropped lines)`
+                }
+                className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-xs font-semibold text-[#1B365D] hover:bg-white disabled:opacity-45 cursor-pointer"
+              >
+                <Archive className="w-3.5 h-3.5" />
+                <span>{isExportingDataset ? "Exporting…" : "Export Dataset"}</span>
+                {totalExportItems > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-[#1B365D] text-white text-[10px] tabular-nums">
+                    {totalExportItems}
+                  </span>
+                )}
+              </button>
             </div>
           </div>
 
