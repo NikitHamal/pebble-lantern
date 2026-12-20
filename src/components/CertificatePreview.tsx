@@ -1,10 +1,13 @@
 import React, { useState } from "react";
 import { Check, Copy, Download, Printer } from "lucide-react";
 import { DOC_META, type DocType, type ExtractedField } from "../lib/docParsers";
+import type { TableResult } from "../lib/ocrClient";
+import { ensureTableCells } from "../lib/table";
 
 interface CertificatePreviewProps {
   docType: DocType;
   fields: ExtractedField[];
+  tables?: TableResult[];
 }
 
 export function escapeHtml(value: string): string {
@@ -72,7 +75,97 @@ export function splitDualDateParts(raw: string): { bs: DateParts; ad: DateParts 
   return { bs: EMPTY_DATE_PARTS, ad: parts };
 }
 
-export function buildCertificateDocHtml(docType: DocType, fields: ExtractedField[]): string {
+function getTranslatedCellText(cell: { text: string; english?: string }): string {
+  const en = cell.english?.trim();
+  if (en) return en;
+  return cell.text?.trim() || "";
+}
+
+function getScheduleHeading(docType: DocType, index: number, total: number): string {
+  const base =
+    docType === "lalpurja"
+      ? "Land Ownership Schedule"
+      : docType === "tax_clearance"
+      ? "Tax Assessment Schedule"
+      : docType === "tax_receipt"
+      ? "Tax Payment Schedule"
+      : "Detected Schedule";
+  return total > 1 ? `${base} (${index + 1})` : base;
+}
+
+function tableHasContent(tbl: TableResult): boolean {
+  const cells = ensureTableCells(tbl);
+  return cells.some((c) => Boolean(getTranslatedCellText(c)));
+}
+
+function renderDocTablesHtml(docType: DocType, tables: TableResult[]): string {
+  const nonEmpty = tables.filter(tableHasContent);
+  if (!nonEmpty.length) return "";
+  return nonEmpty
+    .map((tbl, idx) => {
+      const cells = ensureTableCells(tbl);
+      const rowCount = Math.max(tbl.rows || 0, tbl.grid.length);
+      const rowsHtml: string[] = [];
+      for (let r = 0; r < rowCount; r++) {
+        const isHeader = r === 0;
+        const rowCells = cells.filter((c) => c.row === r).sort((a, b) => a.col - b.col);
+        if (!rowCells.length) continue;
+        const cellsHtml = rowCells
+          .map((cell) => {
+            const tag = isHeader ? "th" : "td";
+            const attrs: string[] = [];
+            if (cell.rowSpan > 1) attrs.push(`rowspan="${cell.rowSpan}"`);
+            if (cell.colSpan > 1) attrs.push(`colspan="${cell.colSpan}"`);
+            const attrStr = attrs.length ? ` ${attrs.join(" ")}` : "";
+            const style = isHeader
+              ? "padding:5px 8px;border:1px solid #000;font-weight:bold;background:#f3f3f3;text-align:left;vertical-align:top;"
+              : "padding:5px 8px;border:1px solid #000;text-align:left;vertical-align:top;";
+            const text = getTranslatedCellText(cell);
+            return `<${tag}${attrStr} style="${style}">${escapeHtml(text || "—")}</${tag}>`;
+          })
+          .join("");
+        rowsHtml.push(`<tr>${cellsHtml}</tr>`);
+      }
+      const heading = getScheduleHeading(docType, idx, nonEmpty.length);
+      return `<div style="margin-top:16px;"><div style="font-weight:bold;font-size:11pt;margin-bottom:6px;">${escapeHtml(heading)}</div><table style="width:100%;border-collapse:collapse;font-size:10pt;">${rowsHtml.join("")}</table></div>`;
+    })
+    .join("");
+}
+
+export function buildCertificatePlainText(
+  docType: DocType,
+  fields: ExtractedField[],
+  tables: TableResult[] = []
+): string {
+  const meta = DOC_META[docType];
+  const lines: string[] = [
+    meta.headerTop,
+    meta.headerSub,
+    meta.certTitle,
+    "",
+    ...fields.filter((f) => f.english.trim()).map((f) => `${f.label}: ${f.english}`),
+  ];
+
+  const nonEmpty = tables.filter(tableHasContent);
+  nonEmpty.forEach((tbl, idx) => {
+    const cells = ensureTableCells(tbl);
+    const rowCount = Math.max(tbl.rows || 0, tbl.grid.length);
+    lines.push("", getScheduleHeading(docType, idx, nonEmpty.length));
+    for (let r = 0; r < rowCount; r++) {
+      const rowCells = cells.filter((c) => c.row === r).sort((a, b) => a.col - b.col);
+      if (!rowCells.length) continue;
+      lines.push(rowCells.map((c) => getTranslatedCellText(c) || "—").join(" | "));
+    }
+  });
+
+  return lines.join("\n");
+}
+
+export function buildCertificateDocHtml(
+  docType: DocType,
+  fields: ExtractedField[],
+  tables: TableResult[] = []
+): string {
   const meta = DOC_META[docType];
   const getVal = (key: string, fallback = "") =>
     fields.find((f) => f.key === key)?.english?.trim() || fallback;
@@ -85,6 +178,7 @@ export function buildCertificateDocHtml(docType: DocType, fields: ExtractedField
   ]
     .filter(Boolean)
     .join(", ");
+  const tablesHtml = renderDocTablesHtml(docType, tables);
 
   return docType === "citizenship"
     ? `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Nepali Citizenship Certificate</title></head>
@@ -164,6 +258,7 @@ export function buildCertificateDocHtml(docType: DocType, fields: ExtractedField
               </tr>
             </table>
             <div style="font-size:10pt;">If found in lost condition, please handover this certificate to the District Administration Office or Police Office nearby you.</div>
+            ${tablesHtml}
           </body></html>`
     : `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(meta.certTitle)}</title></head>
           <body style="font-family:'Times New Roman',Georgia,serif;max-width:720px;margin:28px auto;color:#000;font-size:11pt;line-height:1.45;">
@@ -181,12 +276,18 @@ export function buildCertificateDocHtml(docType: DocType, fields: ExtractedField
                 )
                 .join("")}
             </table>
+            ${tablesHtml}
           </body></html>`;
 }
 
-export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType, fields }) => {
+export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
+  docType,
+  fields,
+  tables = [],
+}) => {
   const [copied, setCopied] = useState(false);
   const meta = DOC_META[docType];
+  const nonEmptyTables = tables.filter(tableHasContent);
 
   const getVal = (key: string, fallback = "") =>
     fields.find((f) => f.key === key)?.english?.trim() || fallback;
@@ -200,14 +301,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
   ]
     .filter(Boolean)
     .join(", ");
-  const buildPlainText = () =>
-    [
-      meta.headerTop,
-      meta.headerSub,
-      meta.certTitle,
-      "",
-      ...fields.filter((f) => f.english.trim()).map((f) => `${f.label}: ${f.english}`),
-    ].join("\n");
+  const buildPlainText = () => buildCertificatePlainText(docType, fields, tables);
 
   const handleCopy = async () => {
     await navigator.clipboard.writeText(buildPlainText());
@@ -216,7 +310,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
   };
 
   const handleDownloadDoc = () => {
-    const html = buildCertificateDocHtml(docType, fields);
+    const html = buildCertificateDocHtml(docType, fields, tables);
 
     const blob = new Blob([html], { type: "application/msword" });
     const a = document.createElement("a");
@@ -447,6 +541,49 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
               If found in lost condition, please handover this certificate to the District Administration Office or Police
               Office nearby you.
             </div>
+            {nonEmptyTables.length > 0 && (
+              <div className="mt-4 space-y-3">
+                {nonEmptyTables.map((tbl, idx) => {
+                  const cells = ensureTableCells(tbl);
+                  const rowCount = Math.max(tbl.rows || 0, tbl.grid.length);
+                  return (
+                    <div key={idx}>
+                      <div className="font-bold text-[12.5px] mb-1">
+                        {getScheduleHeading(docType, idx, nonEmptyTables.length)}
+                      </div>
+                      <table className="w-full border-collapse border border-black text-[11.5px]">
+                        <tbody>
+                          {Array.from({ length: rowCount }, (_, r) => {
+                            const isHeader = r === 0;
+                            const rowCells = cells
+                              .filter((c) => c.row === r)
+                              .sort((a, b) => a.col - b.col);
+                            if (!rowCells.length) return null;
+                            return (
+                              <tr key={r} className={isHeader ? "bg-[#F3EFE8] font-bold" : undefined}>
+                                {rowCells.map((cell) => {
+                                  const Tag = isHeader ? "th" : "td";
+                                  return (
+                                    <Tag
+                                      key={`${cell.row}-${cell.col}`}
+                                      rowSpan={cell.rowSpan > 1 ? cell.rowSpan : undefined}
+                                      colSpan={cell.colSpan > 1 ? cell.colSpan : undefined}
+                                      className="py-1 px-2 border border-black text-left align-top"
+                                    >
+                                      {getTranslatedCellText(cell) || "—"}
+                                    </Tag>
+                                  );
+                                })}
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         ) : (
           <div className="print-only-sheet font-cert mx-auto max-w-[680px] bg-white border border-[#DFD8CC] p-6 text-[#000] text-[13px]">
@@ -472,6 +609,49 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({ docType,
                   ))}
               </tbody>
             </table>
+            {nonEmptyTables.length > 0 && (
+              <div className="mt-4 space-y-3">
+                {nonEmptyTables.map((tbl, idx) => {
+                  const cells = ensureTableCells(tbl);
+                  const rowCount = Math.max(tbl.rows || 0, tbl.grid.length);
+                  return (
+                    <div key={idx}>
+                      <div className="font-bold text-[13px] mb-1.5">
+                        {getScheduleHeading(docType, idx, nonEmptyTables.length)}
+                      </div>
+                      <table className="w-full border-collapse border border-black text-[12px]">
+                        <tbody>
+                          {Array.from({ length: rowCount }, (_, r) => {
+                            const isHeader = r === 0;
+                            const rowCells = cells
+                              .filter((c) => c.row === r)
+                              .sort((a, b) => a.col - b.col);
+                            if (!rowCells.length) return null;
+                            return (
+                              <tr key={r} className={isHeader ? "bg-[#F3EFE8] font-bold" : undefined}>
+                                {rowCells.map((cell) => {
+                                  const Tag = isHeader ? "th" : "td";
+                                  return (
+                                    <Tag
+                                      key={`${cell.row}-${cell.col}`}
+                                      rowSpan={cell.rowSpan > 1 ? cell.rowSpan : undefined}
+                                      colSpan={cell.colSpan > 1 ? cell.colSpan : undefined}
+                                      className="py-1.5 px-2 border border-black text-left align-top"
+                                    >
+                                      {getTranslatedCellText(cell) || "—"}
+                                    </Tag>
+                                  );
+                                })}
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
       </div>
