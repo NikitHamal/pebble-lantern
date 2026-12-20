@@ -11,19 +11,19 @@ import {
   applySoftBlurBoost,
   dbBoxes,
   dbInputSize,
-  estimateSkewAngle,
+  estimateRgbaSkew,
   flatten,
   mergeRows,
   readingOrder,
   resizeRegion,
-  rotateRgba,
+  rotateRgbaBounded,
   shouldSuppressRed,
   splitTallBoxes,
   splitWideBox,
   suppressRedMarks,
-  unrotateBox,
   type Box,
 } from "./detect";
+import { boundedSize } from "./limits";
 import { orderRegions } from "./layout";
 import {
   BATCH_MAX_SIZE,
@@ -44,9 +44,15 @@ import {
   type Groups,
   type LineResult,
 } from "./recognition";
-import { boxInsideTables, detectTables, toMarkdownTable } from "./table";
+import {
+  boxInsideTables,
+  detectTables,
+  toMarkdownTable,
+  type TableCellResult,
+  type TableResult,
+} from "./table";
 
-export type { LineResult };
+export type { LineResult, TableCellResult, TableResult };
 export type LayoutMode = "auto" | "notebook" | "line" | "scene";
 export type RunOptions = {
   denoise?: boolean;
@@ -54,20 +60,10 @@ export type RunOptions = {
   deskew?: boolean;
   blurBoost?: boolean;
 };
-export type TableCellResult = {
-  row: number;
-  col: number;
-  rowSpan: number;
-  colSpan: number;
-  text: string;
-};
-export type TableResult = {
+export type DocBlock = {
   box: Box;
-  rows: number;
-  cols: number;
-  grid: string[][];
-  cells: TableCellResult[];
-  markdown: string;
+  text: string;
+  kind?: "prose" | "table";
 };
 
 type Geometry = { height: number; wstretch: number; wmax: number };
@@ -97,9 +93,11 @@ type WorkerIn =
 type WorkerOut =
   | { type: "cache-status"; cached: boolean }
   | { type: "status"; jobId: number; text: string; downloadPct?: number | null; cached?: boolean }
+  | { type: "prepared"; jobId: number; deskewAngle: number; width: number; height: number; rgba: ArrayBuffer }
   | { type: "line"; jobId: number; line: LineResult }
+  | { type: "lines"; jobId: number; lines: LineResult[] }
   | { type: "table"; jobId: number; table: TableResult }
-  | { type: "done"; jobId: number; lines: LineResult[]; droppedLines: LineResult[]; tables: TableResult[]; plainText: string; totalMs: number; cached: boolean }
+  | { type: "done"; jobId: number; lines: LineResult[]; droppedLines: LineResult[]; tables: TableResult[]; plainText: string; proseText?: string; totalMs: number; cached: boolean }
   | { type: "error"; jobId: number; message: string };
 
 export const CACHE_NAME =
@@ -214,8 +212,63 @@ let detectorPromise: Promise<ort.InferenceSession> | null = null;
 let latestJobId = 0;
 const downloadProgress = new DownloadProgressTracker();
 
-function post(msg: WorkerOut) {
-  (self as unknown as DedicatedWorkerGlobalScope).postMessage(msg);
+function post(msg: WorkerOut, transfer?: Transferable[]) {
+  const scope = self as unknown as DedicatedWorkerGlobalScope;
+  if (transfer && transfer.length > 0) {
+    scope.postMessage(msg, transfer);
+  } else {
+    scope.postMessage(msg);
+  }
+}
+
+function deskewRgbaForWorker(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  angleDeg: number
+): { rgba: Uint8ClampedArray; width: number; height: number } {
+  if (typeof OffscreenCanvas !== "undefined" && typeof ImageData !== "undefined") {
+    try {
+      const rad = (angleDeg * Math.PI) / 180;
+      const rotW = Math.ceil(width * Math.abs(Math.cos(rad)) + height * Math.abs(Math.sin(rad)));
+      const rotH = Math.ceil(width * Math.abs(Math.sin(rad)) + height * Math.abs(Math.cos(rad)));
+      const bounded = boundedSize(rotW, rotH);
+      const outW = bounded.width;
+      const outH = bounded.height;
+      const drawScale = Math.min(1, outW / rotW, outH / rotH);
+
+      const src = new OffscreenCanvas(width, height);
+      const sctx = src.getContext("2d");
+      const dst = new OffscreenCanvas(outW, outH);
+      const dctx = dst.getContext("2d", { willReadFrequently: true });
+      if (sctx && dctx) {
+        sctx.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0);
+        dctx.fillStyle = "#ffffff";
+        dctx.fillRect(0, 0, outW, outH);
+        dctx.save();
+        dctx.translate(outW / 2, outH / 2);
+        if (drawScale < 1) {
+          dctx.scale(drawScale, drawScale);
+        }
+        dctx.rotate(rad);
+        dctx.drawImage(src, -width / 2, -height / 2);
+        dctx.restore();
+        const outData = dctx.getImageData(0, 0, outW, outH).data;
+        src.width = 0;
+        src.height = 0;
+        dst.width = 0;
+        dst.height = 0;
+        return { rgba: outData, width: outW, height: outH };
+      }
+      src.width = 0;
+      src.height = 0;
+      dst.width = 0;
+      dst.height = 0;
+    } catch {
+      // Fall through to typed-array rotation
+    }
+  }
+  return rotateRgbaBounded(rgba, width, height, angleDeg, 255);
 }
 
 function configureOrt(baseUrl: string) {
@@ -1000,15 +1053,19 @@ export async function recognizeBoxes(
 
 export function finalizeDocumentOrder(
   rawLines: LineResult[],
-  docBlocks: { box: Box; text: string }[],
+  docBlocks: DocBlock[],
   hasTables: boolean,
   mapLine: (line: LineResult) => LineResult
-): { orderedLines: LineResult[]; plainText: string } {
+): { orderedLines: LineResult[]; plainText: string; proseText: string } {
   const orderedRawLines = orderRegions(rawLines);
   const orderedLines = orderedRawLines.map(mapLine);
   const orderedBlocks = hasTables ? orderRegions(docBlocks) : orderedRawLines;
   const plainText = orderedBlocks.map((b) => b.text).join("\n\n");
-  return { orderedLines, plainText };
+  const proseBlocks = hasTables
+    ? orderRegions(docBlocks).filter((b) => b.kind !== "table")
+    : orderedRawLines.filter((l) => !l.isTableCell);
+  const proseText = proseBlocks.map((b) => b.text).join("\n\n");
+  return { orderedLines, plainText, proseText };
 }
 
 export async function checkCached(baseUrl: string): Promise<boolean> {
@@ -1075,30 +1132,44 @@ if (typeof self !== "undefined") {
 
       post({ type: "status", jobId, text: "Preparing & deskewing page…", downloadPct: null });
       let workRgba: Uint8ClampedArray = rgba;
-      let appliedDeskew = 0;
+      let workW = width;
+      let workH = height;
       if (enableDeskew && effectiveMode !== "line") {
-        const quickLum = suppressRedMarks(rgba, width, height, false);
-        const skew = estimateSkewAngle(quickLum, width, height, 15);
+        const skew = estimateRgbaSkew(rgba, width, height, 15);
         if (Math.abs(skew) >= 0.5) {
-          appliedDeskew = -skew;
-          workRgba = rotateRgba(rgba, width, height, appliedDeskew, 250);
+          const rotated = deskewRgbaForWorker(rgba, width, height, -skew);
+          workRgba = rotated.rgba;
+          workW = rotated.width;
+          workH = rotated.height;
+          if (latestJobId !== jobId) return;
+          const preparedBuffer = workRgba.slice().buffer;
+          post(
+            {
+              type: "prepared",
+              jobId,
+              deskewAngle: skew,
+              width: workW,
+              height: workH,
+              rgba: preparedBuffer,
+            },
+            [preparedBuffer]
+          );
         }
       }
-      const mapBox = (b: Box): Box =>
-        appliedDeskew ? unrotateBox(b, width, height, appliedDeskew) : b;
+      const mapBox = (b: Box): Box => b;
 
       if (enableBlurBoost) {
         workRgba = applySoftBlurBoost(workRgba);
       }
 
-      const lum = suppressRedMarks(workRgba, width, height, suppressRed);
-      const { fl: rawGray } = flatten(lum, width, height, denoise);
+      const lum = suppressRedMarks(workRgba, workW, workH, suppressRed);
+      const { fl: rawGray } = flatten(lum, workW, workH, denoise);
       if (latestJobId !== jobId) return;
 
       const rawResults: LineResult[] = [];
       const droppedLines: LineResult[] = [];
       const tableResults: TableResult[] = [];
-      const docBlocks: { box: Box; text: string }[] = [];
+      const docBlocks: DocBlock[] = [];
 
       const mapLine = (rawLine: LineResult): LineResult => ({
         ...rawLine,
@@ -1110,11 +1181,11 @@ if (typeof self !== "undefined") {
         const model = await pendingModel;
         if (latestJobId !== jobId) return;
         post({ type: "status", jobId, text: "Recognizing line…" });
-        const line = await recognizeBox(model, rawGray, width, height, [0, 0, width, height], false);
+        const line = await recognizeBox(model, rawGray, workW, workH, [0, 0, workW, workH], false);
         if (latestJobId !== jobId) return;
         if (keepLine(line)) {
           rawResults.push(line);
-          docBlocks.push({ box: line.box, text: line.text });
+          docBlocks.push({ box: line.box, text: line.text, kind: "prose" });
           post({ type: "line", jobId, line });
         } else {
           droppedLines.push(line);
@@ -1122,7 +1193,7 @@ if (typeof self !== "undefined") {
       } else {
         // 1. Detect bordered tables and erase their gridlines cleanly before recognition
         const { tables: detectedTables, cleanGray } =
-          effectiveMode === "notebook" ? detectTables(rawGray, width, height) : { tables: [], cleanGray: rawGray };
+          effectiveMode === "notebook" ? detectTables(rawGray, workW, workH) : { tables: [], cleanGray: rawGray };
 
         const det = await pendingDetector!;
         if (latestJobId !== jobId) return;
@@ -1138,7 +1209,7 @@ if (typeof self !== "undefined") {
               : "Detecting text…",
         });
 
-        let boxes = await detectBoxes(det, cleanGray, width, height);
+        let boxes = await detectBoxes(det, cleanGray, workW, workH);
         if (latestJobId !== jobId) return;
 
         if (detectedTables.length) {
@@ -1149,19 +1220,19 @@ if (typeof self !== "undefined") {
         if (effectiveMode === "notebook") {
           if (boxes.length) {
             const gapH = mode === "notebook" ? 2.2 : 0.8;
-            const split1 = splitTallBoxes(boxes, cleanGray, width, height);
-            const rows = splitTallBoxes(mergeRows(split1, gapH), cleanGray, width, height);
+            const split1 = splitTallBoxes(boxes, cleanGray, workW, workH);
+            const rows = splitTallBoxes(mergeRows(split1, gapH), cleanGray, workW, workH);
             boxes = readingOrder(
               rows.map(([x, y, w, h]) => {
                 const px = Math.round(0.35 * h), py = Math.round(0.08 * h);
                 const x0 = Math.max(0, x - px), y0 = Math.max(0, y - py);
-                const x1 = Math.min(width, x + w + px), y1 = Math.min(height, y + h + py);
+                const x1 = Math.min(workW, x + w + px), y1 = Math.min(workH, y + h + py);
                 return [x0, y0, x1 - x0, y1 - y0] as Box;
               })
             );
             linePadding = { prePaddedX: true, prePaddedY: false };
           } else if (!detectedTables.length) {
-            boxes = segmentLinesFallback(cleanGray, width, height);
+            boxes = segmentLinesFallback(cleanGray, workW, workH);
           }
         }
 
@@ -1174,8 +1245,8 @@ if (typeof self !== "undefined") {
           const rawLines = await recognizeBoxes(
             model,
             cleanGray,
-            width,
-            height,
+            workW,
+            workH,
             boxes.map((box) => ({ box, isTableCell: false, padding: linePadding })),
             jobId,
             (done, total) => {
@@ -1183,15 +1254,19 @@ if (typeof self !== "undefined") {
             }
           );
           if (!rawLines || latestJobId !== jobId) return;
+          const batchLines: LineResult[] = [];
           for (const rawLine of rawLines) {
             const line = mapLine(rawLine);
             if (keepLine(rawLine)) {
               rawResults.push(rawLine);
-              docBlocks.push({ box: rawLine.box, text: rawLine.text });
-              post({ type: "line", jobId, line });
+              docBlocks.push({ box: rawLine.box, text: rawLine.text, kind: "prose" });
+              batchLines.push(line);
             } else {
               droppedLines.push(line);
             }
+          }
+          if (batchLines.length > 0) {
+            post({ type: "lines", jobId, lines: batchLines });
           }
         }
 
@@ -1229,8 +1304,8 @@ if (typeof self !== "undefined") {
             const recognized = await recognizeBoxes(
               model,
               cleanGray,
-              width,
-              height,
+              workW,
+              workH,
               cellCropInputs,
               jobId,
               (done, total) => {
@@ -1245,6 +1320,7 @@ if (typeof self !== "undefined") {
             rawCellLines = recognized;
           }
 
+          const tableBatchLines: LineResult[] = [];
           for (let ci = 0; ci < tbl.cells.length; ci++) {
             const cell = tbl.cells[ci];
             const [startIdx, endIdx] = cellCropRanges[ci];
@@ -1255,7 +1331,7 @@ if (typeof self !== "undefined") {
               if (keepLine(rawLine)) {
                 parts.push(line.text);
                 rawResults.push(rawLine);
-                post({ type: "line", jobId, line });
+                tableBatchLines.push(line);
               } else {
                 droppedLines.push(line);
               }
@@ -1271,6 +1347,9 @@ if (typeof self !== "undefined") {
               colSpan: cell.colSpan,
               text,
             });
+          }
+          if (tableBatchLines.length > 0) {
+            post({ type: "lines", jobId, lines: tableBatchLines });
           }
 
           const markdown = toMarkdownTable(grid);
@@ -1295,14 +1374,14 @@ if (typeof self !== "undefined") {
             markdown,
           };
           tableResults.push(tRes);
-          docBlocks.push({ box: tbl.box, text: markdown });
+          docBlocks.push({ box: tbl.box, text: markdown, kind: "table" });
           post({ type: "table", jobId, table: tRes });
         }
       }
 
       if (latestJobId !== jobId) return;
       // Sort final document output in deskewed coordinates before unrotating boxes for overlay display
-      const { orderedLines, plainText } = finalizeDocumentOrder(
+      const { orderedLines, plainText, proseText } = finalizeDocumentOrder(
         rawResults,
         docBlocks,
         tableResults.length > 0,
@@ -1316,6 +1395,7 @@ if (typeof self !== "undefined") {
         droppedLines,
         tables: tableResults,
         plainText,
+        proseText,
         totalMs: performance.now() - tStart,
         cached: await checkCached(baseUrl),
       });

@@ -24,6 +24,7 @@ export interface ExtractedField {
   sourcePrefixStripped?: boolean;
   sourceSuffixStripped?: boolean;
   userEdited?: boolean;
+  englishUserEdited?: boolean;
   badge?: string;
   group: "identity" | "address" | "family" | "property" | "financial" | "office";
 }

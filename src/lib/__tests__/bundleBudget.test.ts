@@ -4,7 +4,9 @@ import { describe, expect, it } from "vitest";
 import { createEmptyFields, type DocType } from "../docMeta";
 import { parseDocument } from "../docParsers";
 
-const ENTRY_JS_GZIP_BUDGET_KB = 85;
+// Entry chunk includes React/ReactDOM (~68 KB gzip) plus core shell, multi-page controls,
+// translation gate, and bilingual table state (~23 KB gzip). Heavy domain modules stay lazy.
+const ENTRY_JS_GZIP_BUDGET_KB = 96;
 
 const EXCLUDED_ENTRY_MODULES = [
   "src/lib/data/nepalPalikas.json",
@@ -52,7 +54,7 @@ describe("docMeta empty field templates", () => {
 });
 
 describe("production entry bundle budget and lazy chunk splitting", () => {
-  it("keeps dist/assets/index-*.js <= 85 KB gzip and excludes lazy modules", async () => {
+  it("keeps dist/assets/index-*.js <= 96 KB gzip and excludes lazy modules", async () => {
     const prevNodeEnv = process.env.NODE_ENV;
     process.env.NODE_ENV = "production";
     let result: Awaited<ReturnType<typeof build>>;

@@ -40,4 +40,27 @@ describe("Deterministic Nepali legal & administrative phrase glossary", () => {
     expect(full).toContain("District Administration Office,");
     expect(/[\u0900-\u097F]/.test(full)).toBe(false);
   });
+
+  it("matches inflected legal nouns with attached Nepali case postpositions", () => {
+    const cases: Array<[string, string]> = [
+      ["जिल्लाको", "District"],
+      ["नगरपालिकामा", "Municipality"],
+      ["करदाताले", "Taxpayer"],
+      ["कार्यालयबाट", "Office"],
+      ["जग्गाधनीले", "Landowner"],
+      ["कार्यालयद्वारा", "Office"],
+      ["जिल्लासम्म", "District"],
+      ["करदातालाई", "Taxpayer"],
+      ["प्रदेशका", "Province"],
+      ["जिल्लाकी", "District"],
+      ["जिल्ला प्रशासन कार्यालयबाट", "District Administration Office"],
+    ];
+
+    for (const [input, expected] of cases) {
+      const res = applyLegalGlossaryOnly(input);
+      expect(res.matchedCount).toBeGreaterThanOrEqual(1);
+      expect(res.hasUntranslatedDevanagari).toBe(false);
+      expect(res.english).toBe(expected);
+    }
+  });
 });

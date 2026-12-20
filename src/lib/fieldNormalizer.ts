@@ -8,6 +8,7 @@ import {
   bsToAd,
   convertNepalArea,
   formatBsDateWithAd,
+  isLikelyBsDate,
   neDigitsToAscii,
   nprToWords,
   parseBsDate,
@@ -190,7 +191,7 @@ export function normalizeFieldValue(
   }
 
   if (DATE_KEYS.has(fieldKey)) {
-    const parsed = parseBsDate(val);
+    const parsed = isLikelyBsDate(val) ? parseBsDate(val) : null;
     const ad = parsed ? bsToAd(val) : "";
     if (parsed || ad) {
       patch.english = formatBsDateWithAd(val, ad);

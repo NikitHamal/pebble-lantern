@@ -65,6 +65,7 @@ export const NEPALI_LEGAL_GLOSSARY: Readonly<Record<string, string>> = {
   "गाउँ कार्यपालिकाको कार्यालय": "Office of the Rural Municipal Executive",
   "वडा समितिको कार्यालय": "Ward Committee Office",
   "वडा कार्यालय": "Ward Office",
+  "कार्यालय": "Office",
   "राजस्व शाखा": "Revenue Section",
   "कार्यालयको छाप": "Office Seal",
 
@@ -236,9 +237,11 @@ function getGlossaryMatcher(): GlossaryMatcher {
   for (const [k, v] of Object.entries(NEPALI_LEGAL_GLOSSARY)) {
     normalizedGlossary[neDigitsToAscii(k)] = v;
   }
+  const nepaliPostpositions = ["द्वारा", "सम्म", "बाट", "लाई", "को", "का", "की", "मा", "ले"] as const;
+  const postpositionPattern = nepaliPostpositions.map(escapeRegExp).join("|");
   const sortedGlossaryKeys = Object.keys(normalizedGlossary).sort((a, b) => b.length - a.length);
   const glossaryRegex = new RegExp(
-    `(?<![\\u0900-\\u0963\\u0966-\\u097F])(${sortedGlossaryKeys.map(escapeRegExp).join("|")})(?![\\u0900-\\u0963\\u0966-\\u097F])`,
+    `(?<![\\u0900-\\u0963\\u0966-\\u097F])(${sortedGlossaryKeys.map(escapeRegExp).join("|")})(?:(${postpositionPattern}))?(?![\\u0900-\\u0963\\u0966-\\u097F])`,
     "g"
   );
   glossaryMatcherCache = { normalizedGlossary, glossaryRegex };
@@ -258,9 +261,10 @@ export function applyLegalGlossaryOnly(input: string): GlossaryMatchResult {
   let matchedCount = 0;
   let text = neDigitsToAscii(input);
 
-  // 1. Longest-match exact glossary phrases first (so "जिल्ला प्रशासन कार्यालय" matches before "जिल्ला").
-  text = text.replace(glossaryRegex, (match) => {
-    const replacement = normalizedGlossary[match];
+  // 1. Longest-match exact glossary phrases first (so "जिल्ला प्रशासन कार्यालय" matches before "जिल्ला"),
+  //    tolerating common attached Nepali case postpositions (e.g. जिल्लाको, करदाताले, कार्यालयबाट).
+  text = text.replace(glossaryRegex, (match, key: string) => {
+    const replacement = normalizedGlossary[key];
     if (replacement) {
       matchedCount++;
       return replacement;
@@ -301,7 +305,11 @@ export function translateLegalPhrase(input: string): string {
 
   // Only transliterate contiguous Devanagari spans so already-translated English phrases stay verbatim.
   return english
-    .replace(/[\u0900-\u097F]+(?:\s+[\u0900-\u097F]+)*/g, (devaSpan) => transliterateDeva(devaSpan))
+    .replace(/[\u0900-\u097F]+(?:\s+[\u0900-\u097F]+)*/g, (devaSpan, offset: number, fullStr: string) => {
+      const before = fullStr.slice(0, offset).trimEnd();
+      const isSentenceStart = before.length === 0 || /[.!?।॥\n]$/.test(before);
+      return transliterateDeva(devaSpan, isSentenceStart ? undefined : { titleCase: false });
+    })
     .replace(/\s+/g, " ")
     .replace(/\s+([,.:;])/g, "$1")
     .trim();

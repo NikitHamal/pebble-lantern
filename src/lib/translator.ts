@@ -6,8 +6,16 @@
    - External provider errors fall back cleanly to the offline glossary without data loss. */
 
 import type { ExtractedField } from "./docParsers";
-import { bsToAd, neDigitsToAscii } from "./nepaliGazetteer";
+import {
+  bsToAd,
+  convertNepalArea,
+  formatBsDateWithAd,
+  isLikelyBsDate,
+  neDigitsToAscii,
+  parseBsDate,
+} from "./nepaliGazetteer";
 import { translateLegalPhrase } from "./nepaliLegalGlossary";
+import { ensureTableCells, rebuildTableDerived, type TableResult } from "./table";
 
 export type ProtectedEntityKind = "district" | "local_level" | "person" | "date" | "amount" | "other";
 
@@ -43,6 +51,55 @@ interface LockedSpan {
   replacement: string;
 }
 
+const DEVA_CHAR_START = /^[\u0900-\u0963\u0966-\u097F]/;
+const DEVA_CHAR_END = /[\u0900-\u0963\u0966-\u097F]$/;
+const ASCII_WORD_START = /^[A-Za-z0-9_]/;
+const ASCII_WORD_END = /[A-Za-z0-9_]$/;
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildEntityBoundaryRegex(src: string): RegExp {
+  const prefix = DEVA_CHAR_START.test(src)
+    ? "(?<![\\u0900-\\u0963\\u0966-\\u097F])"
+    : ASCII_WORD_START.test(src)
+    ? "(?<![A-Za-z0-9_])"
+    : "";
+  const suffix = DEVA_CHAR_END.test(src)
+    ? "(?![\\u0900-\\u0963\\u0966-\\u097F])"
+    : ASCII_WORD_END.test(src)
+    ? "(?![A-Za-z0-9_])"
+    : "";
+  return new RegExp(`${prefix}${escapeRegExp(src)}${suffix}`, "g");
+}
+
+/** Extracts the local clause around a date match on the same line for calendar disambiguation. */
+function getDateLocalContext(text: string, matchIndex: number, matchLength: number): string {
+  const lineStart = text.lastIndexOf("\n", matchIndex - 1) + 1;
+  const rawLineEnd = text.indexOf("\n", matchIndex + matchLength);
+  const lineEnd = rawLineEnd === -1 ? text.length : rawLineEnd;
+
+  const before = text.slice(lineStart, matchIndex);
+  const lastClauseBreak = Math.max(
+    before.lastIndexOf(","),
+    before.lastIndexOf(";"),
+    before.lastIndexOf("/"),
+    before.lastIndexOf("|")
+  );
+  const prefix = lastClauseBreak >= 0 ? before.slice(lastClauseBreak + 1) : before.slice(-40);
+
+  const after = text.slice(matchIndex + matchLength, lineEnd);
+  const nextClauseBreak = after.search(/[,;/|]/);
+  const suffix = (nextClauseBreak >= 0 ? after.slice(0, nextClauseBreak) : after).slice(0, 20);
+
+  return `${prefix} ${suffix}`.trim();
+}
+
+/** Validates that a user-configured external translation endpoint is a complete http(s) URL. */
+import { collectEntitiesFromFields, isValidHttpUrl } from "./translationGate";
+export { collectEntitiesFromFields, isValidHttpUrl };
+
 /**
  * Automatically detects B.S. dates and NPR amounts in free-form text and combines them
  * with caller-supplied snapped entities, replacing each occurrence with a stable placeholder token.
@@ -68,14 +125,21 @@ export function protectEntities(
   for (const ent of sortedEntities) {
     const src = ent.source.trim();
     if (!maskedText.includes(src)) continue;
+    const pattern = buildEntityBoundaryRegex(src);
+    if (!pattern.test(maskedText)) continue;
+    pattern.lastIndex = 0;
     const token = lockValue(ent.replacement.trim());
-    maskedText = maskedText.split(src).join(token);
+    maskedText = maskedText.replace(pattern, () => token);
   }
 
-  // 2. Lock inline B.S. dates (e.g. "२०८१-०९-१५" or "2081/09/15") if not already locked.
+  // 2. Lock inline B.S. dates (e.g. "२०८१-०९-१५" or "2081/09/15") while preserving Gregorian A.D. dates.
   maskedText = maskedText.replace(
     /(?:२०|१९|20|19)[०-९0-9]{2}[-/.][०-९0-9]{1,2}[-/.][०-९0-9]{1,2}/g,
-    (match) => {
+    (match, offset: number, fullStr: string) => {
+      const localContext = getDateLocalContext(fullStr, offset, match.length);
+      if (!isLikelyBsDate(match, localContext)) {
+        return match;
+      }
       const ad = bsToAd(match);
       const formatted = ad ? `${neDigitsToAscii(match)} B.S. (${ad})` : neDigitsToAscii(match);
       return lockValue(formatted);
@@ -109,47 +173,6 @@ export function restoreEntities(translatedText: string, spans: readonly LockedSp
   return out;
 }
 
-/** Collects snapped districts, local levels, person names, dates, and NPR amounts from extracted fields. */
-export function collectEntitiesFromFields(fields: readonly ExtractedField[]): ProtectedEntity[] {
-  const entities: ProtectedEntity[] = [];
-  const seen = new Set<string>();
-
-  const pushEntity = (source: string | undefined, replacement: string | undefined, kind: ProtectedEntityKind) => {
-    const s = source?.trim();
-    const r = replacement?.trim();
-    if (!s || !r || s.length < 2) return;
-    const key = `${s}=>${r}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    entities.push({ source: s, replacement: r, kind });
-  };
-
-  for (const f of fields) {
-    if (!f.english?.trim()) continue;
-    let kind: ProtectedEntityKind | null = null;
-    if (f.key === "district" || f.key === "birthDistrict") kind = "district";
-    else if (f.key === "municipality" || f.key === "birthMunicipality") kind = "local_level";
-    else if (
-      ["fullName", "fatherName", "motherName", "spouseName", "issuingOfficer", "ownerName", "taxpayerName", "applicantName"].includes(
-        f.key
-      )
-    ) {
-      kind = "person";
-    } else if (["dateOfBirth", "issueDate", "paymentDate"].includes(f.key)) {
-      kind = "date";
-    } else if (["totalPaid", "taxableIncome", "taxPaid"].includes(f.key)) {
-      kind = "amount";
-    }
-    if (!kind) continue;
-
-    pushEntity(f.nepali, f.english, kind);
-    if (f.rawOcr && f.rawOcr !== f.nepali) {
-      pushEntity(f.rawOcr, f.english, kind);
-    }
-  }
-
-  return entities;
-}
 
 /** Default 100% offline translator backed by the legal glossary and 753-level gazetteer. */
 export class OfflineGlossaryTranslator implements TranslationProvider {
@@ -189,7 +212,9 @@ export function createHttpTranslationProvider(config: HttpTranslatorConfig): Tra
     name: config.name?.trim() || "Custom Translation Endpoint",
     isOffline: false,
     async translate(text: string, options?: TranslationOptions): Promise<string> {
-      if (!endpoint) throw new Error("Translation endpoint URL is empty.");
+      if (!isValidHttpUrl(endpoint)) {
+        throw new Error("Translation endpoint URL must be a valid http(s) URL.");
+      }
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (config.apiKey?.trim()) {
         headers.Authorization = `Bearer ${config.apiKey.trim()}`;
@@ -256,6 +281,14 @@ export async function translateTextWithProtection(
       usedFallback: false,
     };
   } catch (err: unknown) {
+    if (options?.signal?.aborted) {
+      return {
+        text: "",
+        providerId: provider.id,
+        usedFallback: false,
+        error: "Aborted",
+      };
+    }
     const fallbackText = await defaultOfflineTranslator.translate(text, options);
     return {
       text: fallbackText,
@@ -264,4 +297,219 @@ export async function translateTextWithProtection(
       error: err instanceof Error ? err.message : String(err),
     };
   }
+}
+
+export interface TableTranslationOptions extends TranslationOptions {
+  /** Known district (Nepali or English) used to disambiguate 3-part Nepal land area tuples. */
+  district?: string;
+}
+
+export interface TableTranslationResult {
+  table: TableResult;
+  providerId: string;
+  usedFallback: boolean;
+  error?: string;
+}
+
+export interface TablesTranslationResult {
+  tables: TableResult[];
+  providerId: string;
+  usedFallback: boolean;
+  error?: string;
+}
+
+const BS_DATE_CELL_RE = /^(?:२०|१९|20|19)[०-९0-9]{2}[-/.][०-९0-9]{1,2}[-/.][०-९0-9]{1,2}$/;
+const EXPLICIT_AREA_CELL_RE =
+  /रोपनी|आना|पैसा|दाम|बिघा|विघा|कट्ठा|कठ्ठा|धुर|वर्ग\s*मि(?:टर|\.)?|व\.?\s*मि\.?|ropani|aana|bigha|kattha|dhur|sq\.?\s*m/i;
+const FOUR_PART_AREA_CELL_RE =
+  /^[०-९0-9]+\s*[-/.]\s*[०-९0-9]+\s*[-/.]\s*[०-९0-9]+\s*[-/.]\s*[०-९0-9]+$/;
+const THREE_PART_AREA_CELL_RE =
+  /^[०-९0-9]+\s*[-/.]\s*[०-९0-9]+\s*[-/.]\s*[०-९0-9]+$/;
+const NPR_AMOUNT_CELL_RE =
+  /^(?:रु\.?|रू\.?|NPR|Rs\.?)\s*[०-९0-9][०-९0-9,]*(?:\.[०-९0-9]{1,2})?(?:\/-)?$/i;
+const DEVANAGARI_LETTER_RE = /[\u0900-\u0963\u0970-\u097F]/;
+
+function tryNormalizeDeterministicCell(
+  trimmed: string,
+  context?: { district?: string; header?: string }
+): string | null {
+  if (!trimmed) return "";
+
+  // 1. Standalone B.S. date -> B.S. (A.D.)
+  if (BS_DATE_CELL_RE.test(trimmed) && isLikelyBsDate(trimmed, context?.header)) {
+    const parsed = parseBsDate(trimmed);
+    const ad = parsed ? bsToAd(trimmed) : "";
+    return formatBsDateWithAd(trimmed, ad);
+  }
+
+  // 2. Land area (4-part Ropani tuple, explicit unit keywords, or 3-part tuple under Area header)
+  const isAreaHeader = Boolean(context?.header && /क्षेत्रफल|area/i.test(context.header));
+  if (
+    EXPLICIT_AREA_CELL_RE.test(trimmed) ||
+    FOUR_PART_AREA_CELL_RE.test(trimmed) ||
+    (isAreaHeader && THREE_PART_AREA_CELL_RE.test(trimmed))
+  ) {
+    const conv = convertNepalArea(trimmed, context?.district ? { district: context.district } : undefined);
+    if (conv) {
+      return `${neDigitsToAscii(trimmed)} (${conv})`;
+    }
+  }
+
+  // 3. Explicit NPR amount
+  if (NPR_AMOUNT_CELL_RE.test(trimmed)) {
+    const numPart = neDigitsToAscii(trimmed)
+      .replace(/^(?:रु\.?|रू\.?|NPR|Rs\.?)\s*/i, "")
+      .replace(/\/-$/, "")
+      .trim();
+    return `NPR ${numPart}`;
+  }
+
+  // 4. Pure numeric / code / punctuation cell without Devanagari letters (e.g. plot no, sheet no, fiscal year, amount)
+  if (!DEVANAGARI_LETTER_RE.test(trimmed)) {
+    return neDigitsToAscii(trimmed);
+  }
+
+  return null;
+}
+
+/**
+ * Synchronously translates/normalizes a single table cell offline using domain normalizers
+ * (B.S. dates, Nepal land areas, NPR amounts, Nepali digits) and the deterministic legal glossary.
+ */
+export function normalizeTableCellOffline(
+  text: string,
+  context?: { district?: string; header?: string; entities?: readonly ProtectedEntity[] }
+): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+  const deterministic = tryNormalizeDeterministicCell(trimmed, context);
+  if (deterministic !== null) return deterministic;
+  const { maskedText, spans } = protectEntities(trimmed, context?.entities);
+  return restoreEntities(translateLegalPhrase(maskedText), spans);
+}
+
+const TABLE_CELL_BATCH_DELIMITER = "\n___CELL_BREAK___\n";
+const TABLE_CELL_BATCH_SPLIT_RE = /\s*___\s*CELL_BREAK\s*___\s*/i;
+
+/**
+ * Translates all non-overridden cells of a single detected table.
+ * - Preserves `englishOverridden` manual edits verbatim.
+ * - Applies domain normalizers for Nepali digits, B.S. dates, NPR amounts, and Nepal land areas.
+ * - Batches free-form Nepali cells into a single delimited request per table for external HTTP providers.
+ */
+export async function translateTable(
+  table: TableResult,
+  provider: TranslationProvider = defaultOfflineTranslator,
+  options?: TableTranslationOptions
+): Promise<TableTranslationResult> {
+  const cells = ensureTableCells(table);
+  const headerByCol = new Map<number, string>();
+  for (const cell of cells) {
+    if (cell.row === 0 && cell.text.trim()) {
+      const span = Math.max(1, cell.colSpan || 1);
+      for (let c = cell.col; c < cell.col + span; c++) {
+        headerByCol.set(c, cell.text.trim());
+      }
+    }
+  }
+
+  const nextCells = cells.map((cell) => ({ ...cell }));
+  const pendingIndices: number[] = [];
+  const pendingTexts: string[] = [];
+
+  for (let i = 0; i < nextCells.length; i++) {
+    const cell = nextCells[i];
+    if (cell.englishOverridden) continue;
+    const trimmed = cell.text.trim();
+    if (!trimmed) {
+      cell.english = "";
+      continue;
+    }
+    const header = cell.row > 0 ? headerByCol.get(cell.col) : undefined;
+    const deterministic = tryNormalizeDeterministicCell(trimmed, {
+      district: options?.district,
+      header,
+    });
+    if (deterministic !== null) {
+      cell.english = deterministic;
+      continue;
+    }
+    pendingIndices.push(i);
+    pendingTexts.push(trimmed);
+  }
+
+  let providerId = provider.id;
+  let usedFallback = false;
+  let error: string | undefined;
+
+  if (pendingTexts.length > 0) {
+    if (provider.isOffline) {
+      for (let k = 0; k < pendingIndices.length; k++) {
+        const idx = pendingIndices[k];
+        const res = await translateTextWithProtection(pendingTexts[k], provider, options);
+        nextCells[idx].english = res.text;
+      }
+    } else {
+      const batchedInput = pendingTexts.join(TABLE_CELL_BATCH_DELIMITER);
+      const res = await translateTextWithProtection(batchedInput, provider, options);
+      if (options?.signal?.aborted) {
+        return {
+          table,
+          providerId: res.providerId,
+          usedFallback: false,
+          error: "Aborted",
+        };
+      }
+      providerId = res.providerId;
+      usedFallback = res.usedFallback;
+      error = res.error;
+      const parts = res.text.split(TABLE_CELL_BATCH_SPLIT_RE);
+      if (parts.length === pendingIndices.length) {
+        for (let k = 0; k < pendingIndices.length; k++) {
+          nextCells[pendingIndices[k]].english = parts[k].trim();
+        }
+      } else {
+        // Provider altered delimiter count: fall back cleanly to offline per-cell translation
+        usedFallback = true;
+        providerId = defaultOfflineTranslator.id;
+        error = error || "External translator altered batched cell delimiters.";
+        for (let k = 0; k < pendingIndices.length; k++) {
+          const idx = pendingIndices[k];
+          const header = nextCells[idx].row > 0 ? headerByCol.get(nextCells[idx].col) : undefined;
+          nextCells[idx].english = normalizeTableCellOffline(pendingTexts[k], {
+            district: options?.district,
+            header,
+            entities: options?.entities,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    table: rebuildTableDerived({ ...table, cells: nextCells }),
+    providerId,
+    usedFallback,
+    ...(error ? { error } : {}),
+  };
+}
+
+/** Translates an array of detected tables, sending at most one batched request per table to external providers. */
+export async function translateTables(
+  tables: readonly TableResult[],
+  provider: TranslationProvider = defaultOfflineTranslator,
+  options?: TableTranslationOptions
+): Promise<TablesTranslationResult> {
+  if (!tables.length) {
+    return { tables: [], providerId: provider.id, usedFallback: false };
+  }
+  const results = await Promise.all(tables.map((tbl) => translateTable(tbl, provider, options)));
+  const usedFallback = results.some((r) => r.usedFallback);
+  const firstError = results.find((r) => r.error)?.error;
+  return {
+    tables: results.map((r) => r.table),
+    providerId: usedFallback ? defaultOfflineTranslator.id : provider.id,
+    usedFallback,
+    ...(firstError ? { error: firstError } : {}),
+  };
 }

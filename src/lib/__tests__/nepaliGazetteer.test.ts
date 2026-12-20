@@ -7,12 +7,14 @@ import {
   bsToAd,
   convertNepalArea,
   formatBsDateWithAd,
+  isLikelyBsDate,
   nprToWords,
   parseAdDate,
   parseBsDate,
   snapDistrict,
   snapMunicipality,
   snapPersonName,
+  transliterateDeva,
 } from "../nepaliGazetteer";
 
 describe("BS-to-AD exact Panchanga date conversion", () => {
@@ -354,5 +356,45 @@ describe("Gazetteer snapping (snapDistrict, snapMunicipality, snapPersonName)", 
     });
     expect(snapPersonName("राम अज्ञातथर").snapped).toBe(false);
     expect(snapPersonName("राम " + "ग".repeat(120)).snapped).toBe(false);
+  });
+});
+
+describe("transliterateDeva hardening", () => {
+  it("peels punctuation before dictionary lookup and phonetic conversion", () => {
+    expect(transliterateDeva("नेपाल,")).toBe("Nepal,");
+    expect(transliterateDeva("श्रेष्ठ,")).toBe("Shrestha,");
+    expect(transliterateDeva("(नेपाल)")).toBe("(Nepal)");
+    expect(transliterateDeva("के.सी.")).toBe("K.C.");
+  });
+
+  it("handles Devanagari conjuncts (ज्ञ, क्ष, त्र) and strips raw nukta characters", () => {
+    expect(transliterateDeva("ज्ञान")).toBe("Gyan");
+    expect(transliterateDeva("रक्षा")).toBe("Raksha");
+    expect(transliterateDeva("मन्त्रालय")).toBe("Mantralay");
+    const kanun = transliterateDeva("क़ानून");
+    expect(kanun).not.toContain("\u093C");
+    expect(kanun).toBe("Kanun");
+  });
+
+  it("avoids forcing Title Case on mid-sentence prose tokens", () => {
+    expect(transliterateDeva("यो नियम लागू हुनेछ")).toBe("Yo niyam lagu hunechh");
+    expect(transliterateDeva("यो नियम। अर्को नियम")).toBe("Yo niyam। Arko niyam");
+    expect(transliterateDeva("सुदूरगाउँ क्षेत्र", { titleCase: true })).toBe("Suduragaun Kshetr");
+  });
+});
+
+describe("isLikelyBsDate calendar disambiguation", () => {
+  it("distinguishes B.S. dates from Gregorian A.D. dates", () => {
+    expect(isLikelyBsDate("२०८१-०९-१५")).toBe(true);
+    expect(isLikelyBsDate("2081-09-15")).toBe(true);
+    expect(isLikelyBsDate("2024-05-15 B.S.")).toBe(true);
+    expect(isLikelyBsDate("वि.सं. 2024-05-15")).toBe(true);
+    expect(isLikelyBsDate("साल २०५६ महिना साउन गते १२")).toBe(true);
+
+    expect(isLikelyBsDate("1999-08-27")).toBe(false);
+    expect(isLikelyBsDate("2024-05-15")).toBe(false);
+    expect(isLikelyBsDate("1999-08-27", "Date of Birth (A.D.):")).toBe(false);
+    expect(isLikelyBsDate("2024-05-15 AD")).toBe(false);
+    expect(isLikelyBsDate("2024-05-15 CE")).toBe(false);
   });
 });

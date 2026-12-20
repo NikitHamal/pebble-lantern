@@ -7,13 +7,43 @@ import {
   type ExtractedField,
 } from "./lib/docMeta";
 import type { ExportPageInput, FieldEditDiff } from "./lib/datasetExport";
+import type { TranslationProvider } from "./lib/translator";
+import {
+  TRANSLATION_DEBOUNCE_MS,
+  collectEntitiesFromFields,
+  computeEntitySignature,
+  createFrameLineBatcher,
+  createTranslationController,
+  isValidHttpUrl,
+  type OutputTab,
+  type TextViewMode,
+  type TranslationController,
+} from "./lib/translationGate";
+import type { ExportPageData, ExportScope } from "./lib/export";
+import type { CertificatePageInput } from "./lib/fieldMerge";
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
 import { canvasToBlobUrl, collectBlobUrls, revokeRemovedBlobUrls } from "./lib/blobPreview";
 import { ocrClient, type LineResult, type TableResult } from "./lib/ocrClient";
 import { boundedSize, LIMITS, validateFile } from "./lib/limits";
-import { nextPageRotation, type PageRotation } from "./lib/pageRotation";
+import {
+  PdfDocumentCache,
+  getMatchingPreparedCanvas,
+  preparedCanvasKey,
+  releaseAllPreparedCanvases,
+  releasePreparedDocCanvases,
+  storePreparedCanvasEntry,
+  type PreparedCanvasEntry,
+} from "./lib/pagePreparationCache";
+import { nextPageRotation, rotateCanvas90, type PageRotation } from "./lib/pageRotation";
+import {
+  ensureTableCells,
+  rebuildTableDerived,
+  stripMarkdownTables,
+  updateTableCell,
+} from "./lib/table";
 import { ScanCanvas } from "./components/ScanCanvas";
 import { FieldEditor } from "./components/FieldEditor";
+import type { TableCellEditPatch } from "./components/TablePreview";
 
 const CertificatePreview = React.lazy(() =>
   import("./components/CertificatePreview").then((m) => ({ default: m.CertificatePreview }))
@@ -26,8 +56,6 @@ const OFFLINE_PROVIDER_ID = "offline-glossary";
 const EXTERNAL_PROVIDER_ID = "custom-http";
 const EXTERNAL_PROVIDER_NAME = "Custom Translation Endpoint";
 
-type OutputTab = "fields" | "tables" | "text" | "markdown" | "json" | "certificate";
-
 interface PageCache {
   imageUrl: string;
   imageSize: { w: number; h: number };
@@ -37,6 +65,7 @@ interface PageCache {
   droppedLines: LineResult[];
   tables: TableResult[];
   plainText: string;
+  proseText: string;
   docType: DocType;
   fields: ExtractedField[];
   editDiffs: FieldEditDiff[];
@@ -45,6 +74,49 @@ interface PageCache {
   snappedCount: number;
   avgConfidence: number;
   elapsedMs: number;
+  translatedText?: string;
+  translationProviderId?: string;
+  translationUsedFallback?: boolean;
+  translationError?: string;
+  translationFingerprint?: string;
+}
+
+const MAX_CACHED_RAW_CANVASES = 12;
+
+function computeTranslationFingerprint(
+  plainText: string,
+  fields: readonly ExtractedField[],
+  providerId: string
+): string {
+  const entities = collectEntitiesFromFields(fields)
+    .map((e) => `${e.kind}:${e.source}=>${e.replacement}`)
+    .join("|");
+  return `${providerId}::${plainText}::${entities}`;
+}
+
+function buildDocExportPages(doc: PacketDoc): ExportPageData[] {
+  return Object.entries(doc.pages)
+    .map(([pageKey, pg]): ExportPageData => ({
+      page: Number(pageKey),
+      documentType: pg.docType,
+      fields: pg.fields,
+      tables: pg.tables,
+      lines: pg.lines,
+      plainText: pg.plainText,
+      translationProvider: pg.translationProviderId,
+      translatedText: pg.translatedText,
+    }))
+    .sort((a, b) => a.page - b.page);
+}
+
+function buildDocCertificatePages(doc: PacketDoc): CertificatePageInput[] {
+  return Object.entries(doc.pages)
+    .map(([pageKey, pg]): CertificatePageInput => ({
+      page: Number(pageKey),
+      docType: pg.docType,
+      fields: pg.fields,
+    }))
+    .sort((a, b) => a.page - b.page);
 }
 
 interface PacketDoc {
@@ -61,12 +133,48 @@ interface PacketDoc {
   liveTables: TableResult[];
   liveImageUrl: string | null;
   liveImageSize: { w: number; h: number } | null;
+  liveDeskewAngle: number;
 }
 
 const DOC_TYPES: DocType[] = ["citizenship", "lalpurja", "tax_receipt", "tax_clearance"];
 
+function hydrateTablesOffline(
+  tables: TableResult[],
+  fields: readonly ExtractedField[],
+  normalizeCell: typeof import("./lib/translator").normalizeTableCellOffline
+): TableResult[] {
+  if (!tables.length) return tables;
+  const distField = fields.find((f) => f.key === "district");
+  const district = distField?.english?.trim() || distField?.nepali?.trim() || undefined;
+  const entities = collectEntitiesFromFields(fields);
+
+  return tables.map((tbl) => {
+    const cells = ensureTableCells(tbl);
+    const headerByCol = new Map<number, string>();
+    for (const cell of cells) {
+      if (cell.row === 0 && cell.text.trim()) {
+        const span = Math.max(1, cell.colSpan || 1);
+        for (let c = cell.col; c < cell.col + span; c++) {
+          headerByCol.set(c, cell.text.trim());
+        }
+      }
+    }
+    const hydratedCells = cells.map((cell) => {
+      if (cell.englishOverridden && cell.english !== undefined) return cell;
+      const header = cell.row > 0 ? headerByCol.get(cell.col) : undefined;
+      return {
+        ...cell,
+        english: normalizeCell(cell.text, { district, header, entities }),
+      };
+    });
+    return rebuildTableDerived({ ...tbl, cells: hydratedCells });
+  });
+}
+
 async function renderPageToCanvas(
+  docId: string,
   file: File,
+  pdfCache: PdfDocumentCache,
   pageNumber = 1,
   rotation: PageRotation = 0
 ): Promise<{
@@ -77,7 +185,6 @@ async function renderPageToCanvas(
   h: number;
   pageCount: number;
   rotation: PageRotation;
-  deskewAngle: number;
 }> {
   validateFile(file);
 
@@ -86,26 +193,14 @@ async function renderPageToCanvas(
   let pageCount = 1;
 
   if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
-    const pdfjs = await import("pdfjs-dist");
-    pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-      "pdfjs-dist/build/pdf.worker.min.mjs",
-      import.meta.url
-    ).toString();
-    const buf = await file.arrayBuffer();
-    const loadingTask = pdfjs.getDocument({
-      data: buf,
-      isEvalSupported: false,
-      maxImageSize: LIMITS.sourcePixels,
-    });
-    let pdf: PDFDocumentProxy | null = null;
+    const pdf = await pdfCache.getDocument(docId, file);
+    pageCount = pdf.numPages;
+    if (pageCount > LIMITS.pages) {
+      throw new Error(`This PDF exceeds ${LIMITS.pages} pages. Split it into smaller documents.`);
+    }
+    const clampedPage = Math.max(1, Math.min(pageNumber, pageCount));
     let page: PDFPageProxy | null = null;
     try {
-      pdf = await loadingTask.promise;
-      pageCount = pdf.numPages;
-      if (pageCount > LIMITS.pages) {
-        throw new Error(`This PDF exceeds ${LIMITS.pages} pages. Split it into smaller documents.`);
-      }
-      const clampedPage = Math.max(1, Math.min(pageNumber, pageCount));
       page = await pdf.getPage(clampedPage);
       const base = page.getViewport({ scale: 1 });
       const desired = boundedSize(base.width * 2.2, base.height * 2.2);
@@ -120,11 +215,6 @@ async function renderPageToCanvas(
       await page.render({ canvasContext: ctx, viewport: vp }).promise;
     } finally {
       page?.cleanup();
-      if (pdf) {
-        await pdf.destroy().catch(() => {});
-      } else {
-        await loadingTask.destroy().catch(() => {});
-      }
     }
   } else {
     const bmp = await createImageBitmap(file);
@@ -144,26 +234,56 @@ async function renderPageToCanvas(
     }
   }
 
-  const { prepareCanvas } = await import("./lib/preprocess");
-  const prepared = prepareCanvas(sourceCanvas, rotation, true, 15);
-  const preparedCtx = prepared.canvas.getContext("2d", { willReadFrequently: true });
-  if (!preparedCtx) throw new Error("Failed to acquire 2D canvas context.");
-  const url = await canvasToBlobUrl(prepared.canvas, "image/jpeg", 0.9);
+  const rotatedCanvas = rotateCanvas90(sourceCanvas, rotation);
+  if (rotatedCanvas !== sourceCanvas) {
+    sourceCanvas.width = 0;
+    sourceCanvas.height = 0;
+  }
+  const rotatedCtx = rotatedCanvas.getContext("2d", { willReadFrequently: true });
+  if (!rotatedCtx) {
+    rotatedCanvas.width = 0;
+    rotatedCanvas.height = 0;
+    throw new Error("Failed to acquire 2D canvas context.");
+  }
+  const url = await canvasToBlobUrl(rotatedCanvas, "image/jpeg", 0.9);
   try {
-    const imgData = preparedCtx.getImageData(0, 0, prepared.canvas.width, prepared.canvas.height);
+    const imgData = rotatedCtx.getImageData(0, 0, rotatedCanvas.width, rotatedCanvas.height);
     return {
-      canvas: prepared.canvas,
+      canvas: rotatedCanvas,
       rgba: imgData.data.buffer,
       url,
-      w: prepared.canvas.width,
-      h: prepared.canvas.height,
+      w: rotatedCanvas.width,
+      h: rotatedCanvas.height,
       pageCount,
-      rotation: prepared.rotation,
-      deskewAngle: prepared.deskewAngle,
+      rotation,
     };
   } catch (err) {
     URL.revokeObjectURL(url);
+    rotatedCanvas.width = 0;
+    rotatedCanvas.height = 0;
     throw err;
+  }
+}
+
+const TRANSLATOR_ENABLED_STORAGE_KEY = "pebble-lantern:externalTranslatorEnabled";
+const TRANSLATOR_ENDPOINT_STORAGE_KEY = "pebble-lantern:externalTranslatorEndpoint";
+const TRANSLATOR_API_KEY_SESSION_KEY = "pebble-lantern:externalTranslatorApiKey";
+
+function readStorageItem(storage: Storage | undefined, key: string): string {
+  try {
+    return storage?.getItem(key) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeStorageItem(storage: Storage | undefined, key: string, value: string): void {
+  try {
+    if (!storage) return;
+    if (value) storage.setItem(key, value);
+    else storage.removeItem(key);
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
   }
 }
 
@@ -177,27 +297,98 @@ export default function App() {
   const [notebookMode, setNotebookMode] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [isExportingDataset, setIsExportingDataset] = useState(false);
+  const [exportScope, setExportScope] = useState<ExportScope>("all");
+  const [batchScanningDocId, setBatchScanningDocId] = useState<string | null>(null);
+  const [isPreparingExport, setIsPreparingExport] = useState(false);
 
   // Optional external translator configuration (disabled by default -> 100% offline, zero PII leaves browser).
   const [showTranslatorConfig, setShowTranslatorConfig] = useState(false);
-  const [externalEnabled, setExternalEnabled] = useState(false);
-  const [externalEndpoint, setExternalEndpoint] = useState("");
-  const [externalApiKey, setExternalApiKey] = useState("");
-  const [translatedText, setTranslatedText] = useState("");
+  const [externalEnabled, setExternalEnabled] = useState<boolean>(() =>
+    readStorageItem(typeof window !== "undefined" ? window.localStorage : undefined, TRANSLATOR_ENABLED_STORAGE_KEY) ===
+    "true"
+  );
+  const [externalEndpoint, setExternalEndpoint] = useState<string>(() =>
+    readStorageItem(typeof window !== "undefined" ? window.localStorage : undefined, TRANSLATOR_ENDPOINT_STORAGE_KEY)
+  );
+  const [externalApiKey, setExternalApiKey] = useState<string>(() =>
+    readStorageItem(typeof window !== "undefined" ? window.sessionStorage : undefined, TRANSLATOR_API_KEY_SESSION_KEY)
+  );
   const [translationStatus, setTranslationStatus] = useState<{
     providerId: string;
     usedFallback: boolean;
     error?: string;
     loading: boolean;
   }>({ providerId: OFFLINE_PROVIDER_ID, usedFallback: false, loading: false });
-  const [textViewMode, setTextViewMode] = useState<"translated" | "raw">("translated");
+  const [textViewMode, setTextViewMode] = useState<TextViewMode>("translated");
 
-  const isExternalProvider = Boolean(externalEnabled && externalEndpoint.trim());
+  const hasValidExternalEndpoint = isValidHttpUrl(externalEndpoint);
+
+  const activeProviderKey = useMemo(() => {
+    const endpoint = externalEndpoint.trim();
+    if (externalEnabled && hasValidExternalEndpoint) {
+      return `http:${endpoint}:${externalApiKey.trim()}`;
+    }
+    return OFFLINE_PROVIDER_ID;
+  }, [externalEnabled, hasValidExternalEndpoint, externalEndpoint, externalApiKey]);
+
+  useEffect(() => {
+    writeStorageItem(
+      typeof window !== "undefined" ? window.localStorage : undefined,
+      TRANSLATOR_ENABLED_STORAGE_KEY,
+      externalEnabled ? "true" : ""
+    );
+  }, [externalEnabled]);
+
+  useEffect(() => {
+    writeStorageItem(
+      typeof window !== "undefined" ? window.localStorage : undefined,
+      TRANSLATOR_ENDPOINT_STORAGE_KEY,
+      externalEndpoint
+    );
+  }, [externalEndpoint]);
+
+  useEffect(() => {
+    writeStorageItem(
+      typeof window !== "undefined" ? window.sessionStorage : undefined,
+      TRANSLATOR_API_KEY_SESSION_KEY,
+      externalApiKey
+    );
+  }, [externalApiKey]);
+
+  const activeProvider: TranslationProvider = useMemo(() => {
+    if (externalEnabled && hasValidExternalEndpoint) {
+      const endpointUrl = externalEndpoint.trim();
+      const apiKey = externalApiKey.trim() || undefined;
+      return {
+        id: EXTERNAL_PROVIDER_ID,
+        name: EXTERNAL_PROVIDER_NAME,
+        isOffline: false,
+        translate: async (text, options) => {
+          const { createHttpTranslationProvider } = await import("./lib/translator");
+          return createHttpTranslationProvider({ endpointUrl, apiKey }).translate(text, options);
+        },
+      };
+    }
+    return {
+      id: OFFLINE_PROVIDER_ID,
+      name: "Offline Legal Glossary",
+      isOffline: true,
+      translate: async (text, options) => {
+        const { defaultOfflineTranslator } = await import("./lib/translator");
+        return defaultOfflineTranslator.translate(text, options);
+      },
+    };
+  }, [externalEnabled, hasValidExternalEndpoint, externalEndpoint, externalApiKey]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const rawCanvasesRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const rawCanvasesRef = useRef<Map<string, PreparedCanvasEntry>>(new Map());
+  const pdfCacheRef = useRef<PdfDocumentCache>(new PdfDocumentCache());
+  const scanTokenRef = useRef(0);
   const packetRef = useRef<PacketDoc[]>(packet);
   packetRef.current = packet;
+  const activeProviderRef = useRef<TranslationProvider>(activeProvider);
+  activeProviderRef.current = activeProvider;
+  const batchCancelRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
   const prevBlobUrlsRef = useRef<Set<string>>(new Set());
   const activeDoc = packet.find((d) => d.id === activeId) || packet[0] || null;
@@ -224,17 +415,19 @@ export default function App() {
       : activePageCache?.imageSize ?? activeDoc?.liveImageSize ?? null;
   const activeRotation: PageRotation =
     activeDoc ? activeDoc.rotations[activeDoc.currentPage] ?? activePageCache?.rotation ?? 0 : 0;
-  const activeDeskewAngle = activePageCache?.deskewAngle ?? 0;
+  const activeDeskewAngle =
+    activeDoc !== null && activeDoc.scanningPage === activeDoc.currentPage
+      ? activeDoc.liveDeskewAngle
+      : activePageCache?.deskewAngle ?? 0;
   const isScanning = activeDoc !== null && activeDoc.scanningPage !== null;
 
   useEffect(() => {
     const canvases = rawCanvasesRef.current;
+    const pdfCache = pdfCacheRef.current;
     return () => {
-      canvases.forEach((c) => {
-        c.width = 0;
-        c.height = 0;
-      });
-      canvases.clear();
+      ocrClient.cancel();
+      releaseAllPreparedCanvases(canvases);
+      void pdfCache.releaseAll();
     };
   }, []);
 
@@ -242,25 +435,29 @@ export default function App() {
     return ocrClient.subscribeCache(() => {});
   }, []);
 
-  const storeRawCanvas = useCallback((docId: string, pageNum: number, canvas: HTMLCanvasElement) => {
-    const key = `${docId}:${pageNum}`;
-    const prev = rawCanvasesRef.current.get(key);
-    if (prev && prev !== canvas) {
-      prev.width = 0;
-      prev.height = 0;
+  const storeRawCanvas = useCallback((docId: string, pageNum: number, entry: PreparedCanvasEntry) => {
+    const key = preparedCanvasKey(docId, pageNum);
+    storePreparedCanvasEntry(rawCanvasesRef.current, docId, pageNum, entry);
+    // Refresh insertion order for LRU eviction
+    const current = rawCanvasesRef.current.get(key);
+    if (current) {
+      rawCanvasesRef.current.delete(key);
+      rawCanvasesRef.current.set(key, current);
     }
-    rawCanvasesRef.current.set(key, canvas);
+    while (rawCanvasesRef.current.size > MAX_CACHED_RAW_CANVASES) {
+      const oldestKey = rawCanvasesRef.current.keys().next().value;
+      if (!oldestKey || oldestKey === key) break;
+      const oldest = rawCanvasesRef.current.get(oldestKey);
+      if (oldest) {
+        oldest.canvas.width = 0;
+        oldest.canvas.height = 0;
+      }
+      rawCanvasesRef.current.delete(oldestKey);
+    }
   }, []);
 
   const releaseDocCanvases = useCallback((docId: string) => {
-    const prefix = `${docId}:`;
-    for (const [key, canvas] of rawCanvasesRef.current.entries()) {
-      if (key.startsWith(prefix)) {
-        canvas.width = 0;
-        canvas.height = 0;
-        rawCanvasesRef.current.delete(key);
-      }
-    }
+    releasePreparedDocCanvases(rawCanvasesRef.current, docId);
   }, []);
 
   useEffect(() => {
@@ -282,6 +479,70 @@ export default function App() {
     setPacket((prev) => prev.map((d) => (d.id === id ? updater(d) : d)));
   }, []);
 
+  const translateAndCachePage = useCallback(
+    async (
+      docId: string,
+      pageNum: number,
+      plainText: string,
+      fields: readonly ExtractedField[],
+      provider: TranslationProvider,
+      signal?: AbortSignal
+    ): Promise<void> => {
+      const fingerprint = computeTranslationFingerprint(plainText, fields, provider.id);
+      const existing = packetRef.current.find((d) => d.id === docId)?.pages[pageNum];
+      if (existing && existing.translationFingerprint === fingerprint && existing.translatedText !== undefined) {
+        return;
+      }
+
+      if (!plainText.trim()) {
+        updateDoc(docId, (d) => {
+          const pg = d.pages[pageNum];
+          if (!pg) return d;
+          return {
+            ...d,
+            pages: {
+              ...d.pages,
+              [pageNum]: {
+                ...pg,
+                translatedText: "",
+                translationProviderId: provider.id,
+                translationUsedFallback: false,
+                translationError: undefined,
+                translationFingerprint: fingerprint,
+              },
+            },
+          };
+        });
+        return;
+      }
+
+      const entities = collectEntitiesFromFields(fields);
+      const { translateTextWithProtection } = await import("./lib/translator");
+      const res = await translateTextWithProtection(plainText, provider, { entities, signal });
+      if (signal?.aborted || !mountedRef.current) return;
+
+      updateDoc(docId, (d) => {
+        const pg = d.pages[pageNum];
+        if (!pg) return d;
+        return {
+          ...d,
+          pages: {
+            ...d.pages,
+            [pageNum]: {
+              ...pg,
+              translatedText: res.text,
+              translationProviderId: res.providerId,
+              translationUsedFallback: res.usedFallback,
+              translationError: res.error,
+              translationFingerprint: fingerprint,
+            },
+          },
+        };
+      });
+    },
+    [updateDoc]
+  );
+
   const scanPage = useCallback(
     async (
       docId: string,
@@ -290,111 +551,430 @@ export default function App() {
       boost: boolean,
       forcedType?: DocType,
       rotation: PageRotation = 0,
-      notebook = false
-    ) => {
+      notebook = false,
+      options?: { preserveCurrentPage?: boolean; statusPrefix?: string }
+    ): Promise<boolean> => {
+      const preserveCurrentPage = Boolean(options?.preserveCurrentPage);
+      const prefix = options?.statusPrefix ? `${options.statusPrefix} · ` : "";
+      const myToken = ++scanTokenRef.current;
+      const isStale = () =>
+        !mountedRef.current ||
+        scanTokenRef.current !== myToken ||
+        !packetRef.current.some((d) => d.id === docId);
+
       updateDoc(docId, (d) => ({
         ...d,
-        currentPage: pageNum,
+        currentPage: preserveCurrentPage ? d.currentPage : pageNum,
         scanningPage: pageNum,
         rotations: { ...d.rotations, [pageNum]: rotation },
-        statusText: `Preparing page ${pageNum}…`,
-        liveLines: [],
-        liveTables: [],
+        statusText: `${prefix}Preparing page ${pageNum}…`,
+        ...(preserveCurrentPage && d.currentPage !== pageNum
+          ? {}
+          : { liveLines: [], liveTables: [] }),
       }));
 
+      let createdUrl: string | null = null;
+      let storedInPages = false;
       try {
-        const { canvas, rgba, url, w, h, pageCount, deskewAngle } = await renderPageToCanvas(
-          file,
-          pageNum,
-          rotation
-        );
-        if (!mountedRef.current || !packetRef.current.some((d) => d.id === docId)) {
-          if (url.startsWith("blob:")) URL.revokeObjectURL(url);
-          canvas.width = 0;
-          canvas.height = 0;
-          return;
+        let currentUrl: string;
+        let currentW: number;
+        let currentH: number;
+        let pageCount: number;
+        let clampedPage: number;
+        let currentDeskewAngle: number;
+        let rgba: ArrayBuffer;
+        let shouldDeskew: boolean;
+
+        const cachedEntry = getMatchingPreparedCanvas(rawCanvasesRef.current, docId, pageNum, rotation);
+        if (cachedEntry) {
+          const cachedCtx = cachedEntry.canvas.getContext("2d", { willReadFrequently: true });
+          if (!cachedCtx) throw new Error("Failed to acquire 2D canvas context.");
+          let previewUrl = cachedEntry.imageUrl;
+          if (!previewUrl || !prevBlobUrlsRef.current.has(previewUrl)) {
+            previewUrl = await canvasToBlobUrl(cachedEntry.canvas, "image/jpeg", 0.9);
+            if (isStale()) {
+              if (previewUrl.startsWith("blob:")) URL.revokeObjectURL(previewUrl);
+              return false;
+            }
+            cachedEntry.imageUrl = previewUrl;
+          }
+          rgba = cachedCtx.getImageData(0, 0, cachedEntry.w, cachedEntry.h).data.buffer;
+          currentUrl = previewUrl;
+          currentW = cachedEntry.w;
+          currentH = cachedEntry.h;
+          pageCount = cachedEntry.pageCount;
+          clampedPage = Math.max(1, Math.min(pageNum, pageCount));
+          currentDeskewAngle = cachedEntry.deskewAngle;
+          shouldDeskew = !cachedEntry.deskewed;
+        } else {
+          const rendered = await renderPageToCanvas(docId, file, pdfCacheRef.current, pageNum, rotation);
+          createdUrl = rendered.url;
+          if (isStale()) {
+            if (rendered.url.startsWith("blob:")) URL.revokeObjectURL(rendered.url);
+            rendered.canvas.width = 0;
+            rendered.canvas.height = 0;
+            return false;
+          }
+          pageCount = rendered.pageCount;
+          clampedPage = Math.max(1, Math.min(pageNum, pageCount));
+          currentUrl = rendered.url;
+          currentW = rendered.w;
+          currentH = rendered.h;
+          currentDeskewAngle = 0;
+          rgba = rendered.rgba;
+          shouldDeskew = true;
+          storeRawCanvas(docId, clampedPage, {
+            canvas: rendered.canvas,
+            imageUrl: rendered.url,
+            w: rendered.w,
+            h: rendered.h,
+            pageCount: rendered.pageCount,
+            rotation: rendered.rotation,
+            deskewAngle: 0,
+            deskewed: false,
+          });
         }
-        const clampedPage = Math.max(1, Math.min(pageNum, pageCount));
-        storeRawCanvas(docId, clampedPage, canvas);
+
         updateDoc(docId, (d) => ({
           ...d,
           pageCount,
-          currentPage: clampedPage,
-          liveImageUrl: url,
-          liveImageSize: { w, h },
+          currentPage: preserveCurrentPage ? d.currentPage : clampedPage,
+          ...(preserveCurrentPage && d.currentPage !== clampedPage
+            ? {}
+            : {
+                liveImageUrl: currentUrl,
+                liveImageSize: { w: currentW, h: currentH },
+                liveDeskewAngle: currentDeskewAngle,
+              }),
           statusText:
-            Math.abs(deskewAngle) >= 0.5
-              ? `Deskewed ${deskewAngle > 0 ? "-" : "+"}${Math.abs(deskewAngle).toFixed(1)}° · Recognizing text…`
-              : "Recognizing text…",
+            Math.abs(currentDeskewAngle) >= 0.5
+              ? `${prefix}Deskewed ${currentDeskewAngle > 0 ? "-" : "+"}${Math.abs(currentDeskewAngle).toFixed(1)}° · Recognizing text…`
+              : `${prefix}Recognizing text…`,
         }));
 
         const suppressRedMarks = notebook;
         const docParsersPromise = import("./lib/docParsers");
+        const translatorPromise = import("./lib/translator");
+        let finishedPage: PageCache | null = null;
         await new Promise<void>((resolve, reject) => {
-          const streamed: LineResult[] = [];
+          const lineBatcher = createFrameLineBatcher({
+            onCommit: (snapshot) => {
+              if (isStale()) return;
+              updateDoc(docId, (d) =>
+                preserveCurrentPage && d.currentPage !== clampedPage
+                  ? d
+                  : { ...d, liveLines: snapshot }
+              );
+            },
+          });
           const streamedTables: TableResult[] = [];
+          let pendingPrepared: Promise<void> = Promise.resolve();
+
           ocrClient.run(
-            { rgba, width: w, height: h, blurBoost: boost },
+            { rgba, width: currentW, height: currentH, blurBoost: boost },
             notebook ? "notebook" : "auto",
             {
-              onStatus: (text) => updateDoc(docId, (d) => ({ ...d, statusText: text })),
-              onLine: (line) => {
-                streamed.push(line);
-                updateDoc(docId, (d) => ({ ...d, liveLines: [...streamed] }));
+              onStatus: (text) => {
+                if (isStale()) return;
+                updateDoc(docId, (d) => ({ ...d, statusText: `${prefix}${text}` }));
               },
-              onTable: (table) => {
-                streamedTables.push(table);
-                updateDoc(docId, (d) => ({ ...d, liveTables: [...streamedTables] }));
-              },
-              onDone: async (finalLines, finalTables, plainText, totalMs, _cached, droppedLines) => {
-                try {
-                  const { parseDocument } = await docParsersPromise;
-                  const parsed = parseDocument(finalLines, forcedType, finalTables);
-                  const pageData: PageCache = {
-                    imageUrl: url,
-                    imageSize: { w, h },
+              onPrepared: (prepared) => {
+                pendingPrepared = pendingPrepared.then(async () => {
+                  if (isStale()) return;
+                  const deskewCanvasEl = document.createElement("canvas");
+                  deskewCanvasEl.width = prepared.width;
+                  deskewCanvasEl.height = prepared.height;
+                  const deskewCtx = deskewCanvasEl.getContext("2d", { willReadFrequently: true });
+                  if (!deskewCtx) {
+                    deskewCanvasEl.width = 0;
+                    deskewCanvasEl.height = 0;
+                    return;
+                  }
+                  deskewCtx.putImageData(
+                    new ImageData(new Uint8ClampedArray(prepared.rgba), prepared.width, prepared.height),
+                    0,
+                    0
+                  );
+                  const deskewedUrl = await canvasToBlobUrl(deskewCanvasEl, "image/jpeg", 0.9);
+                  if (isStale()) {
+                    if (deskewedUrl.startsWith("blob:")) URL.revokeObjectURL(deskewedUrl);
+                    deskewCanvasEl.width = 0;
+                    deskewCanvasEl.height = 0;
+                    return;
+                  }
+                  currentUrl = deskewedUrl;
+                  createdUrl = deskewedUrl;
+                  currentW = prepared.width;
+                  currentH = prepared.height;
+                  currentDeskewAngle = prepared.deskewAngle;
+                  storeRawCanvas(docId, clampedPage, {
+                    canvas: deskewCanvasEl,
+                    imageUrl: deskewedUrl,
+                    w: prepared.width,
+                    h: prepared.height,
+                    pageCount,
                     rotation,
-                    deskewAngle,
-                    lines: finalLines,
-                    droppedLines,
-                    tables: finalTables,
-                    plainText: plainText || finalLines.map((l) => l.text).join("\n"),
-                    docType: parsed.docType,
-                    fields: parsed.fields,
-                    editDiffs: [],
-                    blurBoost: boost,
-                    suppressRedMarks,
-                    snappedCount: parsed.snappedCount,
-                    avgConfidence: parsed.avgConfidence,
-                    elapsedMs: totalMs,
-                  };
+                    deskewAngle: prepared.deskewAngle,
+                    deskewed: true,
+                  });
                   updateDoc(docId, (d) => ({
                     ...d,
-                    pages: { ...d.pages, [clampedPage]: pageData },
-                    scanningPage: null,
-                    statusText: `${finalLines.length} lines${finalTables.length ? ` · ${finalTables.length} ${finalTables.length === 1 ? "table" : "tables"}` : ""} · ${(totalMs / 1000).toFixed(1)}s`,
+                    ...(preserveCurrentPage && d.currentPage !== clampedPage
+                      ? {}
+                      : {
+                          liveImageUrl: deskewedUrl,
+                          liveImageSize: { w: prepared.width, h: prepared.height },
+                          liveDeskewAngle: prepared.deskewAngle,
+                        }),
+                    statusText: `${prefix}Deskewed ${prepared.deskewAngle > 0 ? "-" : "+"}${Math.abs(prepared.deskewAngle).toFixed(1)}° · Recognizing text…`,
                   }));
-                  resolve();
-                } catch (err) {
-                  reject(err);
-                }
+                });
               },
-              onError: (msg) => reject(new Error(msg)),
+              onLine: (line) => {
+                if (isStale()) return;
+                lineBatcher.push(line);
+              },
+              onLines: (lines) => {
+                if (isStale()) return;
+                lineBatcher.pushMany(lines);
+              },
+              onTable: (table) => {
+                if (isStale()) return;
+                streamedTables.push(table);
+                updateDoc(docId, (d) =>
+                  preserveCurrentPage && d.currentPage !== clampedPage
+                    ? d
+                    : { ...d, liveTables: [...streamedTables] }
+                );
+              },
+              onDone: (finalLines, finalTables, plainText, totalMs, _cached, droppedLines, proseText) => {
+                lineBatcher.cancel();
+                void pendingPrepared
+                  .then(async () => {
+                    if (isStale()) {
+                      resolve();
+                      return;
+                    }
+                    const [{ parseDocument }, { normalizeTableCellOffline }] = await Promise.all([
+                      docParsersPromise,
+                      translatorPromise,
+                    ]);
+                    if (isStale()) {
+                      resolve();
+                      return;
+                    }
+                    const entry = rawCanvasesRef.current.get(preparedCanvasKey(docId, clampedPage));
+                    if (entry && entry.rotation === rotation) {
+                      entry.deskewed = true;
+                      entry.deskewAngle = currentDeskewAngle;
+                      entry.imageUrl = currentUrl;
+                    }
+                    const parsed = parseDocument(finalLines, forcedType, finalTables);
+                    const hydratedTables = hydrateTablesOffline(
+                      finalTables,
+                      parsed.fields,
+                      normalizeTableCellOffline
+                    );
+                    const fallbackPlain = plainText || finalLines.map((l) => l.text).join("\n");
+                    const derivedProse =
+                      proseText !== undefined
+                        ? proseText
+                        : finalTables.length > 0
+                        ? finalLines
+                            .filter((l) => !l.isTableCell)
+                            .map((l) => l.text)
+                            .join("\n")
+                        : fallbackPlain;
+                    const pageData: PageCache = {
+                      imageUrl: currentUrl,
+                      imageSize: { w: currentW, h: currentH },
+                      rotation,
+                      deskewAngle: currentDeskewAngle,
+                      lines: finalLines,
+                      droppedLines,
+                      tables: hydratedTables,
+                      plainText: fallbackPlain,
+                      proseText: derivedProse,
+                      docType: parsed.docType,
+                      fields: parsed.fields,
+                      editDiffs: [],
+                      blurBoost: boost,
+                      suppressRedMarks,
+                      snappedCount: parsed.snappedCount,
+                      avgConfidence: parsed.avgConfidence,
+                      elapsedMs: totalMs,
+                    };
+                    finishedPage = pageData;
+                    storedInPages = true;
+                    updateDoc(docId, (d) => ({
+                      ...d,
+                      pages: { ...d.pages, [clampedPage]: pageData },
+                      scanningPage: null,
+                      statusText: `${prefix}${finalLines.length} lines${finalTables.length ? ` · ${finalTables.length} ${finalTables.length === 1 ? "table" : "tables"}` : ""} · ${(totalMs / 1000).toFixed(1)}s`,
+                    }));
+                    resolve();
+                  })
+                  .catch(reject);
+              },
+              onError: (msg) => {
+                lineBatcher.cancel();
+                if (isStale()) {
+                  resolve();
+                  return;
+                }
+                reject(new Error(msg));
+              },
             },
-            { denoise: true, suppressRed: notebook, deskew: false, blurBoost: boost }
+            { denoise: true, suppressRed: notebook, deskew: shouldDeskew, blurBoost: boost }
           );
         });
+
+        if (finishedPage && preserveCurrentPage && mountedRef.current) {
+          const pg = finishedPage as PageCache;
+          await translateAndCachePage(
+            docId,
+            clampedPage,
+            pg.plainText,
+            pg.fields,
+            activeProviderRef.current
+          );
+        }
+        return storedInPages;
       } catch (err: unknown) {
+        if (createdUrl && !storedInPages && preserveCurrentPage && createdUrl.startsWith("blob:")) {
+          URL.revokeObjectURL(createdUrl);
+        }
+        if (isStale()) return false;
         const msg = err instanceof Error ? err.message : String(err);
         updateDoc(docId, (d) => ({
           ...d,
           scanningPage: null,
-          liveImageUrl: d.pages[pageNum]?.imageUrl ?? d.liveImageUrl,
+          liveImageUrl: d.pages[d.currentPage]?.imageUrl ?? d.liveImageUrl,
           statusText: msg,
         }));
+        return false;
       }
     },
-    [storeRawCanvas, updateDoc]
+    [storeRawCanvas, translateAndCachePage, updateDoc]
+  );
+
+  const handleCancelBatchScan = useCallback(
+    (docId: string) => {
+      batchCancelRef.current.add(docId);
+      updateDoc(docId, (d) => ({
+        ...d,
+        statusText: "Cancelling after current page…",
+      }));
+    },
+    [updateDoc]
+  );
+
+  const scanAllRemainingPages = useCallback(
+    async (docId: string): Promise<boolean> => {
+      const initialDoc = packetRef.current.find((d) => d.id === docId);
+      if (!initialDoc) return false;
+
+      const unscanned: number[] = [];
+      for (let p = 1; p <= initialDoc.pageCount; p++) {
+        if (!initialDoc.pages[p]) unscanned.push(p);
+      }
+      if (unscanned.length === 0) return true;
+
+      batchCancelRef.current.delete(docId);
+      setBatchScanningDocId(docId);
+      let cancelled = false;
+      let failed = false;
+
+      try {
+        for (const pageNum of unscanned) {
+          const currentDoc = packetRef.current.find((d) => d.id === docId);
+          if (!mountedRef.current || !currentDoc || batchCancelRef.current.has(docId)) {
+            cancelled = true;
+            break;
+          }
+          if (currentDoc.pages[pageNum]) continue;
+          const rot = currentDoc.rotations[pageNum] ?? 0;
+          const ok = await scanPage(
+            docId,
+            currentDoc.file,
+            pageNum,
+            blurBoost,
+            undefined,
+            rot,
+            notebookMode,
+            {
+              preserveCurrentPage: true,
+              statusPrefix: `Scanning page ${pageNum}/${currentDoc.pageCount}`,
+            }
+          );
+          if (!ok) {
+            failed = true;
+            break;
+          }
+          if (batchCancelRef.current.has(docId)) {
+            cancelled = true;
+            break;
+          }
+        }
+      } finally {
+        batchCancelRef.current.delete(docId);
+        if (mountedRef.current) {
+          setBatchScanningDocId((prev) => (prev === docId ? null : prev));
+          const latest = packetRef.current.find((d) => d.id === docId);
+          if (latest) {
+            const scannedCount = Object.keys(latest.pages).length;
+            updateDoc(docId, (d) => ({
+              ...d,
+              statusText: cancelled
+                ? `Scan cancelled · ${scannedCount}/${d.pageCount} pages scanned`
+                : failed
+                  ? d.statusText
+                  : `All ${d.pageCount} pages scanned`,
+            }));
+          }
+        }
+      }
+
+      const finalDoc = packetRef.current.find((d) => d.id === docId);
+      return Boolean(
+        !cancelled &&
+          !failed &&
+          finalDoc &&
+          Object.keys(finalDoc.pages).length >= finalDoc.pageCount
+      );
+    },
+    [blurBoost, notebookMode, scanPage, updateDoc]
+  );
+
+  const ensureAllPagesReadyForExport = useCallback(
+    async (docId: string): Promise<PacketDoc | null> => {
+      if (isPreparingExport) return null;
+      setIsPreparingExport(true);
+      try {
+        const completed = await scanAllRemainingPages(docId);
+        if (!completed) return null;
+
+        const doc = packetRef.current.find((d) => d.id === docId);
+        if (!doc) return null;
+
+        const provider = activeProviderRef.current;
+        const pageNumbers = Object.keys(doc.pages)
+          .map(Number)
+          .sort((a, b) => a - b);
+        for (const pageNum of pageNumbers) {
+          const pg = packetRef.current.find((d) => d.id === docId)?.pages[pageNum];
+          if (!pg) continue;
+          await translateAndCachePage(docId, pageNum, pg.plainText, pg.fields, provider);
+        }
+
+        return packetRef.current.find((d) => d.id === docId) ?? null;
+      } finally {
+        if (mountedRef.current) {
+          setIsPreparingExport(false);
+        }
+      }
+    },
+    [isPreparingExport, scanAllRemainingPages, translateAndCachePage]
   );
 
   const handleFilesAdded = useCallback(
@@ -418,6 +998,7 @@ export default function App() {
         liveTables: [],
         liveImageUrl: null,
         liveImageSize: null,
+        liveDeskewAngle: 0,
       }));
 
       setPacket((prev) => [...created, ...prev]);
@@ -498,11 +1079,13 @@ export default function App() {
       const initialRawOcr =
         prevField.initialRawOcr ?? patch.initialRawOcr ?? prevField.rawOcr ?? prevField.nepali;
       const isNepaliChanged = patch.nepali !== undefined && patch.nepali !== prevField.nepali;
+      const isEnglishChanged = patch.english !== undefined && patch.english !== prevField.english;
       const nextField: ExtractedField = {
         ...prevField,
         ...patch,
         ...(initialRawOcr ? { initialRawOcr } : {}),
         ...(isNepaliChanged ? { userEdited: true } : {}),
+        ...(isEnglishChanged ? { englishUserEdited: true } : {}),
       };
 
       const nextDiffs: FieldEditDiff[] = isNepaliChanged
@@ -571,73 +1154,335 @@ export default function App() {
     });
   };
 
-  const rawTextOut = activePageCache?.plainText || activeLines.map((l) => l.text).join("\n");
+  const handleChangeTableCell = useCallback(
+    (tableIndex: number, row: number, col: number, patch: TableCellEditPatch) => {
+      if (!activeDoc || !activePageCache) return;
+      const targetDocId = activeDoc.id;
+      const targetPage = activeDoc.currentPage;
+
+      if (patch.text !== undefined) {
+        const nextText = patch.text;
+        const targetTable = activePageCache.tables[tableIndex];
+        const cells = targetTable ? ensureTableCells(targetTable) : [];
+        const headerCell =
+          row > 0
+            ? cells.find(
+                (c) => c.row === 0 && col >= c.col && col < c.col + Math.max(1, c.colSpan || 1)
+              )
+            : undefined;
+        const distField = activePageCache.fields.find((f) => f.key === "district");
+        const district = distField?.english?.trim() || distField?.nepali?.trim() || undefined;
+        const entities = collectEntitiesFromFields(activePageCache.fields);
+
+        updateDoc(targetDocId, (d) => {
+          const pg = d.pages[targetPage];
+          if (!pg || !pg.tables[tableIndex]) return d;
+          const nextTable = updateTableCell(pg.tables[tableIndex], row, col, {
+            text: nextText,
+            englishOverridden: false,
+          });
+          const nextTables = pg.tables.map((t, i) => (i === tableIndex ? nextTable : t));
+          return {
+            ...d,
+            pages: {
+              ...d.pages,
+              [targetPage]: {
+                ...pg,
+                tables: nextTables,
+              },
+            },
+          };
+        });
+
+        void import("./lib/translator").then(({ normalizeTableCellOffline }) => {
+          if (!mountedRef.current) return;
+          const offlineEnglish = normalizeTableCellOffline(nextText, {
+            district,
+            header: headerCell?.text,
+            entities,
+          });
+          updateDoc(targetDocId, (d) => {
+            const pg = d.pages[targetPage];
+            if (!pg || !pg.tables[tableIndex]) return d;
+            const currentCells = ensureTableCells(pg.tables[tableIndex]);
+            const cur = currentCells.find((c) => c.row === row && c.col === col);
+            if (!cur || cur.text !== nextText || cur.englishOverridden) return d;
+            const nextTable = updateTableCell(pg.tables[tableIndex], row, col, {
+              english: offlineEnglish,
+              englishOverridden: false,
+            });
+            const nextTables = pg.tables.map((t, i) => (i === tableIndex ? nextTable : t));
+            return {
+              ...d,
+              pages: {
+                ...d.pages,
+                [targetPage]: {
+                  ...pg,
+                  tables: nextTables,
+                },
+              },
+            };
+          });
+        });
+        return;
+      }
+
+      if (patch.english !== undefined) {
+        const nextEnglish = patch.english;
+        updateDoc(targetDocId, (d) => {
+          const pg = d.pages[targetPage];
+          if (!pg || !pg.tables[tableIndex]) return d;
+          const nextTable = updateTableCell(pg.tables[tableIndex], row, col, {
+            english: nextEnglish,
+            englishOverridden: true,
+          });
+          const nextTables = pg.tables.map((t, i) => (i === tableIndex ? nextTable : t));
+          return {
+            ...d,
+            pages: {
+              ...d.pages,
+              [targetPage]: {
+                ...pg,
+                tables: nextTables,
+              },
+            },
+          };
+        });
+      }
+    },
+    [activeDoc, activePageCache, updateDoc]
+  );
+
+  const activeDocId = activeDoc?.id ?? null;
+  const activePageNum = activeDoc?.currentPage ?? 1;
+  const activePageKey = activeDoc ? `${activeDoc.id}:${activeDoc.currentPage}` : null;
+  const rawTextOut = useMemo(
+    () => activePageCache?.plainText || activeLines.map((l) => l.text).join("\n"),
+    [activePageCache?.plainText, activeLines]
+  );
+  const proseTextOut = useMemo(() => {
+    if (activePageCache) {
+      if (activePageCache.proseText !== undefined) {
+        return activeTables.length > 0
+          ? stripMarkdownTables(activePageCache.proseText)
+          : activePageCache.proseText;
+      }
+      return activeTables.length > 0
+        ? stripMarkdownTables(activePageCache.plainText)
+        : activePageCache.plainText;
+    }
+    return activeLines
+      .filter((l) => !l.isTableCell)
+      .map((l) => l.text)
+      .join("\n");
+  }, [activePageCache, activeLines, activeTables.length]);
+
+  const activeDistrictContext = useMemo(() => {
+    const distField = activeFields.find((f) => f.key === "district");
+    return distField?.english?.trim() || distField?.nepali?.trim() || undefined;
+  }, [activeFields]);
+
+  const tablesTranslationKey = useMemo(() => {
+    if (!activeDoc || !activePageCache || !activeTables.length) return "";
+    const cellSig = activeTables
+      .map((t, ti) =>
+        ensureTableCells(t)
+          .map((c) => `${ti}:${c.row}:${c.col}:${c.text}:${c.englishOverridden ? 1 : 0}`)
+          .join("|")
+      )
+      .join("||");
+    return `${activeDoc.id}#${activeDoc.currentPage}#${activeProvider.id}#${externalEndpoint}#${activeDistrictContext ?? ""}#${cellSig}`;
+  }, [activeDoc, activePageCache, activeTables, activeProvider.id, externalEndpoint, activeDistrictContext]);
+
+  const activeTranslatedText = activePageCache?.translatedText ?? "";
+  const lockedEntities = useMemo(() => collectEntitiesFromFields(activeFields), [activeFields]);
+  const entitySignature = useMemo(() => computeEntitySignature(lockedEntities), [lockedEntities]);
+  const lockedEntitiesRef = useRef(lockedEntities);
+  lockedEntitiesRef.current = lockedEntities;
+  const activeTargetRef = useRef<{ docId: string | null; pageNum: number; fingerprint: string | null }>({
+    docId: null,
+    pageNum: 1,
+    fingerprint: null,
+  });
+  const activePageFingerprint = activePageCache
+    ? computeTranslationFingerprint(proseTextOut, activePageCache.fields, activeProvider.id)
+    : null;
+  activeTargetRef.current = { docId: activeDocId, pageNum: activePageNum, fingerprint: activePageFingerprint };
+
+  const translationControllerRef = useRef<TranslationController | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
-    const controller = new AbortController();
-    if (!rawTextOut.trim()) {
-      setTranslatedText("");
-      setTranslationStatus({
-        providerId: isExternalProvider ? EXTERNAL_PROVIDER_ID : OFFLINE_PROVIDER_ID,
-        usedFallback: false,
-        loading: false,
-      });
-      return () => {
-        cancelled = true;
-        controller.abort();
-      };
-    }
-
-    setTranslationStatus((prev) => ({ ...prev, loading: true }));
-    void (async () => {
-      try {
-        const {
-          collectEntitiesFromFields,
-          createHttpTranslationProvider,
-          defaultOfflineTranslator,
-          translateTextWithProtection,
-        } = await import("./lib/translator");
-        if (cancelled) return;
-        const provider = isExternalProvider
-          ? createHttpTranslationProvider({
-              endpointUrl: externalEndpoint.trim(),
-              apiKey: externalApiKey.trim() || undefined,
-            })
-          : defaultOfflineTranslator;
-        const entities = collectEntitiesFromFields(activeFields);
-        const res = await translateTextWithProtection(rawTextOut, provider, {
-          entities,
-          signal: controller.signal,
-        });
-        if (cancelled) return;
-        setTranslatedText(res.text);
+    const controller = createTranslationController({
+      onReset: (providerId) => {
+        setTranslationStatus({ providerId, usedFallback: false, loading: false });
+      },
+      onLoading: () => {
+        setTranslationStatus((prev) => (prev.loading ? prev : { ...prev, loading: true }));
+      },
+      onCancelLoading: () => {
+        setTranslationStatus((prev) => (prev.loading ? { ...prev, loading: false } : prev));
+      },
+      onResult: (res) => {
+        const { docId, pageNum, fingerprint } = activeTargetRef.current;
+        if (docId && fingerprint) {
+          updateDoc(docId, (d) => {
+            const pg = d.pages[pageNum];
+            if (!pg) return d;
+            return {
+              ...d,
+              pages: {
+                ...d.pages,
+                [pageNum]: {
+                  ...pg,
+                  translatedText: res.text,
+                  translationProviderId: res.providerId,
+                  translationUsedFallback: res.usedFallback,
+                  translationError: res.error,
+                  translationFingerprint: fingerprint,
+                },
+              },
+            };
+          });
+        }
         setTranslationStatus({
           providerId: res.providerId,
           usedFallback: res.usedFallback,
           error: res.error,
           loading: false,
         });
-      } catch (err: unknown) {
-        if (cancelled) return;
-        setTranslationStatus((prev) => ({
-          ...prev,
-          loading: false,
-          error: err instanceof Error ? err.message : String(err),
-        }));
-      }
-    })();
+      },
+    });
+    translationControllerRef.current = controller;
+    return () => {
+      controller.dispose();
+      translationControllerRef.current = null;
+    };
+  }, [updateDoc]);
+
+  useEffect(() => {
+    if (!tablesTranslationKey || !activeDoc || !activePageCache || !activeTables.length) return;
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const controller = new AbortController();
+    const targetDocId = activeDoc.id;
+    const targetPage = activeDoc.currentPage;
+    const snapshotTables = activeTables;
+    const entities = collectEntitiesFromFields(activeFields);
+
+    const runTableTranslation = () => {
+      if (cancelled) return;
+      void import("./lib/translator").then(({ translateTables }) => {
+        if (cancelled || controller.signal.aborted) return;
+        return translateTables(snapshotTables, activeProvider, {
+          entities,
+          district: activeDistrictContext,
+          signal: controller.signal,
+        }).then((res) => {
+          if (cancelled || controller.signal.aborted) return;
+          updateDoc(targetDocId, (d) => {
+            const pg = d.pages[targetPage];
+            if (!pg || pg.tables.length !== res.tables.length) return d;
+            let changed = false;
+            const mergedTables = pg.tables.map((curTbl, ti) => {
+              const translatedTbl = res.tables[ti];
+              if (!translatedTbl) return curTbl;
+              let tableChanged = false;
+              const curCells = ensureTableCells(curTbl);
+              const nextCells = curCells.map((cell) => {
+                if (cell.englishOverridden) return cell;
+                const match = translatedTbl.cells.find(
+                  (tc) => tc.row === cell.row && tc.col === cell.col && tc.text === cell.text
+                );
+                if (!match || match.english === undefined || match.english === cell.english) {
+                  return cell;
+                }
+                tableChanged = true;
+                changed = true;
+                return { ...cell, english: match.english };
+              });
+              return tableChanged ? rebuildTableDerived({ ...curTbl, cells: nextCells }) : curTbl;
+            });
+            if (!changed) return d;
+            return {
+              ...d,
+              pages: {
+                ...d.pages,
+                [targetPage]: {
+                  ...pg,
+                  tables: mergedTables,
+                },
+              },
+            };
+          });
+        });
+      });
+    };
+
+    if (activeProvider.isOffline) {
+      runTableTranslation();
+    } else {
+      timerId = setTimeout(runTableTranslation, TRANSLATION_DEBOUNCE_MS);
+    }
 
     return () => {
       cancelled = true;
+      if (timerId !== null) clearTimeout(timerId);
       controller.abort();
     };
-  }, [rawTextOut, activeFields, isExternalProvider, externalEndpoint, externalApiKey]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tablesTranslationKey, activeProvider]);
+
+  useEffect(() => {
+    if (
+      activePageCache &&
+      activePageFingerprint &&
+      activePageCache.translationFingerprint === activePageFingerprint &&
+      activePageCache.translatedText !== undefined
+    ) {
+      setTranslationStatus({
+        providerId: activePageCache.translationProviderId ?? activeProvider.id,
+        usedFallback: Boolean(activePageCache.translationUsedFallback),
+        error: activePageCache.translationError,
+        loading: false,
+      });
+      return;
+    }
+    translationControllerRef.current?.sync({
+      pageKey: activePageKey,
+      rawText: proseTextOut,
+      tab,
+      textViewMode,
+      isScanning,
+      entities: lockedEntitiesRef.current,
+      entitySignature,
+      provider: activeProvider,
+      providerKey: activeProviderKey,
+    });
+  }, [
+    activePageCache,
+    activePageFingerprint,
+    activePageKey,
+    proseTextOut,
+    tab,
+    textViewMode,
+    isScanning,
+    entitySignature,
+    activeProvider,
+    activeProviderKey,
+  ]);
+
+  const scannedPageCount = activeDoc ? Object.keys(activeDoc.pages).length : 0;
+  const isMultiPageDoc = (activeDoc?.pageCount ?? 1) > 1;
+  const hasUnscannedPages = Boolean(activeDoc && scannedPageCount < activeDoc.pageCount);
+  const effectiveScope: ExportScope = isMultiPageDoc ? exportScope : "current";
+  const isBatchScanningActive = Boolean(activeDoc && batchScanningDocId === activeDoc.id);
 
   const [exportMod, setExportMod] = useState<typeof import("./lib/export") | null>(null);
 
   useEffect(() => {
-    if ((tab !== "markdown" && tab !== "json") || exportMod) return;
+    const needsExportMod =
+      tab === "markdown" || tab === "json" || (tab === "text" && isMultiPageDoc);
+    if (!needsExportMod || exportMod) return;
     let cancelled = false;
     void import("./lib/export").then((mod) => {
       if (!cancelled) setExportMod(mod);
@@ -645,70 +1490,226 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [tab, exportMod]);
+  }, [tab, isMultiPageDoc, exportMod]);
 
-  const markdownOut = useMemo(
-    () =>
-      tab === "markdown" && exportMod
-        ? exportMod.buildMarkdown(
-            activeDoc?.name || "Document",
-            activeDoc?.currentPage || 1,
-            activeDocType,
-            activeFields,
-            activeLines,
-            activeTables,
-            translatedText
-          )
-        : "",
-    [tab, exportMod, activeDoc?.name, activeDoc?.currentPage, activeDocType, activeFields, activeLines, activeTables, translatedText]
+  const activeExportPages = useMemo(
+    () => (activeDoc ? buildDocExportPages(activeDoc) : []),
+    [activeDoc]
+  );
+  const activeCertificatePages = useMemo(
+    () => (activeDoc ? buildDocCertificatePages(activeDoc) : []),
+    [activeDoc]
   );
 
-  const jsonOut = useMemo(
-    () =>
-      tab === "json" && exportMod
-        ? exportMod.buildExportJson({
-            file: activeDoc?.name || null,
-            page: activeDoc?.currentPage || 1,
-            pageCount: activeDoc?.pageCount || 1,
-            documentType: activeDocType,
-            fields: activeFields,
-            tables: activeTables,
-            lines: activeLines,
-            translationProvider: translationStatus.providerId,
-            translatedText,
-          })
-        : "",
-    [tab, exportMod, activeDoc?.name, activeDoc?.currentPage, activeDoc?.pageCount, activeDocType, activeFields, activeTables, activeLines, translationStatus.providerId, translatedText]
+  const computeRawOutput = useCallback(
+    (
+      targetTab: OutputTab,
+      doc: PacketDoc | null,
+      scope: ExportScope,
+      mod: typeof import("./lib/export")
+    ): string => {
+      if (scope === "all" && doc && doc.pageCount > 1) {
+        const exportPages = buildDocExportPages(doc);
+        if (exportPages.length > 0) {
+          if (targetTab === "text") {
+            return mod.buildMultiPageText(exportPages, textViewMode);
+          }
+          if (targetTab === "markdown") {
+            return mod.buildMultiPageMarkdown(doc.name, doc.pageCount, exportPages);
+          }
+          return mod.buildMultiPageExportJson({
+            file: doc.name,
+            pageCount: doc.pageCount,
+            pages: exportPages,
+            translationProvider: activeProviderRef.current.id,
+          });
+        }
+      }
+
+      const pageCache = doc ? doc.pages[doc.currentPage] ?? null : null;
+      const pageLines =
+        doc !== null && doc.scanningPage === doc.currentPage
+          ? doc.liveLines
+          : pageCache?.lines ?? [];
+      const pageTables =
+        doc !== null && doc.scanningPage === doc.currentPage
+          ? doc.liveTables
+          : pageCache?.tables ?? [];
+      const pageDocType = pageCache?.docType ?? defaultDocType;
+      const pageFields =
+        pageCache?.fields ?? draftFieldsByType[defaultDocType] ?? fallbackFields;
+      const pageRawText = pageCache?.plainText || pageLines.map((l) => l.text).join("\n");
+      const pageTranslated = pageCache?.translatedText ?? "";
+
+      if (targetTab === "text") {
+        return textViewMode === "translated" && pageTranslated ? pageTranslated : pageRawText;
+      }
+      if (targetTab === "markdown") {
+        return mod.buildMarkdown(
+          doc?.name || "Document",
+          doc?.currentPage || 1,
+          pageDocType,
+          pageFields,
+          pageLines,
+          pageTables,
+          pageTranslated
+        );
+      }
+      return mod.buildExportJson({
+        file: doc?.name || null,
+        page: doc?.currentPage || 1,
+        pageCount: doc?.pageCount || 1,
+        documentType: pageDocType,
+        fields: pageFields,
+        tables: pageTables,
+        lines: pageLines,
+        translationProvider: pageCache?.translationProviderId ?? translationStatus.providerId,
+        translatedText: pageTranslated,
+      });
+    },
+    [defaultDocType, draftFieldsByType, fallbackFields, textViewMode, translationStatus.providerId]
   );
 
-  const activeTextContent = textViewMode === "translated" && translatedText ? translatedText : rawTextOut;
+  const markdownOut = useMemo(() => {
+    if (tab !== "markdown" || !exportMod) return "";
+    return effectiveScope === "all" && activeDoc && activeExportPages.length > 0
+      ? exportMod.buildMultiPageMarkdown(activeDoc.name, activeDoc.pageCount, activeExportPages)
+      : exportMod.buildMarkdown(
+          activeDoc?.name || "Document",
+          activeDoc?.currentPage || 1,
+          activeDocType,
+          activeFields,
+          activeLines,
+          activeTables,
+          activeTranslatedText
+        );
+  }, [
+    tab,
+    exportMod,
+    activeDoc,
+    activeDocType,
+    activeExportPages,
+    activeFields,
+    activeLines,
+    activeTables,
+    activeTranslatedText,
+    effectiveScope,
+  ]);
+
+  const jsonOut = useMemo(() => {
+    if (tab !== "json" || !exportMod) return "";
+    return effectiveScope === "all" && activeDoc && activeExportPages.length > 0
+      ? exportMod.buildMultiPageExportJson({
+          file: activeDoc.name,
+          pageCount: activeDoc.pageCount,
+          pages: activeExportPages,
+          translationProvider: activeProvider.id,
+        })
+      : exportMod.buildExportJson({
+          file: activeDoc?.name || null,
+          page: activeDoc?.currentPage || 1,
+          pageCount: activeDoc?.pageCount || 1,
+          documentType: activeDocType,
+          fields: activeFields,
+          tables: activeTables,
+          lines: activeLines,
+          translationProvider: activePageCache?.translationProviderId ?? translationStatus.providerId,
+          translatedText: activeTranslatedText,
+        });
+  }, [
+    tab,
+    exportMod,
+    activeDoc,
+    activeDocType,
+    activeExportPages,
+    activeFields,
+    activeLines,
+    activePageCache?.translationProviderId,
+    activeProvider.id,
+    activeTables,
+    activeTranslatedText,
+    effectiveScope,
+    translationStatus.providerId,
+  ]);
+
+  const activeTextContent = useMemo(
+    () =>
+      effectiveScope === "all" && activeDoc && activeExportPages.length > 0
+        ? exportMod
+          ? exportMod.buildMultiPageText(activeExportPages, textViewMode)
+          : ""
+        : textViewMode === "translated" && activeTranslatedText
+          ? activeTranslatedText
+          : rawTextOut,
+    [
+      activeDoc,
+      activeExportPages,
+      activeTranslatedText,
+      effectiveScope,
+      exportMod,
+      rawTextOut,
+      textViewMode,
+    ]
+  );
+
   const activeRawContent = tab === "text" ? activeTextContent : tab === "markdown" ? markdownOut : jsonOut;
 
   const copyRaw = async () => {
-    await navigator.clipboard.writeText(activeRawContent);
-    setCopiedCode(true);
-    setTimeout(() => setCopiedCode(false), 1400);
+    let content = activeRawContent;
+    if (effectiveScope === "all" && activeDoc && hasUnscannedPages) {
+      const readyDoc = await ensureAllPagesReadyForExport(activeDoc.id);
+      if (!readyDoc) return;
+      const mod = exportMod ?? (await import("./lib/export"));
+      content = computeRawOutput(tab, readyDoc, "all", mod);
+    }
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1400);
+    } catch {
+      // Clipboard write may be blocked if user gesture expired after batch scanning.
+    }
   };
 
-  const downloadRaw = () => {
+  const downloadRaw = async () => {
+    let targetDoc = activeDoc;
+    let content = activeRawContent;
+    const mod = exportMod ?? (await import("./lib/export"));
+    if (effectiveScope === "all" && activeDoc && hasUnscannedPages) {
+      const readyDoc = await ensureAllPagesReadyForExport(activeDoc.id);
+      if (!readyDoc) return;
+      targetDoc = readyDoc;
+      content = computeRawOutput(tab, readyDoc, "all", mod);
+    }
     const ext = tab === "text" ? "txt" : tab === "markdown" ? "md" : "json";
     const mime = tab === "json" ? "application/json" : "text/plain";
-    const blob = new Blob([activeRawContent], { type: mime });
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = `${(activeDoc?.name || "ocr").replace(/\.[^.]+$/, "")}-p${activeDoc?.currentPage || 1}.${ext}`;
+    a.href = url;
+    a.download = mod.buildExportFilename(
+      targetDoc?.name,
+      ext,
+      effectiveScope,
+      targetDoc?.currentPage || 1
+    );
     a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const datasetItemCounts = packet.reduce(
-    (acc, doc) => {
-      for (const pg of Object.values(doc.pages)) {
-        acc.verified += pg.fields.filter((f) => f.userEdited && f.nepali.trim() && f.sourceBox).length;
-        acc.hard += pg.droppedLines.length;
-      }
-      return acc;
-    },
-    { verified: 0, hard: 0 }
+  const datasetItemCounts = useMemo(
+    () =>
+      packet.reduce(
+        (acc, doc) => {
+          for (const pg of Object.values(doc.pages)) {
+            acc.verified += pg.fields.filter((f) => f.userEdited && f.nepali.trim() && f.sourceBox).length;
+            acc.hard += pg.droppedLines.length;
+          }
+          return acc;
+        },
+        { verified: 0, hard: 0 }
+      ),
+    [packet]
   );
   const totalExportItems = datasetItemCounts.verified + datasetItemCounts.hard;
 
@@ -729,7 +1730,7 @@ export default function App() {
             suppressRedMarks: pg.suppressRedMarks,
             fields: pg.fields,
             droppedLines: pg.droppedLines,
-            rawCanvas: rawCanvasesRef.current.get(`${doc.id}:${pageNumber}`) ?? null,
+            rawCanvas: rawCanvasesRef.current.get(preparedCanvasKey(doc.id, pageNumber))?.canvas ?? null,
           });
         }
       }
@@ -784,7 +1785,13 @@ export default function App() {
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
+                        batchCancelRef.current.add(doc.id);
+                        if (doc.scanningPage !== null) {
+                          scanTokenRef.current += 1;
+                          ocrClient.cancel();
+                        }
                         releaseDocCanvases(doc.id);
+                        void pdfCacheRef.current.release(doc.id);
                         setPacket((prev) => {
                           const next = prev.filter((x) => x.id !== doc.id);
                           if (activeId === doc.id) setActiveId(next[0]?.id ?? null);
@@ -843,6 +1850,8 @@ export default function App() {
             fields={activeFields}
             pageCount={activeDoc?.pageCount ?? 1}
             currentPage={activeDoc?.currentPage ?? 1}
+            scannedPageCount={scannedPageCount}
+            isBatchScanning={isBatchScanningActive}
             rotation={activeRotation}
             deskewAngle={activeDeskewAngle}
             isRunning={isScanning}
@@ -866,6 +1875,16 @@ export default function App() {
             onRotate={handleRotatePage}
             onFileSelected={(file) => handleFilesAdded([file])}
             onPageChange={handlePageChange}
+            onScanAll={() => {
+              if (activeDoc) {
+                void scanAllRemainingPages(activeDoc.id);
+              }
+            }}
+            onCancelBatchScan={() => {
+              if (activeDoc) {
+                handleCancelBatchScan(activeDoc.id);
+              }
+            }}
             onAssignLineToField={handleAssignLineToField}
             onRescan={() => {
               if (activeDoc) {
@@ -933,33 +1952,63 @@ export default function App() {
                 type="button"
                 onClick={() => setShowTranslatorConfig((v) => !v)}
                 title={
-                  !isExternalProvider
+                  activeProvider.isOffline
                     ? "Offline Legal Glossary & 753-Level Gazetteer (click to configure optional external translator)"
-                    : `External translator: ${EXTERNAL_PROVIDER_NAME}`
+                    : `External translator: ${activeProvider.name}`
                 }
                 className={`m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer border ${
-                  isExternalProvider
+                  !activeProvider.isOffline
                     ? "bg-[#DCE5F2] border-[#1B365D]/30 text-[#1B365D]"
                     : "bg-[#FAF8F5] border-[#D8D0C5] text-[#4E5563] hover:bg-white"
                 }`}
               >
                 <Languages className="w-3.5 h-3.5" />
-                <span>{!isExternalProvider ? "Offline" : "External"}</span>
+                <span>{activeProvider.isOffline ? "Offline" : "External"}</span>
               </button>
+              {isMultiPageDoc &&
+                (tab === "text" || tab === "markdown" || tab === "json" || tab === "certificate") && (
+                  <div
+                    className="flex items-center gap-0.5 p-0.5 rounded-full bg-[#DFD8CC]"
+                    role="group"
+                    aria-label="Export scope"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setExportScope("all")}
+                      className={`m3-flat px-2 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer ${
+                        exportScope === "all" ? "bg-[#1B365D] text-white" : "text-[#4E5563]"
+                      }`}
+                    >
+                      All pages
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setExportScope("current")}
+                      className={`m3-flat px-2 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer ${
+                        exportScope === "current" ? "bg-[#1B365D] text-white" : "text-[#4E5563]"
+                      }`}
+                    >
+                      Current page
+                    </button>
+                  </div>
+                )}
+
               {(tab === "text" || tab === "markdown" || tab === "json") && (
                 <>
                   <button
                     type="button"
+                    disabled={isPreparingExport}
                     onClick={copyRaw}
-                    className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-xs font-medium text-[#1B365D] hover:bg-white cursor-pointer"
+                    className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-xs font-medium text-[#1B365D] hover:bg-white disabled:opacity-45 cursor-pointer"
                   >
                     {copiedCode ? <Check className="w-3.5 h-3.5 text-[#146C43]" /> : <Copy className="w-3.5 h-3.5" />}
                     <span>{copiedCode ? "Copied" : "Copy"}</span>
                   </button>
                   <button
                     type="button"
+                    disabled={isPreparingExport}
                     onClick={downloadRaw}
-                    className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#DCE5F2] text-xs font-semibold text-[#1B365D] cursor-pointer"
+                    className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#DCE5F2] text-xs font-semibold text-[#1B365D] disabled:opacity-45 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
                     <span>Save</span>
@@ -1001,10 +2050,12 @@ export default function App() {
                   <span>Enable optional external prose translator (entity-locked)</span>
                 </label>
                 <span className="text-[11px] text-[#5C6370]">
-                  {externalEnabled && externalEndpoint.trim()
+                  {externalEnabled && hasValidExternalEndpoint
                     ? translationStatus.usedFallback
                       ? `Fallback to offline glossary (${translationStatus.error || "provider error"})`
                       : "Snapped places, names, B.S. dates & NPR amounts are locked before sending"
+                    : externalEnabled && externalEndpoint.trim()
+                    ? "Enter a complete http:// or https:// URL (offline glossary active)"
                     : "100% offline · No document text leaves your browser"}
                 </span>
               </div>
@@ -1040,7 +2091,11 @@ export default function App() {
                       Detected Tables ({activeTables.length})
                     </div>
                     <Suspense fallback={null}>
-                      <TablePreview tables={activeTables} compact />
+                      <TablePreview
+                        tables={activeTables}
+                        compact
+                        onChangeTableCell={handleChangeTableCell}
+                      />
                     </Suspense>
                   </div>
                 )}
@@ -1055,7 +2110,7 @@ export default function App() {
                   </div>
                 }
               >
-                <TablePreview tables={activeTables} />
+                <TablePreview tables={activeTables} onChangeTableCell={handleChangeTableCell} />
               </Suspense>
             )}
 
@@ -1073,7 +2128,26 @@ export default function App() {
                   </div>
                 }
               >
-                <CertificatePreview docType={activeDocType} fields={activeFields} />
+                <CertificatePreview
+                  docType={activeDocType}
+                  fields={activeFields}
+                  tables={activeTables}
+                  pages={activeCertificatePages}
+                  pageCount={activeDoc?.pageCount ?? 1}
+                  currentPage={activeDoc?.currentPage ?? 1}
+                  docName={activeDoc?.name}
+                  exportScope={effectiveScope}
+                  hasUnscannedPages={hasUnscannedPages}
+                  isPreparingExport={isPreparingExport}
+                  onPrepareAllPages={
+                    activeDoc
+                      ? async () => {
+                          const readyDoc = await ensureAllPagesReadyForExport(activeDoc.id);
+                          return readyDoc ? buildDocCertificatePages(readyDoc) : null;
+                        }
+                      : undefined
+                  }
+                />
               </Suspense>
             )}
           </div>

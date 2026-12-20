@@ -2,9 +2,18 @@ import type { LayoutMode, LineResult, RunOptions, TableCellResult, TableResult }
 
 export type { LayoutMode, LineResult, RunOptions, TableCellResult, TableResult };
 
+export interface PreparedPageResult {
+  deskewAngle: number;
+  width: number;
+  height: number;
+  rgba: ArrayBuffer;
+}
+
 export interface RunCallbacks {
   onStatus: (text: string, downloadPct?: number | null, cached?: boolean) => void;
+  onPrepared?: (prepared: PreparedPageResult) => void;
   onLine: (line: LineResult) => void;
+  onLines?: (lines: LineResult[]) => void;
   onTable: (table: TableResult) => void;
   onDone: (
     lines: LineResult[],
@@ -12,7 +21,8 @@ export interface RunCallbacks {
     plainText: string,
     totalMs: number,
     cached: boolean,
-    droppedLines: LineResult[]
+    droppedLines: LineResult[],
+    proseText?: string
   ) => void;
   onError: (message: string) => void;
 }
@@ -49,8 +59,23 @@ export class OcrClient {
             this.cacheListeners.forEach((fn) => fn(true));
           }
           this.activeCallbacks.onStatus(msg.text, msg.downloadPct, msg.cached);
+        } else if (msg.type === "prepared") {
+          this.activeCallbacks.onPrepared?.({
+            deskewAngle: msg.deskewAngle,
+            width: msg.width,
+            height: msg.height,
+            rgba: msg.rgba,
+          });
         } else if (msg.type === "line") {
           this.activeCallbacks.onLine(msg.line);
+        } else if (msg.type === "lines") {
+          if (this.activeCallbacks.onLines) {
+            this.activeCallbacks.onLines(msg.lines);
+          } else {
+            for (const line of msg.lines as LineResult[]) {
+              this.activeCallbacks.onLine(line);
+            }
+          }
         } else if (msg.type === "table") {
           this.activeCallbacks.onTable(msg.table);
         } else if (msg.type === "done") {
@@ -58,7 +83,15 @@ export class OcrClient {
           this.cacheListeners.forEach((fn) => fn(this.cachedState));
           const cb = this.activeCallbacks;
           this.activeCallbacks = null;
-          cb.onDone(msg.lines, msg.tables ?? [], msg.plainText ?? "", msg.totalMs, msg.cached, msg.droppedLines ?? []);
+          cb.onDone(
+            msg.lines,
+            msg.tables ?? [],
+            msg.plainText ?? "",
+            msg.totalMs,
+            msg.cached,
+            msg.droppedLines ?? [],
+            msg.proseText
+          );
         } else if (msg.type === "error") {
           const cb = this.activeCallbacks;
           this.activeCallbacks = null;

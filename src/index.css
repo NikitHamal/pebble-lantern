@@ -69,4 +69,8 @@
     max-width: none !important;
     border-radius: 0 !important;
   }
+  .print-page-break {
+    page-break-before: always;
+    break-before: page;
+  }
 }
