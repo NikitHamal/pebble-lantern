@@ -540,4 +540,35 @@ describe("detectTables vertical run precomputation equivalence and performance",
     const singleLineWithMatra = tables[0].cells.find((c) => c.row === 0 && c.col === 1)!;
     expect(singleLineWithMatra.cropBoxes).toHaveLength(1);
   });
+
+  it("sets cropClampedX to true when horizontal padding hits narrow cell borders and false otherwise", () => {
+    const W = 420;
+    const H = 200;
+    const pixels = new Float32Array(W * H).fill(250);
+    // Col 0: narrow 24px cell (x=40..64), Col 1: wide 260px cell (x=64..324)
+    // Row 0: tall 80px cell (y=30..110) so vertical padding is unclamped in both cells
+    const xs = [40, 64, 324];
+    const ys = [30, 110, 170];
+    for (const y of ys) for (let x = xs[0]; x <= xs[2]; x++) pixels[y * W + x] = 25;
+    for (const x of xs) for (let y = ys[0]; y <= ys[2]; y++) pixels[y * W + x] = 25;
+
+    // Narrow cell (0, 0): ink x=46..58, y=60..77 (inkH=18 -> px=8 -> rawBx0=38 < 41, rawBx1=66 > 63 -> clampedX=true, clampedY=false)
+    drawInk(pixels, W, 46, 60, 13, 18);
+    // Wide cell (0, 1): ink x=150..210, y=60..77 (inkH=18 -> px=8 -> 142..218 inside 65..323 -> clampedX=false, clampedY=false)
+    drawInk(pixels, W, 150, 60, 61, 18);
+
+    const { tables } = detectTables(pixels, W, H);
+    expect(tables).toHaveLength(1);
+
+    const narrowCell = tables[0].cells.find((c) => c.row === 0 && c.col === 0);
+    const wideCell = tables[0].cells.find((c) => c.row === 0 && c.col === 1);
+
+    expect(narrowCell?.cropBoxes).toHaveLength(1);
+    expect(narrowCell?.cropClampedX).toEqual([true]);
+    expect(narrowCell?.cropClampedY).toEqual([false]);
+
+    expect(wideCell?.cropBoxes).toHaveLength(1);
+    expect(wideCell?.cropClampedX).toEqual([false]);
+    expect(wideCell?.cropClampedY).toEqual([false]);
+  });
 });

@@ -14,6 +14,7 @@ export interface TableCellBox {
   colSpan: number;
   cellBox: Box;
   cropBoxes: Box[]; // 0 = empty cell, 1 = single-line cell, 2+ = multi-line merged cell
+  cropClampedX: boolean[]; // parallel to cropBoxes: true when horizontal padding was clamped by cell bounds
   cropClampedY: boolean[]; // parallel to cropBoxes: true when vertical padding was clamped by cell bounds
 }
 
@@ -377,25 +378,67 @@ function extractCellLineCrops(
   cx1: number,
   cy1: number,
   inkThr = 195
-): { cropBoxes: Box[]; cropClampedY: boolean[] } {
+): { cropBoxes: Box[]; cropClampedX: boolean[]; cropClampedY: boolean[] } {
   const cw = cx1 - cx0 + 1;
   const ch = cy1 - cy0 + 1;
-  if (cw < 6 || ch < 8) return { cropBoxes: [], cropClampedY: [] };
+  if (cw < 6 || ch < 8) return { cropBoxes: [], cropClampedX: [], cropClampedY: [] };
 
   // Project ink counts per row to detect stacked lines inside tall / rowspan cells
   const rowCounts = new Int32Array(ch);
+  let activeInkThr = inkThr;
   let totalInk = 0;
   for (let dy = 0; dy < ch; dy++) {
     const off = (cy0 + dy) * W;
     let c = 0;
     for (let x = cx0; x <= cx1; x++) {
-      if (cleanGray[off + x] < inkThr) c++;
+      if (cleanGray[off + x] < activeInkThr) c++;
     }
     rowCounts[dy] = c;
     totalInk += c;
   }
+  // When page-wide inkThr misses faint cell ink on tinted/uneven scans, fall back to local cell contrast
+  if (totalInk < 4) {
+    const hist = new Int32Array(256);
+    const cellPixels = cw * ch;
+    for (let dy = 0; dy < ch; dy++) {
+      const off = (cy0 + dy) * W;
+      for (let x = cx0; x <= cx1; x++) {
+        const raw = cleanGray[off + x];
+        const v = raw < 0 ? 0 : raw > 255 ? 255 : raw | 0;
+        hist[v]++;
+      }
+    }
+    const cellPercentile = (p: number): number => {
+      const target = Math.max(1, Math.floor(cellPixels * p));
+      let acc = 0;
+      for (let i = 0; i < 256; i++) {
+        acc += hist[i];
+        if (acc >= target) return i;
+      }
+      return 255;
+    };
+    const p50 = cellPercentile(0.5);
+    const p75 = cellPercentile(0.75);
+    const p90 = cellPercentile(0.9);
+    const spread = Math.max(0, p90 - p50);
+    const localMargin = Math.max(24, Math.min(55, Math.round(spread * 2.5 + 16)));
+    const localThr = Math.min(225, p75 - localMargin);
+    if (localThr > activeInkThr) {
+      activeInkThr = localThr;
+      totalInk = 0;
+      for (let dy = 0; dy < ch; dy++) {
+        const off = (cy0 + dy) * W;
+        let c = 0;
+        for (let x = cx0; x <= cx1; x++) {
+          if (cleanGray[off + x] < activeInkThr) c++;
+        }
+        rowCounts[dy] = c;
+        totalInk += c;
+      }
+    }
+  }
   // Allow tiny punctuation cells like '.' or ',' (>= 4 dark pixels)
-  if (totalInk < 4) return { cropBoxes: [], cropClampedY: [] };
+  if (totalInk < 4) return { cropBoxes: [], cropClampedX: [], cropClampedY: [] };
 
   // Find contiguous vertical ink bands separated by >= 3px blank gaps
   const bands: [number, number][] = [];
@@ -418,7 +461,7 @@ function extractCellLineCrops(
     }
   }
   if (inBand) bands.push([bStart, ch - 1 - zeroRun]);
-  if (!bands.length) return { cropBoxes: [], cropClampedY: [] };
+  if (!bands.length) return { cropBoxes: [], cropClampedX: [], cropClampedY: [] };
 
   // Merge tiny stray fragments (e.g. a floating Devanagari top matra / dot) into the nearest main line band
   const mergedBands: [number, number][] = [];
@@ -471,6 +514,7 @@ function extractCellLineCrops(
   }
 
   const cropBoxes: Box[] = [];
+  const cropClampedX: boolean[] = [];
   const cropClampedY: boolean[] = [];
   for (const [bs, be] of finalBands) {
     const y0 = cy0 + bs;
@@ -480,7 +524,7 @@ function extractCellLineCrops(
     for (let y = y0; y <= y1; y++) {
       const off = y * W;
       for (let x = cx0; x <= cx1; x++) {
-        if (cleanGray[off + x] < inkThr) {
+        if (cleanGray[off + x] < activeInkThr) {
           ink++;
           if (x < ix0) ix0 = x;
           if (x > ix1) ix1 = x;
@@ -491,17 +535,21 @@ function extractCellLineCrops(
     const inkH = Math.max(10, y1 - y0 + 1);
     const px = Math.round(inkH * 0.45);
     const py = Math.round(inkH * 0.22);
-    const bx0 = Math.max(cx0 - 1, ix0 - px);
+    const rawBx0 = ix0 - px;
+    const rawBx1 = ix1 + px;
     const rawBy0 = y0 - py;
     const rawBy1 = y1 + py;
+    const bx0 = Math.max(cx0 - 1, rawBx0);
     const by0 = Math.max(cy0 - 1, rawBy0);
-    const bx1 = Math.min(cx1 + 1, ix1 + px);
+    const bx1 = Math.min(cx1 + 1, rawBx1);
     const by1 = Math.min(cy1 + 1, rawBy1);
+    const clampedX = rawBx0 < cx0 - 1 || rawBx1 > cx1 + 1;
     const clampedY = rawBy0 < cy0 - 1 || rawBy1 > cy1 + 1;
     cropBoxes.push([bx0, by0, Math.max(6, bx1 - bx0 + 1), Math.max(8, by1 - by0 + 1)]);
+    cropClampedX.push(clampedX);
     cropClampedY.push(clampedY);
   }
-  return { cropBoxes, cropClampedY };
+  return { cropBoxes, cropClampedX, cropClampedY };
 }
 
 /** Groups horizontal segments into contiguous table bands and resolves merged cells (colspan/rowspan). */
@@ -714,7 +762,7 @@ export function detectTables<T extends Uint8Array | Float32Array>(
         const x1Cell = colXs[c + colSpan];
         const y1Cell = rowYs[r + rowSpan];
         const cellBox: Box = [x0Cell, y0Cell, x1Cell - x0Cell, y1Cell - y0Cell];
-        const { cropBoxes, cropClampedY } = extractCellLineCrops(
+        const { cropBoxes, cropClampedX, cropClampedY } = extractCellLineCrops(
           cleanGray,
           W,
           x0Cell + 2,
@@ -724,7 +772,7 @@ export function detectTables<T extends Uint8Array | Float32Array>(
           Math.min(220, inkThr + 10)
         );
 
-        cells.push({ row: r, col: c, rowSpan, colSpan, cellBox, cropBoxes, cropClampedY });
+        cells.push({ row: r, col: c, rowSpan, colSpan, cellBox, cropBoxes, cropClampedX, cropClampedY });
       }
     }
 
