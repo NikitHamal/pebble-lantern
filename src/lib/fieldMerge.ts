@@ -1,0 +1,153 @@
+import type { DocType, ExtractedField } from "./docParsers";
+
+export interface CertificatePageInput {
+  page: number;
+  docType: DocType;
+  fields: ExtractedField[];
+}
+
+interface RankedFieldCandidate {
+  page: number;
+  field: ExtractedField;
+}
+
+function isUserEditedForEnglish(field: ExtractedField): boolean {
+  return Boolean(field.userEdited || field.englishUserEdited);
+}
+
+function isUserEditedForNepali(field: ExtractedField): boolean {
+  return Boolean(field.userEdited);
+}
+
+function compareCandidates(
+  a: RankedFieldCandidate,
+  b: RankedFieldCandidate,
+  checkUserEdited: (field: ExtractedField) => boolean
+): number {
+  const aEdited = checkUserEdited(a.field) ? 1 : 0;
+  const bEdited = checkUserEdited(b.field) ? 1 : 0;
+  if (aEdited !== bEdited) return bEdited - aEdited;
+
+  const aConf = typeof a.field.sourceConfidence === "number" ? a.field.sourceConfidence : -1;
+  const bConf = typeof b.field.sourceConfidence === "number" ? b.field.sourceConfidence : -1;
+  if (aConf !== bConf) return bConf - aConf;
+
+  const aSnapped = a.field.snapped ? 1 : 0;
+  const bSnapped = b.field.snapped ? 1 : 0;
+  if (aSnapped !== bSnapped) return bSnapped - aSnapped;
+
+  return a.page - b.page;
+}
+
+function classifyDateValue(raw: string): "both" | "bs" | "ad" | "unknown" {
+  const text = raw.trim();
+  if (!text) return "unknown";
+  if (/\([^)]+\)/.test(text)) return "both";
+  if (/\bA\.?\s*D\.?\b/i.test(text)) return "ad";
+  if (/\bB\.?\s*S\.?\b/i.test(text)) return "bs";
+  const yearMatch = text.match(/\b(\d{4})\b/);
+  if (yearMatch) {
+    const year = parseInt(yearMatch[1], 10);
+    if (Number.isFinite(year)) {
+      return year >= 2040 ? "bs" : "ad";
+    }
+  }
+  return "unknown";
+}
+
+function combineDualDateOfBirth(candidates: readonly RankedFieldCandidate[]): string | null {
+  if (candidates.length < 2) return null;
+  // If any user-edited candidate exists, respect user edits directly without auto-combining.
+  if (candidates.some((c) => isUserEditedForEnglish(c.field))) return null;
+
+  const hasDual = candidates.find((c) => classifyDateValue(c.field.english) === "both");
+  if (hasDual) return null;
+
+  const bsCandidates = candidates.filter((c) => classifyDateValue(c.field.english) === "bs");
+  const adCandidates = candidates.filter((c) => classifyDateValue(c.field.english) === "ad");
+  if (bsCandidates.length === 0 || adCandidates.length === 0) return null;
+
+  const bestBs = bsCandidates[0].field.english.trim();
+  const bestAd = adCandidates[0].field.english.trim();
+  return `${bestBs} (${bestAd})`;
+}
+
+/**
+ * Deterministically merges extracted fields across multiple pages (e.g., front and back
+ * of a two-sided Nepali citizenship certificate).
+ *
+ * Precedence per field value:
+ * 1. User-edited non-empty values first (`userEdited` / `englishUserEdited`).
+ * 2. Higher `sourceConfidence` non-empty values next.
+ * 3. Gazetteer-snapped values (`snapped: true`) as tie-breaker, then earliest page number.
+ */
+export function mergePageFields(pages: readonly CertificatePageInput[]): ExtractedField[] {
+  if (pages.length === 0) return [];
+  const sortedPages = [...pages].sort((a, b) => a.page - b.page);
+  if (sortedPages.length === 1) {
+    return sortedPages[0].fields.map((f) => ({ ...f }));
+  }
+
+  const keyOrder: string[] = [];
+  const candidatesByKey = new Map<string, RankedFieldCandidate[]>();
+
+  for (const pg of sortedPages) {
+    for (const field of pg.fields) {
+      if (!candidatesByKey.has(field.key)) {
+        keyOrder.push(field.key);
+        candidatesByKey.set(field.key, []);
+      }
+      candidatesByKey.get(field.key)!.push({ page: pg.page, field });
+    }
+  }
+
+  const merged: ExtractedField[] = [];
+  for (const key of keyOrder) {
+    const all = candidatesByKey.get(key) ?? [];
+    if (all.length === 0) continue;
+
+    const englishCandidates = all
+      .filter((c) => c.field.english.trim().length > 0)
+      .sort((a, b) => compareCandidates(a, b, isUserEditedForEnglish));
+
+    const nepaliCandidates = all
+      .filter((c) => c.field.nepali.trim().length > 0)
+      .sort((a, b) => compareCandidates(a, b, isUserEditedForNepali));
+
+    const bestEnglishCandidate = englishCandidates[0] ?? null;
+    const bestNepaliCandidate = nepaliCandidates[0] ?? null;
+    const base = bestEnglishCandidate?.field ?? bestNepaliCandidate?.field ?? all[0].field;
+
+    let english = bestEnglishCandidate ? bestEnglishCandidate.field.english : base.english;
+    if (key === "dateOfBirth") {
+      const combined = combineDualDateOfBirth(englishCandidates);
+      if (combined) english = combined;
+    }
+
+    const nepali = bestNepaliCandidate ? bestNepaliCandidate.field.nepali : base.nepali;
+    const userEdited = all.some((c) => Boolean(c.field.userEdited));
+    const englishUserEdited = all.some((c) => Boolean(c.field.englishUserEdited));
+
+    merged.push({
+      ...base,
+      nepali,
+      english,
+      ...(userEdited ? { userEdited: true } : {}),
+      ...(englishUserEdited ? { englishUserEdited: true } : {}),
+    });
+  }
+
+  return merged;
+}
+
+/** Resolves the primary document type across scanned pages. */
+export function resolveDocumentType(
+  pages: readonly CertificatePageInput[],
+  fallback: DocType
+): DocType {
+  if (pages.length === 0) return fallback;
+  if (fallback === "citizenship") return "citizenship";
+  const sorted = [...pages].sort((a, b) => a.page - b.page);
+  if (sorted[0].docType === "citizenship") return "citizenship";
+  return fallback;
+}

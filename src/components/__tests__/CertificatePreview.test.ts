@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { buildCertificateDocHtml, escapeHtml } from "../CertificatePreview";
+import {
+  buildCertificateDocHtml,
+  buildCertificatePlainText,
+  buildMultiPageCertificateDocHtml,
+  escapeHtml,
+  type CertificatePageInput,
+} from "../CertificatePreview";
 import type { ExtractedField } from "../../lib/docParsers";
 
 function makeField(overrides: Partial<ExtractedField> & Pick<ExtractedField, "key" | "label" | "english">): ExtractedField {
@@ -96,5 +102,97 @@ describe("buildCertificateDocHtml", () => {
     expect(taxReceiptHtml).toContain("<title>PROPERTY &amp; LAND REVENUE TAX RECEIPT</title>");
     expect(taxReceiptHtml).toContain("PROPERTY &amp; LAND REVENUE TAX RECEIPT</div>");
     expect(taxReceiptHtml).not.toContain("PROPERTY & LAND REVENUE TAX RECEIPT");
+  });
+});
+
+describe("buildMultiPageCertificateDocHtml and buildCertificatePlainText", () => {
+  const injection = `<script>alert("xss")</script>`;
+
+  it("merges two-sided citizenship pages into one HTML document and escapes all merged fields", () => {
+    const pages: CertificatePageInput[] = [
+      {
+        page: 1,
+        docType: "citizenship",
+        fields: [
+          makeField({ key: "fullName", label: "Full Name", english: "Abhas Basnet", sourceConfidence: 0.85 }),
+          makeField({ key: "fatherName", label: "Father's Name", english: `Ram & ${injection}`, sourceConfidence: 0.9 }),
+          makeField({ key: "dateOfBirth", label: "Date of Birth", english: "2057-10-16 B.S.", sourceConfidence: 0.9 }),
+        ],
+      },
+      {
+        page: 2,
+        docType: "citizenship",
+        fields: [
+          makeField({ key: "fullName", label: "Full Name", english: "ABHAS BASNET", sourceConfidence: 0.96 }),
+          makeField({ key: "dateOfBirth", label: "Date of Birth", english: "2001-01-29 A.D.", sourceConfidence: 0.96 }),
+          makeField({ key: "issuingOfficer", label: "Issuing Officer", english: `Officer <B> & Co.`, sourceConfidence: 0.94 }),
+        ],
+      },
+    ];
+
+    const html = buildMultiPageCertificateDocHtml(pages, "citizenship", pages[0].fields, "all");
+    expect(html).not.toContain("<script>");
+    expect(html).toContain("Ram &amp; &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;");
+    expect(html).toContain("Officer &lt;B&gt; &amp; Co.");
+    expect(html).toContain("ABHAS BASNET");
+    // Both BS and AD dates appear in the merged citizenship HTML
+    expect(html).toContain("Year: 2057");
+    expect(html).toContain("Year:</strong> 2001");
+
+    const plain = buildCertificatePlainText("citizenship", pages[0].fields, pages, "all");
+    expect(plain).toContain("Full Name: ABHAS BASNET");
+    expect(plain).toContain("Issuing Officer: Officer <B> & Co.");
+  });
+
+  it("renders non-citizenship multi-page documents in page order with page dividers and HTML escaping", () => {
+    const pages: CertificatePageInput[] = [
+      {
+        page: 2,
+        docType: "tax_clearance",
+        fields: [
+          makeField({ key: "issuingOfficer", label: `Officer <2>`, english: `Chief & ${injection}` }),
+        ],
+      },
+      {
+        page: 1,
+        docType: "tax_clearance",
+        fields: [
+          makeField({ key: "panNo", label: "PAN", english: `609821453 <verified>` }),
+        ],
+      },
+    ];
+
+    const html = buildMultiPageCertificateDocHtml(pages, "tax_clearance", pages[1].fields, "all");
+    expect(html).not.toContain("<script>");
+    expect(html.indexOf("Page 1 of 2")).toBeLessThan(html.indexOf("Page 2 of 2"));
+    expect(html).toContain("page-break-before:always");
+    expect(html).toContain("609821453 &lt;verified&gt;");
+    expect(html).toContain("Officer &lt;2&gt;");
+    expect(html).toContain("Chief &amp; &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;");
+
+    const plain = buildCertificatePlainText("tax_clearance", pages[1].fields, pages, "all");
+    expect(plain).toContain("--- Page 1 of 2 ---");
+    expect(plain).toContain("--- Page 2 of 2 ---");
+    expect(plain.indexOf("--- Page 1 of 2 ---")).toBeLessThan(plain.indexOf("--- Page 2 of 2 ---"));
+  });
+
+  it("renders only the single active page when scope is current", () => {
+    const pages: CertificatePageInput[] = [
+      {
+        page: 1,
+        docType: "lalpurja",
+        fields: [makeField({ key: "kittaNo", label: "Kitta No.", english: "482" })],
+      },
+      {
+        page: 2,
+        docType: "lalpurja",
+        fields: [makeField({ key: "kittaNo", label: "Kitta No.", english: "999" })],
+      },
+    ];
+
+    const html = buildMultiPageCertificateDocHtml([pages[1]], "lalpurja", pages[1].fields, "current");
+    expect(html).toContain("999");
+    expect(html).not.toContain("482");
+    expect(html).not.toContain("page-break-before:always");
   });
 });
