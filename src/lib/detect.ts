@@ -2,6 +2,7 @@
    tall-box splitting, notebook row merging, DB-detector post-processing, and crop resampling. */
 
 import { orderRegions } from "./layout";
+import { boundedSize } from "./limits";
 
 export type Box = [number, number, number, number]; // x, y, w, h
 
@@ -558,6 +559,122 @@ export function estimateSkewAngle(
   return Math.round(bestAngle * 10) / 10;
 }
 
+/** Downsamples an RGBA page to <= 360px, runs shadow flattening, and estimates skew in [-maxAngleDeg, +maxAngleDeg]. */
+export function estimateRgbaSkew(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  maxAngleDeg = 15
+): number {
+  if (w < 40 || h < 40) return 0;
+  const maxDim = 360;
+  const scale = Math.min(1, maxDim / Math.max(w, h));
+  const sw = Math.max(24, Math.round(w * scale));
+  const sh = Math.max(24, Math.round(h * scale));
+
+  const sx0 = new Int32Array(sw);
+  const sx1 = new Int32Array(sw);
+  for (let sx = 0; sx < sw; sx++) {
+    sx0[sx] = Math.min(w - 1, Math.floor(((sx + 0.25) * w) / sw));
+    sx1[sx] = Math.min(w - 1, Math.floor(((sx + 0.75) * w) / sw));
+  }
+
+  const gray = new Float32Array(sw * sh);
+  for (let sy = 0; sy < sh; sy++) {
+    const r0 = Math.min(h - 1, Math.floor(((sy + 0.25) * h) / sh)) * w;
+    const r1 = Math.min(h - 1, Math.floor(((sy + 0.75) * h) / sh)) * w;
+    const dst = sy * sw;
+    for (let sx = 0; sx < sw; sx++) {
+      const a = sx0[sx];
+      const b = sx1[sx];
+      const p00 = (r0 + a) * 4;
+      const p01 = (r0 + b) * 4;
+      const p10 = (r1 + a) * 4;
+      const p11 = (r1 + b) * 4;
+      const l00 = 0.299 * rgba[p00] + 0.587 * rgba[p00 + 1] + 0.114 * rgba[p00 + 2];
+      const l01 = 0.299 * rgba[p01] + 0.587 * rgba[p01 + 1] + 0.114 * rgba[p01 + 2];
+      const l10 = 0.299 * rgba[p10] + 0.587 * rgba[p10 + 1] + 0.114 * rgba[p10 + 2];
+      const l11 = 0.299 * rgba[p11] + 0.587 * rgba[p11 + 1] + 0.114 * rgba[p11 + 2];
+      gray[dst + sx] = (l00 + l01 + l10 + l11) * 0.25;
+    }
+  }
+
+  const { fl } = flatten(gray, sw, sh);
+  return estimateSkewAngle(fl, sw, sh, maxAngleDeg);
+}
+
+/** Rotates an RGBA image by `angleDeg` into expanded dimensions bounded by LIMITS.renderSide and LIMITS.renderPixels.
+ *  Preserves all 4 corners without clipping and fills out-of-bounds pixels with white (or `fill`). */
+export function rotateRgbaBounded(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  angleDeg: number,
+  fill = 255
+): { rgba: Uint8ClampedArray; width: number; height: number } {
+  if (Math.abs(angleDeg) < 1e-4) {
+    return { rgba: new Uint8ClampedArray(rgba), width: w, height: h };
+  }
+  const rad = (angleDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const rotW = Math.ceil(w * Math.abs(cos) + h * Math.abs(sin));
+  const rotH = Math.ceil(w * Math.abs(sin) + h * Math.abs(cos));
+  const bounded = boundedSize(rotW, rotH);
+  const outW = bounded.width;
+  const outH = bounded.height;
+  const drawScale = Math.min(1, outW / rotW, outH / rotH);
+  const invScale = 1 / drawScale;
+
+  const out = new Uint8ClampedArray(outW * outH * 4);
+  const srcCx = w * 0.5;
+  const srcCy = h * 0.5;
+  const dstCx = outW * 0.5;
+  const dstCy = outH * 0.5;
+  const maxX = w - 1;
+  const maxY = h - 1;
+
+  for (let y = 0; y < outH; y++) {
+    const uy = (y + 0.5 - dstCy) * invScale;
+    const rowOff = y * outW;
+    for (let x = 0; x < outW; x++) {
+      const ux = (x + 0.5 - dstCx) * invScale;
+      const sx = ux * cos + uy * sin + srcCx - 0.5;
+      const sy = -ux * sin + uy * cos + srcCy - 0.5;
+      const dst = (rowOff + x) * 4;
+      if (sx < -0.5 || sy < -0.5 || sx > maxX + 0.5 || sy > maxY + 0.5) {
+        out[dst] = fill;
+        out[dst + 1] = fill;
+        out[dst + 2] = fill;
+        out[dst + 3] = 255;
+        continue;
+      }
+      const csx = sx < 0 ? 0 : sx > maxX ? maxX : sx;
+      const csy = sy < 0 ? 0 : sy > maxY ? maxY : sy;
+      const x0 = csx | 0;
+      const y0 = csy | 0;
+      const x1 = x0 < maxX ? x0 + 1 : maxX;
+      const y1 = y0 < maxY ? y0 + 1 : maxY;
+      const wx = csx - x0;
+      const wy = csy - y0;
+      const w00 = (1 - wx) * (1 - wy);
+      const w10 = wx * (1 - wy);
+      const w01 = (1 - wx) * wy;
+      const w11 = wx * wy;
+      const i00 = (y0 * w + x0) * 4;
+      const i10 = (y0 * w + x1) * 4;
+      const i01 = (y1 * w + x0) * 4;
+      const i11 = (y1 * w + x1) * 4;
+      out[dst] = rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11;
+      out[dst + 1] = rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11;
+      out[dst + 2] = rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11;
+      out[dst + 3] = 255;
+    }
+  }
+
+  return { rgba: out, width: outW, height: outH };
+}
+
 /** Rotates a grayscale image by `angleDeg` (positive = clockwise, negative = counter-clockwise)
  *  around the image center using bilinear interpolation. */
 export function rotateGray(
@@ -747,28 +864,70 @@ export function dbInputSize(w: number, h: number) {
   return { nh: Math.max(32, Math.round((h * s) / 32) * 32), nw: Math.max(32, Math.round((w * s) / 32) * 32) };
 }
 
-function mergeBoxes(input: Box[]): Box[] {
-  const bx = input.map((b) => [...b] as Box);
+export function mergeBoxes(input: Box[]): Box[] {
+  if (input.length <= 1) return input.map((b) => [...b] as Box);
+  let active: Box[] = input.map((b) => [...b] as Box);
   let changed = true;
   while (changed) {
     changed = false;
-    outer: for (let i = 0; i < bx.length; i++) {
-      for (let j = i + 1; j < bx.length; j++) {
-        const a = bx[i], b = bx[j];
-        const oy = Math.min(a[1] + a[3], b[1] + b[3]) - Math.max(a[1], b[1]);
-        const gap = Math.max(a[0], b[0]) - Math.min(a[0] + a[2], b[0] + b[2]);
-        if (oy > 0.6 * Math.min(a[3], b[3]) && gap < 0.9 * Math.max(a[3], b[3]) && Math.min(a[3], b[3]) > 0.55 * Math.max(a[3], b[3])) {
-          const x0 = Math.min(a[0], b[0]), y0 = Math.min(a[1], b[1]);
-          const x1 = Math.max(a[0] + a[2], b[0] + b[2]), y1 = Math.max(a[1] + a[3], b[1] + b[3]);
-          bx[i] = [x0, y0, x1 - x0, y1 - y0];
-          bx.splice(j, 1);
-          changed = true;
-          break outer;
+    active.sort((a, b) => a[1] - b[1] || a[0] - b[0]);
+    const n = active.length;
+    const merged = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      if (merged[i]) continue;
+      const a = active[i];
+      let expanded = true;
+      while (expanded) {
+        expanded = false;
+        let aBottom = a[1] + a[3];
+        let hadUnmerged = false;
+        for (let j = i + 1; j < n; j++) {
+          if (merged[j]) continue;
+          const b = active[j];
+          if (b[1] >= aBottom) break;
+          const minH = a[3] < b[3] ? a[3] : b[3];
+          const maxH = a[3] > b[3] ? a[3] : b[3];
+          if (minH <= 0.55 * maxH) {
+            hadUnmerged = true;
+            continue;
+          }
+          const bBottom = b[1] + b[3];
+          const oy = (aBottom < bBottom ? aBottom : bBottom) - (a[1] > b[1] ? a[1] : b[1]);
+          if (oy <= 0.6 * minH) {
+            hadUnmerged = true;
+            continue;
+          }
+          const aRight = a[0] + a[2];
+          const bRight = b[0] + b[2];
+          const gap = (a[0] > b[0] ? a[0] : b[0]) - (aRight < bRight ? aRight : bRight);
+          if (gap < 0.9 * maxH) {
+            const x0 = a[0] < b[0] ? a[0] : b[0];
+            const y0 = a[1] < b[1] ? a[1] : b[1];
+            const x1 = aRight > bRight ? aRight : bRight;
+            const y1 = aBottom > bBottom ? aBottom : bBottom;
+            a[0] = x0;
+            a[1] = y0;
+            a[2] = x1 - x0;
+            a[3] = y1 - y0;
+            aBottom = y1;
+            merged[j] = 1;
+            changed = true;
+            if (hadUnmerged) expanded = true;
+          } else {
+            hadUnmerged = true;
+          }
         }
       }
     }
+    if (changed) {
+      const next: Box[] = [];
+      for (let i = 0; i < n; i++) {
+        if (!merged[i]) next.push(active[i]);
+      }
+      active = next;
+    }
   }
-  return bx;
+  return active;
 }
 
 /** Splits vertically merged handwritten line boxes at the deepest horizontal ink valley. */
@@ -811,33 +970,69 @@ export function splitTallBoxes(boxes: Box[], flGray: ArrayLike<number>, W: numbe
 
 /** Groups detector boxes into handwritten text rows without jumping across page gutters. */
 export function mergeRows(boxes: Box[], gapH = 2.2, ov = 0.4, dcy = 0.6, maxHeightRatio = 1.8): Box[] {
-  const rows: Box[][] = [];
+  const rows: {
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
+    lastX1: number;
+    lastY: number;
+    lastH: number;
+    lastCy: number;
+  }[] = [];
   for (const b of [...boxes].sort((a, c) => a[0] - c[0])) {
-    let placed = false;
-    const sorted = [...rows].sort((r1, r2) => {
-      const l1 = r1[r1.length - 1], l2 = r2[r2.length - 1];
-      return Math.abs((l1[1] + l1[3] / 2) - (b[1] + b[3] / 2)) - Math.abs((l2[1] + l2[3] / 2) - (b[1] + b[3] / 2));
-    });
-    for (const r of sorted) {
-      const l = r[r.length - 1];
-      const minH = Math.min(l[3], b[3]);
-      const maxH = Math.max(l[3], b[3]);
-      const oy = Math.min(l[1] + l[3], b[1] + b[3]) - Math.max(l[1], b[1]);
-      const same =
+    const bx = b[0],
+      by = b[1],
+      bw = b[2],
+      bh = b[3];
+    const bRight = bx + bw;
+    const bBottom = by + bh;
+    const bCy = by + bh / 2;
+    let bestIdx = -1;
+    let bestDist = Infinity;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const dist = Math.abs(r.lastCy - bCy);
+      if (dist >= bestDist) continue;
+      const minH = r.lastH < bh ? r.lastH : bh;
+      const maxH = r.lastH > bh ? r.lastH : bh;
+      const rBottom = r.lastY + r.lastH;
+      const oy = (rBottom < bBottom ? rBottom : bBottom) - (r.lastY > by ? r.lastY : by);
+      if (
         minH > 0 &&
         maxH / minH <= maxHeightRatio &&
         oy > ov * minH &&
-        Math.abs((l[1] + l[3] / 2) - (b[1] + b[3] / 2)) < dcy * maxH &&
-        b[0] - (l[0] + l[2]) < gapH * maxH;
-      if (same) { r.push([...b] as Box); placed = true; break; }
+        dist < dcy * maxH &&
+        bx - r.lastX1 < gapH * maxH
+      ) {
+        bestDist = dist;
+        bestIdx = i;
+      }
     }
-    if (!placed) rows.push([[...b] as Box]);
+    if (bestIdx >= 0) {
+      const r = rows[bestIdx];
+      if (bx < r.x0) r.x0 = bx;
+      if (by < r.y0) r.y0 = by;
+      if (bRight > r.x1) r.x1 = bRight;
+      if (bBottom > r.y1) r.y1 = bBottom;
+      r.lastX1 = bRight;
+      r.lastY = by;
+      r.lastH = bh;
+      r.lastCy = bCy;
+    } else {
+      rows.push({
+        x0: bx,
+        y0: by,
+        x1: bRight,
+        y1: bBottom,
+        lastX1: bRight,
+        lastY: by,
+        lastH: bh,
+        lastCy: bCy,
+      });
+    }
   }
-  const out: Box[] = rows.map((r) => {
-    const x0 = Math.min(...r.map((b) => b[0])), y0 = Math.min(...r.map((b) => b[1]));
-    const x1 = Math.max(...r.map((b) => b[0] + b[2])), y1 = Math.max(...r.map((b) => b[1] + b[3]));
-    return [x0, y0, x1 - x0, y1 - y0];
-  });
+  const out: Box[] = rows.map((r) => [r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0]);
   out.sort((a, b) => a[1] + a[3] / 2 - (b[1] + b[3] / 2));
   return out;
 }
