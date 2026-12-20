@@ -50,7 +50,9 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField 
       patch.english = s.english || toCleanEnglish(val);
       patch.badge = s.meta;
     } else if (f.key === "municipality" || f.key === "birthMunicipality") {
-      const s = snapMunicipality(val);
+      const distKey = f.key === "birthMunicipality" ? "birthDistrict" : "district";
+      const distField = fields.find((x) => x.key === distKey);
+      const s = snapMunicipality(val, distField?.english || distField?.nepali);
       patch.english = s.english || toCleanEnglish(val);
     } else if (
       ["fullName", "fatherName", "motherName", "spouseName", "issuingOfficer", "ownerName", "taxpayerName", "applicantName"].includes(f.key)
@@ -67,7 +69,8 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField 
         : toCleanEnglish(val);
       patch.badge = ad ? "B.S. → A.D." : undefined;
     } else if (f.key === "area") {
-      const conv = convertNepalArea(val);
+      const distField = fields.find((x) => x.key === "district");
+      const conv = convertNepalArea(val, distField ? { district: distField.english || distField.nepali } : undefined);
       patch.english = conv ? `${neDigitsToAscii(val)} (${conv})` : toCleanEnglish(val);
     } else if (f.key === "totalPaid") {
       patch.english = val ? `NPR ${neDigitsToAscii(val)}` : "";
