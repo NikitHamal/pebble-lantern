@@ -516,8 +516,33 @@ function devaDistance(s1: string, s2: string, maxDist: number): number {
   return dp[n];
 }
 
+const PRECOMPOSED_NUKTA_MAP: Record<string, string> = {
+  "क़": "क",
+  "ख़": "ख",
+  "ग़": "ग",
+  "ज़": "ज",
+  "ड़": "ड",
+  "ढ़": "ढ",
+  "फ़": "फ",
+  "य़": "य",
+  "\u0958": "क",
+  "\u0959": "ख",
+  "\u095A": "ग",
+  "\u095B": "ज",
+  "\u095C": "ड",
+  "\u095D": "ढ",
+  "\u095E": "फ",
+  "\u095F": "य",
+};
+
+function stripDevaNukta(s: string): string {
+  return s
+    .replace(/[\u0958-\u095F]/g, (ch) => PRECOMPOSED_NUKTA_MAP[ch] ?? ch)
+    .replace(/\u093C/g, "");
+}
+
 /** Phonetic Devanagari -> Romanized English transliterator for unseen names/places. */
-export function transliterateDeva(input: string): string {
+export function transliterateDeva(input: string, options?: { titleCase?: boolean }): string {
   const cons: Record<string, string> = {
     क: "k", ख: "kh", ग: "g", घ: "gh", ङ: "ng",
     च: "ch", छ: "chh", ज: "j", झ: "jh", ञ: "ny",
@@ -537,17 +562,70 @@ export function transliterateDeva(input: string): string {
     "ं": "n", "ँ": "n", "ः": "h",
   };
 
-  const words = neDigitsToAscii(input.trim()).split(/\s+/);
+  const trimmed = input.trim();
+  if (!trimmed) return "";
+
+  const words = neDigitsToAscii(trimmed).split(/\s+/);
+  let atSentenceStart = true;
+
   return words
     .map((w) => {
-      if (/^[A-Za-z0-9.,\-/()]+$/.test(w)) return w;
+      const sentenceStart = atSentenceStart;
+      atSentenceStart = /[.!?।॥]$/.test(w);
+
+      if (!/[\u0900-\u097F]/.test(w)) return w;
       if (COMMON_FIRST_NAMES[w]) return COMMON_FIRST_NAMES[w];
       if (NEPAL_CASTES[w]) return NEPAL_CASTES[w];
+
+      // Peel leading and trailing punctuation before dictionary lookup and phonetic conversion.
+      const punctMatch = w.match(
+        /^([^A-Za-z0-9\u0900-\u0963\u0966-\u097F]*)(.*?)([^A-Za-z0-9\u0900-\u0963\u0966-\u097F]*)$/
+      );
+      const prefix = punctMatch ? punctMatch[1] : "";
+      const core = punctMatch ? punctMatch[2] : w;
+      const suffix = punctMatch ? punctMatch[3] : "";
+
+      if (!core) return w;
+      if (!/[\u0900-\u097F]/.test(core)) return `${prefix}${core}${suffix}`;
+      if (COMMON_FIRST_NAMES[core]) return `${prefix}${COMMON_FIRST_NAMES[core]}${suffix}`;
+      if (NEPAL_CASTES[core]) return `${prefix}${NEPAL_CASTES[core]}${suffix}`;
+
+      const cleanCore = stripDevaNukta(core);
+      if (COMMON_FIRST_NAMES[cleanCore]) return `${prefix}${COMMON_FIRST_NAMES[cleanCore]}${suffix}`;
+      if (NEPAL_CASTES[cleanCore]) return `${prefix}${NEPAL_CASTES[cleanCore]}${suffix}`;
+
       let out = "";
-      const chars = [...w];
+      const chars = [...cleanCore];
       for (let i = 0; i < chars.length; i++) {
         const c = chars[i];
         const next = chars[i + 1];
+        const next2 = chars[i + 2];
+
+        // Handle common Devanagari conjuncts: ज्ञ (gy), क्ष (ksh), त्र (tr).
+        let conjunct: string | null = null;
+        if (next === "्" && next2) {
+          if (c === "ज" && next2 === "ञ") conjunct = "gy";
+          else if (c === "क" && next2 === "ष") conjunct = "ksh";
+          else if (c === "त" && next2 === "र") conjunct = "tr";
+        }
+
+        if (conjunct) {
+          out += conjunct;
+          const afterConjunct = chars[i + 3];
+          if (afterConjunct === "्") {
+            i += 3;
+          } else if (afterConjunct && matra[afterConjunct]) {
+            out += matra[afterConjunct];
+            i += 3;
+          } else if (i + 2 < chars.length - 1) {
+            out += "a";
+            i += 2;
+          } else {
+            i += 2;
+          }
+          continue;
+        }
+
         if (cons[c]) {
           out += cons[c];
           if (next === "्") {
@@ -566,7 +644,11 @@ export function transliterateDeva(input: string): string {
           out += c;
         }
       }
-      return out ? out[0].toUpperCase() + out.slice(1) : "";
+
+      const shouldCapitalize =
+        options?.titleCase === true || (options?.titleCase !== false && sentenceStart);
+      const formatted = out ? (shouldCapitalize ? out[0].toUpperCase() + out.slice(1) : out) : "";
+      return `${prefix}${formatted}${suffix}`;
     })
     .join(" ");
 }
@@ -658,7 +740,7 @@ export function snapDistrict(raw: string): SnapResult {
       meta: `${best.province} Province`,
     };
   }
-  return { original: raw, nepali: clean, english: transliterateDeva(clean), snapped: false };
+  return { original: raw, nepali: clean, english: transliterateDeva(clean, { titleCase: true }), snapped: false };
 }
 
 /**
@@ -879,7 +961,7 @@ export function snapMunicipality(raw: string, districtHint?: string): SnapResult
   return {
     original: raw,
     nepali: base + fallbackSuffixNe,
-    english: transliterateDeva(base) + fallbackSuffixEn,
+    english: transliterateDeva(base, { titleCase: true }) + fallbackSuffixEn,
     snapped: false,
   };
 }
@@ -1156,6 +1238,37 @@ export interface ParsedAdDate {
   year: number;
   month: number;
   day: number;
+}
+
+const BS_UNAMBIGUOUS_YEAR_MIN = 2036;
+const EXPLICIT_AD_MARKER = /(?<![A-Za-z])(?:A\.?\s*D\.?|C\.?\s*E\.?)(?![A-Za-z])|ई\.?\s*सं\.?/i;
+const EXPLICIT_BS_MARKER =
+  /(?<![A-Za-z])B\.?\s*S\.?(?![A-Za-z])|वि\.?\s*सं\.?|बि\.?\s*सं\.?|साल|महिना|गते|बैशाख|वैशाख|जेठ|जेष्ठ|असार|आषाढ|साउन|श्रावण|भदौ|भाद्र|असोज|आश्विन|कार्तिक|कात्तिक|मंसिर|मङ्सिर|पुष|पुस|पौष|माघ|फागुन|फाल्गुन|चैत|चैत्र|\b(?:baisakh|baishakh|jestha|jeth|ashadh|asar|shrawan|saun|bhadra|bhadau|ashwin|asoj|kartik|mangsir|poush|push|magh|falgun|fagun|chaitra|chait)\b/i;
+
+/**
+ * Determines whether a date expression should be treated as Bikram Sambat (B.S.)
+ * rather than Gregorian (A.D.) during automatic conversion.
+ * - Preserves dates with explicit A.D./C.E. markers.
+ * - Converts dates using Devanagari digits, explicit B.S. markers, or years >= 2036.
+ * - Preserves bare ASCII Gregorian years (e.g. 1999-08-27, 2024-05-15) without B.S. context.
+ */
+export function isLikelyBsDate(dateText: string, surroundingContext = ""): boolean {
+  const combined = surroundingContext ? `${surroundingContext} ${dateText}` : dateText;
+  if (EXPLICIT_AD_MARKER.test(dateText) || (surroundingContext && EXPLICIT_AD_MARKER.test(surroundingContext))) {
+    return false;
+  }
+  if (/[०-९]/.test(dateText)) {
+    return true;
+  }
+  if (EXPLICIT_BS_MARKER.test(combined)) {
+    return true;
+  }
+  const yearMatch = neDigitsToAscii(dateText).match(/\b(19\d{2}|20\d{2}|2100)\b/);
+  if (yearMatch) {
+    const year = parseInt(yearMatch[1], 10);
+    if (year >= BS_UNAMBIGUOUS_YEAR_MIN) return true;
+  }
+  return false;
 }
 
 /** Parse a Nepali Bikram Sambat (B.S.) date (numeric or handwritten साल/महिना/गते) into validated structured parts. */
