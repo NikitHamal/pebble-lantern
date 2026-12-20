@@ -385,15 +385,57 @@ function extractCellLineCrops(
 
   // Project ink counts per row to detect stacked lines inside tall / rowspan cells
   const rowCounts = new Int32Array(ch);
+  let activeInkThr = inkThr;
   let totalInk = 0;
   for (let dy = 0; dy < ch; dy++) {
     const off = (cy0 + dy) * W;
     let c = 0;
     for (let x = cx0; x <= cx1; x++) {
-      if (cleanGray[off + x] < inkThr) c++;
+      if (cleanGray[off + x] < activeInkThr) c++;
     }
     rowCounts[dy] = c;
     totalInk += c;
+  }
+  // When page-wide inkThr misses faint cell ink on tinted/uneven scans, fall back to local cell contrast
+  if (totalInk < 4) {
+    const hist = new Int32Array(256);
+    const cellPixels = cw * ch;
+    for (let dy = 0; dy < ch; dy++) {
+      const off = (cy0 + dy) * W;
+      for (let x = cx0; x <= cx1; x++) {
+        const raw = cleanGray[off + x];
+        const v = raw < 0 ? 0 : raw > 255 ? 255 : raw | 0;
+        hist[v]++;
+      }
+    }
+    const cellPercentile = (p: number): number => {
+      const target = Math.max(1, Math.floor(cellPixels * p));
+      let acc = 0;
+      for (let i = 0; i < 256; i++) {
+        acc += hist[i];
+        if (acc >= target) return i;
+      }
+      return 255;
+    };
+    const p50 = cellPercentile(0.5);
+    const p75 = cellPercentile(0.75);
+    const p90 = cellPercentile(0.9);
+    const spread = Math.max(0, p90 - p50);
+    const localMargin = Math.max(24, Math.min(55, Math.round(spread * 2.5 + 16)));
+    const localThr = Math.min(225, p75 - localMargin);
+    if (localThr > activeInkThr) {
+      activeInkThr = localThr;
+      totalInk = 0;
+      for (let dy = 0; dy < ch; dy++) {
+        const off = (cy0 + dy) * W;
+        let c = 0;
+        for (let x = cx0; x <= cx1; x++) {
+          if (cleanGray[off + x] < activeInkThr) c++;
+        }
+        rowCounts[dy] = c;
+        totalInk += c;
+      }
+    }
   }
   // Allow tiny punctuation cells like '.' or ',' (>= 4 dark pixels)
   if (totalInk < 4) return { cropBoxes: [], cropClampedX: [], cropClampedY: [] };
@@ -482,7 +524,7 @@ function extractCellLineCrops(
     for (let y = y0; y <= y1; y++) {
       const off = y * W;
       for (let x = cx0; x <= cx1; x++) {
-        if (cleanGray[off + x] < inkThr) {
+        if (cleanGray[off + x] < activeInkThr) {
           ink++;
           if (x < ix0) ix0 = x;
           if (x > ix1) ix1 = x;
