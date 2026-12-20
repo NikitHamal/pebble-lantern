@@ -6,12 +6,13 @@
 */
 
 import type { LineResult, TableResult } from "./ocrClient";
-import { toMarkdownTable } from "./table";
 import {
   bsToAd,
   convertNepalArea,
+  formatBsDateWithAd,
   neDigitsToAscii,
   nprToWords,
+  parseAdDate,
   snapDistrict,
   snapMunicipality,
   snapPersonName,
@@ -98,17 +99,17 @@ export const DOC_META: Record<
 /** Auto-detect which of the 4 official document types the OCR lines belong to. */
 export function detectDocType(lines: LineResult[]): DocType {
   const joined = lines.map((l) => l.text).join("\n");
-  if (/नागरिकताको\s*प्रमाण|ना\.?\s*प्र\.?\s*नं|प्रशासन\s*कार्यालय|स्थायी\s*[बव]ासस्थान/.test(joined)) {
+  if (/नागरिकताको\s*प्रमाण|ना\.?\s*प्र\.?\s*नं|प्रशासन\s*का(?:र्?या?|या?र्?)लय|स्थायी\s*[बव]ासस्थान/.test(joined)) {
     return "citizenship";
-  }
-  if (/जग्गाधनी|लालपुर्जा|प्रमाण\s*पुर्जा|कित्ता\s*नं|मालपोत\s*कार्यालय|नक्सा\s*सिट/.test(joined)) {
-    return "lalpurja";
   }
   if (/कर\s*चुक्ता|चुक्ता\s*प्रमाणपत्र|आयकर|स्थायी\s*लेखा/.test(joined)) {
     return "tax_clearance";
   }
   if (/रसिद|सम्पत्ति\s*कर|भूमिकर|तिरो|आर्थिक\s*[बव]र्ष|कर\s*रकम/.test(joined)) {
     return "tax_receipt";
+  }
+  if (/जग्गाधनी|लालपुर्जा|प्रमाण\s*पुर्जा|कित्ता\s*नं|मालपोत\s*कार्यालय|नक्सा\s*सिट/.test(joined)) {
+    return "lalpurja";
   }
   return "citizenship";
 }
@@ -127,6 +128,9 @@ function stripAfter(text: string, regex: RegExp): string {
   return cleanVal(text.slice(m.index + m[0].length));
 }
 
+const OTHER_FIELD_LABEL_RE =
+  /^(?:लि[ङ्गङग]+|[बव]डा\s*नं?\.?|ना\.?\s*प्र\.?|ना\.?\s*कि\.?|जन्म\s*(?:स्थान|मिति)|स्थायी|जिल्ला|उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?|कित्ता\s*नं|सिट\s*नं|क्षेत्रफल|किसिम|मिति|रसिद\s*नं|आर्थिक\s*[बव]र्ष|दर्?ज[ाो]|Sex|Ward\s*No|District|Date|Full\s*Name)\b/i;
+
 function findRightValue(anchor: LineResult, all: LineResult[]): string {
   const [ax, ay, aw, ah] = anchor.box;
   if (!aw && !ah) return "";
@@ -139,11 +143,38 @@ function findRightValue(anchor: LineResult, all: LineResult[]): string {
       if (!ow && !oh) return false;
       const ocy = oy + oh / 2;
       const maxH = Math.max(ah, oh, 12);
-      const isOtherLabel = /^(लि[ङ्गग]+|[बव]डा\s*नं|ना\.\s*प्र|ना\.\s*कि|जन्म\s*स्थान|स्थायी)/.test(o.text.trim());
-      return !isOtherLabel && Math.abs(ocy - acy) <= maxH * 0.95 && ox >= axEnd - 24 && ox - axEnd <= Math.max(480, ah * 22);
+      return Math.abs(ocy - acy) <= maxH * 0.95 && ox >= axEnd - 24 && ox - axEnd <= Math.max(480, ah * 22);
     })
     .sort((a, b) => a.box[0] - b.box[0]);
-  return cands.length ? cleanVal(cands[0].text) : "";
+
+  const collected: string[] = [];
+  let prevEnd = axEnd;
+  let prevMaxH = Math.max(ah, 12);
+
+  for (const cand of cands) {
+    const text = cand.text.trim();
+    if (!text) continue;
+    // Skip standalone punctuation boxes like ":" between label and value
+    if (/^[:：\-–—]+$/.test(text)) {
+      prevEnd = Math.max(prevEnd, cand.box[0] + cand.box[2]);
+      continue;
+    }
+    const isLabel = OTHER_FIELD_LABEL_RE.test(text) || /[:：]\s*$/.test(text);
+    if (isLabel) break;
+
+    const [ox, , ow, oh] = cand.box;
+    const maxH = Math.max(prevMaxH, oh, 12);
+    if (collected.length > 0) {
+      const gap = ox - prevEnd;
+      if (gap > Math.max(80, maxH * 3.5)) break;
+    }
+
+    collected.push(text);
+    prevEnd = Math.max(prevEnd, ox + ow);
+    prevMaxH = maxH;
+  }
+
+  return collected.length ? cleanVal(collected.join(" ")) : "";
 }
 
 function matchVal(lines: LineResult[], regex: RegExp, cutRegex?: RegExp): string {
@@ -153,6 +184,67 @@ function matchVal(lines: LineResult[], regex: RegExp, cutRegex?: RegExp): string
       if (!v) v = findRightValue(l, lines);
       if (cutRegex) v = cleanVal(v.replace(cutRegex, ""));
       if (v) return v;
+    }
+  }
+  return "";
+}
+
+/** Finds a cell value directly beneath a matching column header in any detected table. */
+function findTableValueByHeader(tables: TableResult[], headerRegex: RegExp): string {
+  for (const tbl of tables) {
+    const grid = tbl.grid;
+    for (let r = 0; r < grid.length - 1; r++) {
+      const row = grid[r];
+      for (let c = 0; c < row.length; c++) {
+        if (headerRegex.test(row[c] ?? "")) {
+          for (let nr = r + 1; nr < grid.length; nr++) {
+            const val = cleanVal(grid[nr]?.[c] ?? "");
+            if (val && !headerRegex.test(val)) return val;
+          }
+        }
+      }
+    }
+  }
+  return "";
+}
+
+/** Finds a cell value to the right of a matching label cell in a key-value table row. */
+function findTableValueRight(tables: TableResult[], labelRegex: RegExp): string {
+  for (const tbl of tables) {
+    for (const row of tbl.grid) {
+      for (let c = 0; c < row.length; c++) {
+        const cell = row[c] ?? "";
+        if (labelRegex.test(cell)) {
+          const inline = stripAfter(cell, labelRegex);
+          if (inline) return inline;
+          for (let nc = c + 1; nc < row.length; nc++) {
+            const val = cleanVal(row[nc] ?? "");
+            if (val) return val;
+          }
+        }
+      }
+    }
+  }
+  return "";
+}
+
+/** Queries structured table grids first (column header -> below cell, then key -> right cell). */
+function matchTableField(tables: TableResult[], regex: RegExp): string {
+  if (!tables.length) return "";
+  return findTableValueByHeader(tables, regex) || findTableValueRight(tables, regex);
+}
+
+/** Finds a numeric total from a summary row (e.g. "जम्मा" / "कुल") by reading the rightmost numeric cell. */
+function findTableSummaryTotal(tables: TableResult[], labelRegex: RegExp): string {
+  for (const tbl of tables) {
+    for (const row of tbl.grid) {
+      const labelIdx = row.findIndex((c) => labelRegex.test(c ?? ""));
+      if (labelIdx >= 0) {
+        for (let c = row.length - 1; c > labelIdx; c--) {
+          const val = cleanVal(row[c] ?? "");
+          if (/[०-९0-9]/.test(val)) return val;
+        }
+      }
     }
   }
   return "";
@@ -225,12 +317,17 @@ export function parseDocument(
     const backBirthLines = backBirthIdx >= 0 ? backLines.slice(backBirthIdx, backPermIdx > backBirthIdx ? backPermIdx : backBirthIdx + 4) : [];
     const backPermLines = backPermIdx >= 0 ? backLines.slice(backPermIdx, backPermIdx + 4) : [];
 
+    const MUN_LABEL_NE_RE =
+      /(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/;
+    const MUN_LABEL_EN_RE =
+      /(?:Sub-?Metropolitan(?:\s*City)?|Metropolitan(?:\s*City)?|Rural\s*Municipality|Municipality|V\.?D\.?C\.?)\s*[:：\-]?/i;
+
     const rawBirthDist =
       matchVal(birthLines, /जिल्ला\s*[:：\-]?/, /[बव]डा.*$/) ||
       matchVal(backBirthLines, /District\s*[:：\-]?/i);
     const rawBirthMun =
-      matchVal(birthLines, /(?:म\.?\s*न\.?\s*पा\.?|उ\.?\s*म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/, /[बव]डा.*$/) ||
-      matchVal(backBirthLines, /(?:V\.?D\.?C\.?|Sub-?Metropolitan|Municipality|Rural\s*Municipality)\s*[:：\-]?/i);
+      matchVal(birthLines, MUN_LABEL_NE_RE, /[बव]डा.*$/) ||
+      matchVal(backBirthLines, MUN_LABEL_EN_RE);
     const rawBirthWard =
       matchVal(birthLines, /[बव]?डा\s*नं?\.?\s*[:：\-]?/) ||
       matchVal(backBirthLines, /W{1,2}a[rn]d\s*No\.?\s*[:：\-]?/i);
@@ -240,9 +337,9 @@ export function parseDocument(
       matchVal(backPermLines, /District\s*[:：\-]?/i) ||
       matchVal(frontLines, /जिल्ला\s*[:：\-]?/, /[बव]डा.*$/);
     const rawMun =
-      matchVal(permLines, /(?:म\.?\s*न\.?\s*पा\.?|उ\.?\s*म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/, /[बव]डा.*$/) ||
-      matchVal(backPermLines, /(?:Sub-?Metropolitan|Metropolitan|Municipality|Rural\s*Municipality|V\.?D\.?C\.?)\s*[:：\-]?/i) ||
-      matchVal(frontLines, /(?:म\.?\s*न\.?\s*पा\.?|उ\.?\s*म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/, /[बव]डा.*$/);
+      matchVal(permLines, MUN_LABEL_NE_RE, /[बव]डा.*$/) ||
+      matchVal(backPermLines, MUN_LABEL_EN_RE) ||
+      matchVal(frontLines, MUN_LABEL_NE_RE, /[बव]डा.*$/);
     const rawWard =
       matchVal(permLines, /[बव]डा\s*नं?\.?\s*[:：\-]?/) ||
       matchVal(backPermLines, /W{1,2}a[rn]d\s*No\.?\s*[:：\-]?/i) ||
@@ -263,7 +360,7 @@ export function parseDocument(
     const rawType =
       matchVal(sorted, /ना\.?\s*कि\.?\s*[:：,\-]?|किसिम\s*[:：\-]?|किसम\s*[:：\-]?/) ||
       (sorted.some((l) => /[बव]ंशज|वशज|तशज/.test(l.text)) ? "वंशज" : "");
-    const rawOffice = frontLines.find((l) => /प्रशासन\s*काया?र्?लय/.test(l.text))?.text || "";
+    const rawOffice = frontLines.find((l) => /प्रशासन\s*का(?:र्?या?|या?र्?)लय/.test(l.text))?.text || "";
     const rawOfficer = matchVal(officerLines, /नाम\s*,?\s*थर\s*[:：;.\-/]?/);
     const rawDesig = matchVal(officerLines, /दर्?ज[ाो]\s*[:：;.\-/]?/) || (officerLines.some((l) => /प्रशासकीय\s*अधिकृत/.test(l.text)) ? "प्रशासकीय अधिकृत" : "");
     const rawIssue = matchVal(sorted, /जारी\s*मिति\s*[:：\-/]?/);
@@ -276,10 +373,33 @@ export function parseDocument(
     const spouseSnap = /^x+$/i.test(rawSpouse.trim()) ? { nepali: rawSpouse, english: "N/A", snapped: false } : snapPersonName(rawSpouse);
     const officerSnap = snapPersonName(rawOfficer);
     const birthDistSnap = snapDistrict(rawBirthDist);
-    const birthMunSnap = snapMunicipality(rawBirthMun);
-    const distSnap = snapDistrict(rawDist || rawOffice.replace(/जिल्ला\s*प्रशासन\s*काया?र्?लय/, ""));
-    const munSnap = snapMunicipality(rawMun);
-    const dobAd = bsToAd(rawDob) || backDobAd;
+    const distSnap = snapDistrict(rawDist || rawOffice.replace(/जिल्ला\s*प्रशासन\s*का(?:र्?या?|या?र्?)लय/, ""));
+    const birthMunSnap = snapMunicipality(rawBirthMun, birthDistSnap.english || distSnap.english);
+    const munSnap = snapMunicipality(rawMun, distSnap.english);
+    const convertedDobAd = bsToAd(rawDob);
+    const dobAd = backDobAd || convertedDobAd;
+    let dobMismatch = false;
+    if (backDobAd && convertedDobAd) {
+      const parsedBack = parseAdDate(backDobAd);
+      const parsedConverted = parseAdDate(convertedDobAd);
+      if (parsedBack && parsedConverted) {
+        dobMismatch =
+          parsedBack.year !== parsedConverted.year ||
+          parsedBack.month !== parsedConverted.month ||
+          parsedBack.day !== parsedConverted.day;
+      } else {
+        dobMismatch = backDobAd.trim().toLowerCase() !== convertedDobAd.trim().toLowerCase();
+      }
+    }
+    const dobBadge = dobMismatch
+      ? "B.S./A.D. Mismatch"
+      : backDobAd && convertedDobAd
+      ? "Front+Back"
+      : backDobAd
+      ? "Back A.D."
+      : convertedDobAd
+      ? "B.S. → A.D."
+      : undefined;
     const issueAd = bsToAd(rawIssue);
     const sexEn = /महिला|female/i.test(rawSex) ? "Female" : /पुरुष|पुरूष|पष|male/i.test(rawSex) ? "Male" : rawSex ? transliterateDeva(rawSex) : "";
     const ctzTypeEn = /[बव]ं?शज|तशज/.test(rawType) ? "Descent" : /अंगीकृत/.test(rawType) ? "Naturalized" : rawType ? transliterateDeva(rawType) : "Descent";
@@ -299,7 +419,7 @@ export function parseDocument(
       { key: "citizenshipNo", label: "Citizenship Certificate No.", labelNe: "ना.प्र.नं.", nepali: rawNo, english: neDigitsToAscii(rawNo), group: "identity" },
       { key: "fullName", label: "Full Name", labelNe: "नाम थर", nepali: nameSnap.nepali, english: finalNameEn, snapped: nameSnap.snapped || !!rawNameEn, rawOcr: rawNameNe || rawNameEn, badge: rawNameEn ? "Front+Back" : undefined, group: "identity" },
       { key: "sex", label: "Sex", labelNe: "लिङ्ग", nepali: rawSex || (sexEn === "Female" ? "महिला" : sexEn === "Male" ? "पुरुष" : ""), english: sexEn, group: "identity" },
-      { key: "dateOfBirth", label: "Date of Birth", labelNe: "जन्म मिति", nepali: rawDob, english: dobAd ? (rawDob ? `${neDigitsToAscii(rawDob).replace(/[\u0900-\u097F]+/g, " ").replace(/\s+/g, " ").trim()} B.S. (${dobAd})` : dobAd) : transliterateDeva(neDigitsToAscii(rawDob)), badge: dobAd ? "B.S. → A.D." : undefined, group: "identity" },
+      { key: "dateOfBirth", label: "Date of Birth", labelNe: "जन्म मिति", nepali: rawDob, english: formatBsDateWithAd(rawDob, dobAd), badge: dobBadge, group: "identity" },
       { key: "citizenshipType", label: "Citizenship Type", labelNe: "नागरिकताको किसिम", nepali: rawType || "वंशज", english: ctzTypeEn, group: "identity" },
       { key: "birthDistrict", label: "Birth Place (District)", labelNe: "जन्म स्थान (जिल्ला)", nepali: birthDistSnap.nepali || distSnap.nepali, english: birthDistSnap.english || distSnap.english, snapped: birthDistSnap.snapped, rawOcr: rawBirthDist, badge: birthDistSnap.meta || distSnap.meta, group: "address" },
       { key: "birthMunicipality", label: "Birth Place (VDC / Municipality)", labelNe: "जन्म स्थान (गा.वि.स. / न.पा.)", nepali: birthMunSnap.nepali || rawBirthMun, english: birthMunSnap.english || transliterateDeva(neDigitsToAscii(rawBirthMun)), snapped: birthMunSnap.snapped, rawOcr: rawBirthMun, group: "address" },
@@ -314,24 +434,48 @@ export function parseDocument(
       { key: "issuingOffice", label: "Issuing Authority", labelNe: "जारी गर्ने कार्यालय", nepali: rawOffice || (distSnap.nepali ? `जिल्ला प्रशासन कार्यालय, ${distSnap.nepali}` : ""), english: distSnap.english ? `District Administration Office, ${distSnap.english}` : "District Administration Office", group: "office" },
       { key: "issuingOfficer", label: "Issuing Officer", labelNe: "जारी गर्ने अधिकारी", nepali: officerSnap.nepali, english: officerSnap.english, snapped: officerSnap.snapped, rawOcr: rawOfficer, group: "office" },
       { key: "issuingDesignation", label: "Officer Designation", labelNe: "दर्जा", nepali: rawDesig, english: desigEn, group: "office" },
-      { key: "issueDate", label: "Issued Date", labelNe: "जारी मिति", nepali: rawIssue, english: issueAd ? `${neDigitsToAscii(rawIssue)} B.S. (${issueAd})` : neDigitsToAscii(rawIssue), badge: issueAd ? "B.S. → A.D." : undefined, group: "office" },
+      { key: "issueDate", label: "Issued Date", labelNe: "जारी मिति", nepali: rawIssue, english: formatBsDateWithAd(rawIssue, issueAd), badge: issueAd ? "B.S. → A.D." : undefined, group: "office" },
     ];
   } else if (docType === "lalpurja") {
-    const rawOwner = matchVal(sorted, /जग्गाधनीको\s*नाम\s*(?:थर)?\s*[:：\-]?|नाम\s*थर\s*[:：\-]?/);
-    const rawFather = matchVal(sorted, /(?:[बव]ा[बव]ु|पति)(?:को)?\s*नाम\s*[:：\-]?/);
-    const rawDist = matchVal(sorted, /जिल्ला\s*[:：\-]?/);
-    const rawMun = matchVal(sorted, /(?:न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?)\s*[:：\-]?/);
-    const rawWard = matchVal(sorted, /[बव]डा\s*नं?\.?\s*[:：\-]?/);
-    const rawSheet = matchVal(sorted, /(?:नक्सा\s*)?सिट\s*नं?\.?\s*[:：\-]?/);
-    const rawKitta = matchVal(sorted, /कित्ता\s*नं?\.?\s*[:：\-]?/);
-    const rawArea = matchVal(sorted, /क्षेत्रफल\s*[:：\-]?/);
-    const rawGrade = matchVal(sorted, /किसिम\s*[:：\-]?/);
+    const rawOwner =
+      matchTableField(tables, /जग्गाधनीको\s*नाम\s*(?:थर)?\s*[:：\-]?|नाम\s*थर\s*[:：\-]?/) ||
+      matchVal(sorted, /जग्गाधनीको\s*नाम\s*(?:थर)?\s*[:：\-]?|नाम\s*थर\s*[:：\-]?/);
+    const rawFather =
+      matchTableField(tables, /(?:[बव]ा[बव]ु|पति)(?:को)?\s*नाम\s*[:：\-]?/) ||
+      matchVal(sorted, /(?:[बव]ा[बव]ु|पति)(?:को)?\s*नाम\s*[:：\-]?/);
+    const rawDist =
+      matchTableField(tables, /जिल्ला\s*[:：\-]?/) ||
+      matchVal(sorted, /जिल्ला\s*[:：\-]?/);
+    const rawMun =
+      matchTableField(
+        tables,
+        /(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/
+      ) ||
+      matchVal(
+        sorted,
+        /(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/
+      );
+    const rawWard =
+      matchTableField(tables, /[बव]डा\s*नं?\.?\s*[:：\-]?/) ||
+      matchVal(sorted, /[बव]डा\s*नं?\.?\s*[:：\-]?/);
+    const rawSheet =
+      matchTableField(tables, /(?:नक्सा\s*)?सिट\s*नं?\.?\s*[:：\-]?/) ||
+      matchVal(sorted, /(?:नक्सा\s*)?सिट\s*नं?\.?\s*[:：\-]?/);
+    const rawKitta =
+      matchTableField(tables, /कित्ता\s*नं?\.?\s*[:：\-]?/) ||
+      matchVal(sorted, /कित्ता\s*नं?\.?\s*[:：\-]?/);
+    const rawArea =
+      matchTableField(tables, /क्षेत्रफल\s*[:：\-]?/) ||
+      matchVal(sorted, /क्षेत्रफल\s*[:：\-]?/);
+    const rawGrade =
+      matchTableField(tables, /(?:जग्गाको\s*)?किसिम\s*[:：\-]?/) ||
+      matchVal(sorted, /किसिम\s*[:：\-]?/);
 
     const ownerSnap = snapPersonName(rawOwner);
     const fatherSnap = snapPersonName(rawFather);
     const distSnap = snapDistrict(rawDist);
-    const munSnap = snapMunicipality(rawMun);
-    const areaConv = convertNepalArea(rawArea);
+    const munSnap = snapMunicipality(rawMun, distSnap.english);
+    const areaConv = convertNepalArea(rawArea, { district: distSnap.english || rawDist });
     const gradeEn = /अब्बल/.test(rawGrade) ? "Abal (Grade A)" : /दोयम/.test(rawGrade) ? "Doyam (Grade B)" : /सिम/.test(rawGrade) ? "Sim (Grade C)" : /चाहर/.test(rawGrade) ? "Chahar (Grade D)" : transliterateDeva(rawGrade);
 
     fields = [
@@ -347,25 +491,51 @@ export function parseDocument(
       { key: "office", label: "Land Revenue Office", labelNe: "मालपोत कार्यालय", nepali: distSnap.nepali ? `मालपोत कार्यालय, ${distSnap.nepali}` : "", english: distSnap.english ? `Land Revenue Office, ${distSnap.english}` : "Land Revenue Office", group: "office" },
     ];
   } else if (docType === "tax_receipt") {
-    const rawReceipt = matchVal(sorted, /रसिद\s*नं?\.?\s*[:：\-]?/);
-    const rawFy = matchVal(sorted, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/);
-    const rawDate = matchVal(sorted, /मिति\s*[:：\-]?/);
-    const rawTaxpayer = matchVal(sorted, /(?:करदाताको\s*नाम|नाम\s*थर|बुझाउनेको\s*नाम)\s*[:：\-]?/);
-    const rawDist = matchVal(sorted, /जिल्ला\s*[:：\-]?/);
-    const rawMun = matchVal(sorted, /(?:नगरपालिका|महानगरपालिका|गाउँपालिका|न\.?\s*पा\.?)\s*[:：\-]?/);
-    const rawKitta = matchVal(sorted, /कित्ता\s*नं?\.?\s*[:：\-]?/);
-    const rawTotal = matchVal(sorted, /(?:जम्मा|कुल\s*रकम|रकम\s*रु\.?)\s*[:：\-]?/);
+    const rawReceipt =
+      matchTableField(tables, /रसिद\s*नं?\.?\s*[:：\-]?/) ||
+      matchVal(sorted, /रसिद\s*नं?\.?\s*[:：\-]?/);
+    const rawFy =
+      matchTableField(tables, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/) ||
+      matchVal(sorted, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/);
+    const rawDate =
+      matchTableField(tables, /मिति\s*[:：\-]?/) ||
+      matchVal(sorted, /मिति\s*[:：\-]?/);
+    const rawTaxpayer =
+      matchTableField(tables, /(?:करदाताको\s*नाम|नाम\s*थर|बुझाउनेको\s*नाम)\s*[:：\-]?/) ||
+      matchVal(sorted, /(?:करदाताको\s*नाम|नाम\s*थर|बुझाउनेको\s*नाम)\s*[:：\-]?/);
+    const rawDist =
+      matchTableField(tables, /जिल्ला\s*[:：\-]?/) ||
+      matchVal(sorted, /जिल्ला\s*[:：\-]?/);
+    const rawMun =
+      matchTableField(
+        tables,
+        /(?:(?:^|\s)(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका)\s*[:：\-]?|(?:उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?)/
+      ) ||
+      matchVal(
+        sorted,
+        /(?:(?:^|\s)(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका)\s*[:：\-]|(?:उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?)/
+      ) ||
+      (sorted
+        .map((l) => l.text.match(/([\u0900-\u097F][\u0900-\u097F\s]{1,35}?(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका))/)?.[1] ?? "")
+        .find(Boolean) ?? "");
+    const rawKitta =
+      matchTableField(tables, /कित्ता\s*नं?\.?\s*[:：\-]?/) ||
+      matchVal(sorted, /कित्ता\s*नं?\.?\s*[:：\-]?/);
+    const rawTotal =
+      findTableSummaryTotal(tables, /(?:जम्मा|कुल\s*रकम|कुल)/) ||
+      matchTableField(tables, /(?:जम्मा\s*रकम|जम्मा|कुल\s*रकम|कर\s*रकम|रकम\s*रु\.?)\s*[:：\-]?/) ||
+      matchVal(sorted, /(?:जम्मा|कुल\s*रकम|रकम\s*रु\.?)\s*[:：\-]?/);
 
     const nameSnap = snapPersonName(rawTaxpayer);
     const distSnap = snapDistrict(rawDist);
-    const munSnap = snapMunicipality(rawMun);
+    const munSnap = snapMunicipality(rawMun, distSnap.english);
     const dateAd = bsToAd(rawDate);
     const words = nprToWords(rawTotal);
 
     fields = [
       { key: "receiptNo", label: "Receipt Number", labelNe: "रसिद नं.", nepali: rawReceipt, english: neDigitsToAscii(rawReceipt), group: "office" },
       { key: "fiscalYear", label: "Fiscal Year", labelNe: "आर्थिक वर्ष", nepali: rawFy, english: neDigitsToAscii(rawFy), group: "financial" },
-      { key: "paymentDate", label: "Payment Date", labelNe: "मिति", nepali: rawDate, english: dateAd ? `${neDigitsToAscii(rawDate)} B.S. (${dateAd})` : neDigitsToAscii(rawDate), badge: dateAd ? "B.S. → A.D." : undefined, group: "office" },
+      { key: "paymentDate", label: "Payment Date", labelNe: "मिति", nepali: rawDate, english: formatBsDateWithAd(rawDate, dateAd), badge: dateAd ? "B.S. → A.D." : undefined, group: "office" },
       { key: "taxpayerName", label: "Taxpayer Full Name", labelNe: "करदाताको नाम", nepali: nameSnap.nepali, english: nameSnap.english, snapped: nameSnap.snapped, rawOcr: rawTaxpayer, group: "identity" },
       { key: "municipality", label: "Issuing Municipality / Ward", labelNe: "नगरपालिका / वडा", nepali: munSnap.nepali, english: munSnap.english || transliterateDeva(neDigitsToAscii(rawMun)), snapped: munSnap.snapped, rawOcr: rawMun, group: "address" },
       { key: "district", label: "District", labelNe: "जिल्ला", nepali: distSnap.nepali, english: distSnap.english, snapped: distSnap.snapped, rawOcr: rawDist, badge: distSnap.meta, group: "address" },
@@ -404,13 +574,18 @@ export function parseDocument(
       ? rawApplicantLine.text.trim().replace(/^(?:श्री|सुश्री|करदाताको\s*नाम|करदाता|नाम\s*थर)\s*[:：\-]?\s*/, "")
       : matchVal(sorted, /(?:नाम\s*थर|श्री|सुश्री|करदाता)\s*[:：\-]?/);
 
-    const rawPanCand = matchVal(sorted, /(?:स्थायी\s*लेखा\s*नं?\.?|PAN)\s*[:：\-]?/i);
+    const rawPanCand =
+      matchTableField(tables, /(?:स्थायी\s*लेखा\s*नं?\.?|PAN)\s*[:：\-]?/i) ||
+      matchVal(sorted, /(?:स्थायी\s*लेखा\s*नं?\.?|PAN)\s*[:：\-]?/i);
     const rawPan = (neDigitsToAscii(rawPanCand).match(/\d{9}/) ? rawPanCand.match(/[०-९0-9]{9}/)?.[0] || rawPanCand : extractCode(rawPanCand));
 
+    const tableFy = extractFy(matchTableField(tables, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/));
     const fyLine = sorted.find((l) => /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?\s*[०-९0-9]{4}/.test(l.text));
-    const rawFy = fyLine
-      ? extractFy(fyLine.text.slice(fyLine.text.search(/(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)/)))
-      : extractFy(matchVal(sorted, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/));
+    const rawFy =
+      tableFy ||
+      (fyLine
+        ? extractFy(fyLine.text.slice(fyLine.text.search(/(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)/)))
+        : extractFy(matchVal(sorted, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/)));
 
     // Issuing Office: Inland Revenue Office / Taxpayer Service Office / Municipality
     const IRO_BRANCH_EN: Record<string, string> = {
@@ -439,7 +614,7 @@ export function parseDocument(
     };
     const iroLine = sorted.find((l) => /आन्तरिक\s*राजस्व\s*कार्यालय/.test(l.text))?.text.trim() || "";
     const tsoLine = sorted.find((l) => /करदाता\s*सेवा\s*कार्यालय/.test(l.text))?.text.trim() || "";
-    const munLine = sorted.find((l) => /(?:महानगरपालिका|उपमहानगरपालिका|नगरपालिका|गाउँपालिका)/.test(l.text))?.text.trim() || "";
+    const munLine = sorted.find((l) => /(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका)/.test(l.text))?.text.trim() || "";
 
     let officeNe = "";
     let officeEn = "";
@@ -491,27 +666,17 @@ export function parseDocument(
       }
     }
 
-    // Bottom income / tax table cells (e.g. पारिश्रमिक आय रु | दाखिला भएको आयकर रु)
-    let rawIncome = "";
-    let rawTaxPaid = "";
-    const incomeHdr = sorted.find((l) => /पारिश्रमिक\s*आय|करयोग्य\s*आय/.test(l.text));
-    if (incomeHdr) {
-      const numsBelow = sorted
-        .filter((l) => l.box[1] > incomeHdr.box[1] && l.box[1] < incomeHdr.box[1] + 120 && /^[०-९0-9,]+\.[०-९0-9]{2}$/.test(l.text.trim()))
-        .sort((a, b) => a.box[0] - b.box[0]);
-      if (numsBelow.length >= 1) rawIncome = numsBelow[0].text.trim();
-      if (numsBelow.length >= 2) rawTaxPaid = numsBelow[1].text.trim();
-    }
-    if ((!rawIncome || !rawTaxPaid) && tables.length) {
-      for (const tbl of tables) {
-        for (let r = 0; r < tbl.grid.length - 1; r++) {
-          const row = tbl.grid[r];
-          const nextRow = tbl.grid[r + 1];
-          const incCol = row.findIndex((c) => /पारिश्रमिक\s*आय|करयोग्य\s*आय/.test(c));
-          const taxCol = row.findIndex((c) => /दाखिला.*आयकर|आयकर\s*रु/.test(c));
-          if (!rawIncome && incCol >= 0 && nextRow[incCol]?.trim()) rawIncome = nextRow[incCol].trim();
-          if (!rawTaxPaid && taxCol >= 0 && nextRow[taxCol]?.trim()) rawTaxPaid = nextRow[taxCol].trim();
-        }
+    // Bottom income / tax table cells: query structured tables FIRST, then fall back to flat LineResult heuristics
+    let rawIncome = findTableValueByHeader(tables, /पारिश्रमिक\s*आय|करयोग्य\s*आय|कुल\s*आय/);
+    let rawTaxPaid = findTableValueByHeader(tables, /दाखिला.*आयकर|आयकर\s*रु|जम्मा\s*कर/);
+    if (!rawIncome || !rawTaxPaid) {
+      const incomeHdr = sorted.find((l) => /पारिश्रमिक\s*आय|करयोग्य\s*आय/.test(l.text));
+      if (incomeHdr) {
+        const numsBelow = sorted
+          .filter((l) => l.box[1] > incomeHdr.box[1] && l.box[1] < incomeHdr.box[1] + 120 && /^[०-९0-9,]+\.[०-९0-9]{2}$/.test(l.text.trim()))
+          .sort((a, b) => a.box[0] - b.box[0]);
+        if (!rawIncome && numsBelow.length >= 1) rawIncome = numsBelow[0].text.trim();
+        if (!rawTaxPaid && numsBelow.length >= 2) rawTaxPaid = numsBelow[1].text.trim();
       }
     }
 
@@ -523,7 +688,7 @@ export function parseDocument(
     fields = [
       { key: "refNo", label: "Reference / Cert. No.", labelNe: "च.नं. / नं.", nepali: rawRef, english: neDigitsToAscii(rawRef), group: "office" },
       { key: "dispatchNo", label: "Dispatch / Patra Sankhya", labelNe: "प.सं.", nepali: rawDispatch, english: neDigitsToAscii(rawDispatch), group: "office" },
-      { key: "issueDate", label: "Certificate Date", labelNe: "मिति", nepali: rawDate, english: dateAd ? `${neDigitsToAscii(rawDate)} B.S. (${dateAd})` : neDigitsToAscii(rawDate), badge: dateAd ? "B.S. → A.D." : undefined, group: "office" },
+      { key: "issueDate", label: "Certificate Date", labelNe: "मिति", nepali: rawDate, english: formatBsDateWithAd(rawDate, dateAd), badge: dateAd ? "B.S. → A.D." : undefined, group: "office" },
       { key: "applicantName", label: "Applicant / Entity Name", labelNe: "निवेदक / करदाताको नाम", nepali: nameSnap.nepali, english: nameSnap.english, snapped: nameSnap.snapped, rawOcr: rawApplicant, group: "identity" },
       { key: "panNo", label: "PAN Number", labelNe: "स्थायी लेखा नं.", nepali: rawPan, english: neDigitsToAscii(rawPan).replace(/[^\d]/g, ""), group: "financial" },
       { key: "fiscalYear", label: "Cleared Fiscal Year(s)", labelNe: "आर्थिक वर्ष", nepali: rawFy, english: fyEn, group: "financial" },
@@ -538,39 +703,7 @@ export function parseDocument(
   return { docType, detectedAuto: !forcedType, fields, snappedCount, avgConfidence };
 }
 
-/** Formats extracted fields, detected tables, and raw OCR lines into clean GitHub-Flavored Markdown. */
-export function buildMarkdown(
-  docName: string,
-  pageNum: number,
-  docType: DocType,
-  fields: ExtractedField[],
-  lines: LineResult[],
-  tables: TableResult[] = []
-): string {
-  const filled = fields.filter((f) => f.english.trim() || f.nepali.trim());
-  const tableRows = filled.map((f) => `| ${f.label} | ${f.nepali || "—"} | ${f.english || "—"} |`).join("\n");
-  const rawLines = lines
-    .map((l) => `- ${l.text}${l.review ? " _(review)_" : ""}`)
-    .join("\n");
-
-  const sections: string[] = [
-    `# ${DOC_META[docType].title} — ${docName} (Page ${pageNum})`,
-    "",
-    "| Field | Nepali | English |",
-    "| :--- | :--- | :--- |",
-    tableRows || "| — | — | — |",
-  ];
-
-  const renderedTables = tables
-    .map((t) => (t.markdown && t.markdown.trim() ? t.markdown.trim() : toMarkdownTable(t.grid)))
-    .filter(Boolean);
-  if (renderedTables.length > 0) {
-    sections.push("", "## Detected Tables", "", renderedTables.join("\n\n"));
-  }
-
-  sections.push("", "## Raw OCR Lines", rawLines || "_No text detected._");
-  return sections.join("\n");
-}
+export { buildJsonExport, buildMarkdown } from "./export";
 
 /** Realistic instant demo samples for all 4 document types (shows intentional blurry OCR typos getting auto-snapped!). */
 export function getDemoSample(docType: DocType): ParsedDocument {

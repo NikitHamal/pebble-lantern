@@ -29,6 +29,7 @@ jobs:
       - name: Install & Build
         run: |
           npm install
+          npm test
           npm run build
 
       - name: Copy ONNX Runtime Web WASM
