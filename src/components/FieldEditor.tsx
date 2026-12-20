@@ -21,7 +21,13 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField 
   const groups = Array.from(new Set(fields.map((f) => f.group)));
 
   const handleNepaliEdit = (f: ExtractedField, val: string) => {
-    const { patch, derivedPatches } = normalizeFieldValue(f, val, { snapNepali: false });
+    const distKey = f.districtKey ?? "district";
+    const distField = fields.find((x) => x.key === distKey);
+    const districtHint = distField?.english || distField?.nepali || undefined;
+    const { patch, derivedPatches } = normalizeFieldValue(f, val, {
+      snapNepali: false,
+      districtHint,
+    });
     onChangeField(f.key, patch);
     if (derivedPatches) {
       for (const [derivedKey, derivedPatch] of Object.entries(derivedPatches)) {

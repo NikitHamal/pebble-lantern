@@ -73,6 +73,8 @@ export interface ExtractedField {
   group: FieldGroup;
   /** Optional sibling field key (e.g. "amountWords") auto-updated when an npr_amount field changes. */
   derivedWordsKey?: string;
+  /** Optional sibling district field key used for district-aware municipality/area normalization (defaults to "district"). */
+  districtKey?: string;
   /** When true, FieldEditor hides the Nepali input column (e.g. English-only amountWords). */
   readOnlyNepali?: boolean;
 }
@@ -228,6 +230,8 @@ export function toCleanEnglishText(val: string): string {
 export interface NormalizeOptions {
   /** When true (e.g. assigning an OCR box in ScanCanvas), replaces nepali with snapped nepali & records rawOcr. */
   snapNepali?: boolean;
+  /** Optional district name (English or Nepali) for disambiguating municipalities and Terai/Hill land area units. */
+  districtHint?: string;
 }
 
 export function normalizeFieldValue(
@@ -255,7 +259,7 @@ export function normalizeFieldValue(
       break;
     }
     case "municipality": {
-      const s = snapMunicipality(val);
+      const s = snapMunicipality(val, options.districtHint);
       if (options.snapNepali) {
         patch.nepali = s.nepali || val;
         patch.snapped = s.snapped;
@@ -279,7 +283,10 @@ export function normalizeFieldValue(
       break;
     }
     case "nepal_area": {
-      const conv = convertNepalArea(val);
+      const conv = convertNepalArea(
+        val,
+        options.districtHint ? { district: options.districtHint } : undefined
+      );
       patch.english = conv ? `${neDigitsToAscii(val)} (${conv})` : toCleanEnglishText(val);
       patch.badge = conv ? "Area Converted" : undefined;
       break;
@@ -319,7 +326,14 @@ export function applyNormalizedFieldEdit(
 ): ExtractedField[] {
   const target = fields.find((f) => f.key === fieldKey);
   if (!target) return fields;
-  const { patch, derivedPatches } = normalizeFieldValue(target, rawText, options);
+  const distKey = target.districtKey ?? "district";
+  const distField = fields.find((x) => x.key === distKey);
+  const districtHint =
+    options.districtHint ?? (distField?.english || distField?.nepali || undefined);
+  const { patch, derivedPatches } = normalizeFieldValue(target, rawText, {
+    ...options,
+    districtHint,
+  });
   return fields.map((f) => {
     if (f.key === fieldKey) return { ...f, ...patch };
     if (derivedPatches && derivedPatches[f.key]) {
@@ -347,6 +361,9 @@ function stripAfter(text: string, regex: RegExp): string {
   return cleanVal(text.slice(m.index + m[0].length));
 }
 
+const OTHER_FIELD_LABEL_RE =
+  /^(?:लि[ङ्गङग]+|[बव]डा\s*नं?\.?|ना\.?\s*प्र\.?|ना\.?\s*कि\.?|जन्म\s*(?:स्थान|मिति)|स्थायी|जिल्ला|उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?|कित्ता\s*नं|सिट\s*नं|क्षेत्रफल|किसिम|मिति|रसिद\s*नं|आर्थिक\s*[बव]र्ष|दर्?ज[ाो]|Sex|Ward\s*No|District|Date|Full\s*Name)\b/i;
+
 function findRightValue(anchor: LineResult, all: LineResult[]): string {
   const [ax, ay, aw, ah] = anchor.box;
   if (!aw && !ah) return "";
@@ -359,18 +376,42 @@ function findRightValue(anchor: LineResult, all: LineResult[]): string {
       if (!ow && !oh) return false;
       const ocy = oy + oh / 2;
       const maxH = Math.max(ah, oh, 12);
-      const isOtherLabel = /^(लि[ङ्गग]+|[बव]डा\s*नं|ना\.\s*प्र|ना\.\s*कि|जन्म\s*स्थान|स्थायी)/.test(
-        o.text.trim()
-      );
       return (
-        !isOtherLabel &&
         Math.abs(ocy - acy) <= maxH * 0.95 &&
         ox >= axEnd - 24 &&
         ox - axEnd <= Math.max(480, ah * 22)
       );
     })
     .sort((a, b) => a.box[0] - b.box[0]);
-  return cands.length ? cleanVal(cands[0].text) : "";
+
+  const collected: string[] = [];
+  let prevEnd = axEnd;
+  let prevMaxH = Math.max(ah, 12);
+
+  for (const cand of cands) {
+    const text = cand.text.trim();
+    if (!text) continue;
+    // Skip standalone punctuation boxes like ":" between label and value
+    if (/^[:：\-–—]+$/.test(text)) {
+      prevEnd = Math.max(prevEnd, cand.box[0] + cand.box[2]);
+      continue;
+    }
+    const isLabel = OTHER_FIELD_LABEL_RE.test(text) || /[:：]\s*$/.test(text);
+    if (isLabel) break;
+
+    const [ox, , ow, oh] = cand.box;
+    const maxH = Math.max(prevMaxH, oh, 12);
+    if (collected.length > 0) {
+      const gap = ox - prevEnd;
+      if (gap > Math.max(80, maxH * 3.5)) break;
+    }
+
+    collected.push(text);
+    prevEnd = Math.max(prevEnd, ox + ow);
+    prevMaxH = maxH;
+  }
+
+  return collected.length ? cleanVal(collected.join(" ")) : "";
 }
 
 function matchVal(lines: LineResult[], regex: RegExp, cutRegex?: RegExp): string {
@@ -419,7 +460,7 @@ function parseRevenueOffice(sorted: LineResult[]): {
   const iroLine = sorted.find((l) => /आन्तरिक\s*राजस्व\s*कार्यालय/.test(l.text))?.text.trim() || "";
   const tsoLine = sorted.find((l) => /करदाता\s*सेवा\s*कार्यालय/.test(l.text))?.text.trim() || "";
   const munLine =
-    sorted.find((l) => /(?:महानगरपालिका|उपमहानगरपालिका|नगरपालिका|गाउँपालिका)/.test(l.text))?.text.trim() || "";
+    sorted.find((l) => /(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका)/.test(l.text))?.text.trim() || "";
 
   if (iroLine) {
     const branchNe = iroLine.replace(/.*आन्तरिक\s*राजस्व\s*कार्यालय\s*[,:\-·]?\s*/, "").trim();
@@ -526,7 +567,7 @@ const citizenshipModule: DocModule = {
   classifierRules: [
     { pattern: /नागरिकताको\s*प्रमाण|citizenship\s*certificate/i, weight: 6 },
     { pattern: /ना\.?\s*प्र\.?\s*नं/i, weight: 5 },
-    { pattern: /जिल्ला\s*प्रशासन\s*कार्यालय/i, weight: 4 },
+    { pattern: /जिल्ला\s*प्रशासन\s*का(?:र्?या?|या?र्?)लय/i, weight: 4 },
     { pattern: /स्थायी\s*[बव]ासस्थान|जन्म\s*स्थान/i, weight: 3 },
     { pattern: /[बव]ंशज|अंगीकृत/i, weight: 2 },
   ],
@@ -589,19 +630,17 @@ const citizenshipModule: DocModule = {
         : [];
     const backPermLines = backPermIdx >= 0 ? backLines.slice(backPermIdx, backPermIdx + 4) : [];
 
+    const MUN_LABEL_NE_RE =
+      /(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/;
+    const MUN_LABEL_EN_RE =
+      /(?:Sub-?Metropolitan(?:\s*City)?|Metropolitan(?:\s*City)?|Rural\s*Municipality|Municipality|V\.?D\.?C\.?)\s*[:：\-]?/i;
+
     const rawBirthDist =
       matchVal(birthLines, /जिल्ला\s*[:：\-]?/, /[बव]डा.*$/) ||
       matchVal(backBirthLines, /District\s*[:：\-]?/i);
     const rawBirthMun =
-      matchVal(
-        birthLines,
-        /(?:म\.?\s*न\.?\s*पा\.?|उ\.?\s*म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/,
-        /[बव]डा.*$/
-      ) ||
-      matchVal(
-        backBirthLines,
-        /(?:V\.?D\.?C\.?|Sub-?Metropolitan|Municipality|Rural\s*Municipality)\s*[:：\-]?/i
-      );
+      matchVal(birthLines, MUN_LABEL_NE_RE, /[बव]डा.*$/) ||
+      matchVal(backBirthLines, MUN_LABEL_EN_RE);
     const rawBirthWard =
       matchVal(birthLines, /[बव]?डा\s*नं?\.?\s*[:：\-]?/) ||
       matchVal(backBirthLines, /W{1,2}a[rn]d\s*No\.?\s*[:：\-]?/i);
@@ -611,20 +650,9 @@ const citizenshipModule: DocModule = {
       matchVal(backPermLines, /District\s*[:：\-]?/i) ||
       matchVal(frontLines, /जिल्ला\s*[:：\-]?/, /[बव]डा.*$/);
     const rawMun =
-      matchVal(
-        permLines,
-        /(?:म\.?\s*न\.?\s*पा\.?|उ\.?\s*म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/,
-        /[बव]डा.*$/
-      ) ||
-      matchVal(
-        backPermLines,
-        /(?:Sub-?Metropolitan|Metropolitan|Municipality|Rural\s*Municipality|V\.?D\.?C\.?)\s*[:：\-]?/i
-      ) ||
-      matchVal(
-        frontLines,
-        /(?:म\.?\s*न\.?\s*पा\.?|उ\.?\s*म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/,
-        /[बव]डा.*$/
-      );
+      matchVal(permLines, MUN_LABEL_NE_RE, /[बव]डा.*$/) ||
+      matchVal(backPermLines, MUN_LABEL_EN_RE) ||
+      matchVal(frontLines, MUN_LABEL_NE_RE, /[बव]डा.*$/);
     const rawWard =
       matchVal(permLines, /[बव]डा\s*नं?\.?\s*[:：\-]?/) ||
       matchVal(backPermLines, /W{1,2}a[rn]d\s*No\.?\s*[:：\-]?/i) ||
@@ -647,7 +675,7 @@ const citizenshipModule: DocModule = {
     const rawType =
       matchVal(sorted, /ना\.?\s*कि\.?\s*[:：,\-]?|किसिम\s*[:：\-]?|किसम\s*[:：\-]?/) ||
       (sorted.some((l) => /[बव]ंशज|वशज|तशज/.test(l.text)) ? "वंशज" : "");
-    const rawOffice = frontLines.find((l) => /प्रशासन\s*काया?र्?लय/.test(l.text))?.text || "";
+    const rawOffice = frontLines.find((l) => /प्रशासन\s*का(?:र्?या?|या?र्?)लय/.test(l.text))?.text || "";
     const rawOfficer = matchVal(officerLines, /नाम\s*,?\s*थर\s*[:：;.\-/]?/);
     const rawDesig =
       matchVal(officerLines, /दर्?ज[ाो]\s*[:：;.\-/]?/) ||
@@ -664,9 +692,9 @@ const citizenshipModule: DocModule = {
       : snapPersonName(rawSpouse);
     const officerSnap = snapPersonName(rawOfficer);
     const birthDistSnap = snapDistrict(rawBirthDist);
-    const birthMunSnap = snapMunicipality(rawBirthMun);
-    const distSnap = snapDistrict(rawDist || rawOffice.replace(/जिल्ला\s*प्रशासन\s*काया?र्?लय/, ""));
-    const munSnap = snapMunicipality(rawMun);
+    const distSnap = snapDistrict(rawDist || rawOffice.replace(/जिल्ला\s*प्रशासन\s*का(?:र्?या?|या?र्?)लय/, ""));
+    const birthMunSnap = snapMunicipality(rawBirthMun, birthDistSnap.english || distSnap.english);
+    const munSnap = snapMunicipality(rawMun, distSnap.english);
     const dobAd = bsToAd(rawDob) || backDobAd;
     const issueAd = bsToAd(rawIssue);
     const sexEn = /महिला|female/i.test(rawSex)
@@ -702,7 +730,7 @@ const citizenshipModule: DocModule = {
       { key: "dateOfBirth", label: "Date of Birth", labelNe: "जन्म मिति", nepali: rawDob, english: dobAd ? (rawDob ? `${neDigitsToAscii(rawDob).replace(/[\u0900-\u097F]+/g, " ").replace(/\s+/g, " ").trim()} B.S. (${dobAd})` : dobAd) : transliterateDeva(neDigitsToAscii(rawDob)), normalizer: "bs_date", badge: dobAd ? "B.S. → A.D." : undefined, group: "identity" },
       { key: "citizenshipType", label: "Citizenship Type", labelNe: "नागरिकताको किसिम", nepali: rawType || "वंशज", english: ctzTypeEn, normalizer: "text", group: "identity" },
       { key: "birthDistrict", label: "Birth Place (District)", labelNe: "जन्म स्थान (जिल्ला)", nepali: birthDistSnap.nepali || distSnap.nepali, english: birthDistSnap.english || distSnap.english, normalizer: "district", snapped: birthDistSnap.snapped, rawOcr: rawBirthDist, badge: birthDistSnap.meta || distSnap.meta, group: "address" },
-      { key: "birthMunicipality", label: "Birth Place (VDC / Municipality)", labelNe: "जन्म स्थान (गा.वि.स. / न.पा.)", nepali: birthMunSnap.nepali || rawBirthMun, english: birthMunSnap.english || transliterateDeva(neDigitsToAscii(rawBirthMun)), normalizer: "municipality", snapped: birthMunSnap.snapped, rawOcr: rawBirthMun, group: "address" },
+      { key: "birthMunicipality", label: "Birth Place (VDC / Municipality)", labelNe: "जन्म स्थान (गा.वि.स. / न.पा.)", nepali: birthMunSnap.nepali || rawBirthMun, english: birthMunSnap.english || transliterateDeva(neDigitsToAscii(rawBirthMun)), normalizer: "municipality", districtKey: "birthDistrict", snapped: birthMunSnap.snapped, rawOcr: rawBirthMun, group: "address" },
       { key: "birthWardNo", label: "Birth Ward No.", labelNe: "जन्म वडा नं.", nepali: rawBirthWard, english: neDigitsToAscii(rawBirthWard).replace(/[^\d]/g, ""), normalizer: "numeric_code", group: "address" },
       { key: "district", label: "Permanent District", labelNe: "स्थायी जिल्ला", nepali: distSnap.nepali, english: distSnap.english, normalizer: "district", snapped: distSnap.snapped, rawOcr: rawDist, badge: distSnap.meta, group: "address" },
       { key: "municipality", label: "Permanent Municipality / VDC", labelNe: "स्थायी न.पा. / गा.वि.स.", nepali: munSnap.nepali, english: munSnap.english || transliterateDeva(neDigitsToAscii(rawMun)), normalizer: "municipality", snapped: munSnap.snapped, rawOcr: rawMun, group: "address" },
@@ -754,7 +782,8 @@ const citizenshipModule: DocModule = {
 function extractLalpurjaParcels(
   sorted: LineResult[],
   tables: TableResult[],
-  fallbackRow: { sheetNo: string; kittaNo: string; area: string; landType: string }
+  fallbackRow: { sheetNo: string; kittaNo: string; area: string; landType: string },
+  districtHint?: string
 ): StructuredTable[] {
   const columns: StructuredTableColumn[] = [
     { key: "sheetNo", label: "Map Sheet No.", align: "left" },
@@ -795,7 +824,7 @@ function extractLalpurjaParcels(
         const sVal = sheetCol >= 0 ? neDigitsToAscii(row[sheetCol] ?? "").trim() : "";
         const kVal = kittaCol >= 0 ? neDigitsToAscii(row[kittaCol] ?? "").trim() : "";
         const rawArea = areaCol >= 0 ? (row[areaCol] ?? "").trim() : "";
-        const conv = convertNepalArea(rawArea);
+        const conv = convertNepalArea(rawArea, districtHint ? { district: districtHint } : undefined);
         const aVal = rawArea ? (conv ? `${neDigitsToAscii(rawArea)} (${conv})` : neDigitsToAscii(rawArea)) : "";
         const gVal = gradeCol >= 0 ? translateLandGrade(row[gradeCol] ?? "") : "";
         if (sVal || kVal || aVal || gVal) {
@@ -821,7 +850,7 @@ function extractLalpurjaParcels(
       const gradeMatch = text.match(/अब्बल|दोयम|सिम|चाहर/);
       if (areaMatch && (kittaMatch || sheetMatch || gradeMatch || grp.length >= 3)) {
         const rawArea = areaMatch[0];
-        const conv = convertNepalArea(rawArea);
+        const conv = convertNepalArea(rawArea, districtHint ? { district: districtHint } : undefined);
         const sheetVal = sheetMatch ? neDigitsToAscii(sheetMatch[0]) : "";
         // Find standalone kitta number if not labeled
         let kittaVal = kittaMatch ? neDigitsToAscii(kittaMatch[1]) : "";
@@ -881,7 +910,7 @@ const lalpurjaModule: DocModule = {
     const rawDist = matchVal(sorted, /जिल्ला\s*[:：\-]?/);
     const rawMun = matchVal(
       sorted,
-      /(?:न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?)\s*[:：\-]?/
+      /(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/
     );
     const rawWard = matchVal(sorted, /[बव]डा\s*नं?\.?\s*[:：\-]?/);
     const rawSheet = matchVal(sorted, /(?:नक्सा\s*)?सिट\s*नं?\.?\s*[:：\-]?/);
@@ -892,8 +921,8 @@ const lalpurjaModule: DocModule = {
     const ownerSnap = snapPersonName(rawOwner);
     const fatherSnap = snapPersonName(rawFather);
     const distSnap = snapDistrict(rawDist);
-    const munSnap = snapMunicipality(rawMun);
-    const areaConv = convertNepalArea(rawArea);
+    const munSnap = snapMunicipality(rawMun, distSnap.english);
+    const areaConv = convertNepalArea(rawArea, { district: distSnap.english || rawDist });
     const gradeEn = translateLandGrade(rawGrade);
     const areaEn = areaConv ? `${neDigitsToAscii(rawArea)} (${areaConv})` : neDigitsToAscii(rawArea);
 
@@ -910,12 +939,17 @@ const lalpurjaModule: DocModule = {
       { key: "office", label: "Land Revenue Office", labelNe: "मालपोत कार्यालय", nepali: distSnap.nepali ? `मालपोत कार्यालय, ${distSnap.nepali}` : "", english: distSnap.english ? `Land Revenue Office, ${distSnap.english}` : "Land Revenue Office", normalizer: "text", group: "office" },
     ];
 
-    const structuredTables = extractLalpurjaParcels(sorted, tables, {
-      sheetNo: neDigitsToAscii(rawSheet),
-      kittaNo: neDigitsToAscii(rawKitta),
-      area: areaEn,
-      landType: gradeEn,
-    });
+    const structuredTables = extractLalpurjaParcels(
+      sorted,
+      tables,
+      {
+        sheetNo: neDigitsToAscii(rawSheet),
+        kittaNo: neDigitsToAscii(rawKitta),
+        area: areaEn,
+        landType: gradeEn,
+      },
+      distSnap.english || rawDist
+    );
 
     return { fields, tables: structuredTables };
   },
@@ -1004,13 +1038,25 @@ const taxReceiptModule: DocModule = {
     const rawDate = matchVal(sorted, /मिति\s*[:：\-]?/);
     const rawTaxpayer = matchVal(sorted, /(?:करदाताको\s*नाम|नाम\s*थर|बुझाउनेको\s*नाम)\s*[:：\-]?/);
     const rawDist = matchVal(sorted, /जिल्ला\s*[:：\-]?/);
-    const rawMun = matchVal(sorted, /(?:नगरपालिका|महानगरपालिका|गाउँपालिका|न\.?\s*पा\.?)\s*[:：\-]?/);
+    const rawMun =
+      matchVal(
+        sorted,
+        /(?:(?:^|\s)(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका)\s*[:：\-]|(?:उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?)/
+      ) ||
+      (sorted
+        .map(
+          (l) =>
+            l.text.match(
+              /([\u0900-\u097F][\u0900-\u097F\s]{1,35}?(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका))/
+            )?.[1] ?? ""
+        )
+        .find(Boolean) ?? "");
     const rawKitta = matchVal(sorted, /कित्ता\s*नं?\.?\s*[:：\-]?/);
     const rawTotal = matchVal(sorted, /(?:जम्मा|कुल\s*रकम|रकम\s*रु\.?)\s*[:：\-]?/);
 
     const nameSnap = snapPersonName(rawTaxpayer);
     const distSnap = snapDistrict(rawDist);
-    const munSnap = snapMunicipality(rawMun);
+    const munSnap = snapMunicipality(rawMun, distSnap.english);
     const dateAd = bsToAd(rawDate);
     const words = nprToWords(rawTotal);
 

@@ -1,8 +1,10 @@
 /* Nepali Administrative & Legal Gazetteer + Auto-Correction Engine
-   Covers all 77 Districts, 110+ Municipalities/VDCs, 150+ Castes/Surnames,
+   Covers all 77 Districts, all 753 Local Levels (Palikas), 150+ Castes/Surnames,
    Common First/Middle Names, Phonetic Devanagari->English Transliteration,
    Bikram Sambat (B.S.) -> Gregorian (A.D.) Date Conversion, NPR -> Words,
-   and Nepal Land Area Conversions (Ropani & Bigha systems). */
+   and Nepal Land Area Conversions (Ropani, Bigha & Square Meter systems). */
+
+import rawPalikas from "./data/nepalPalikas.json";
 
 export interface SnapResult {
   original: string;
@@ -12,194 +14,193 @@ export interface SnapResult {
   meta?: string;
 }
 
+export type NepalRegion = "hill" | "terai";
+
 export interface DistrictEntry {
   ne: string;
   en: string;
   province: string;
+  region: NepalRegion;
   aliases?: string[];
 }
 
+export type PalikaTier = "MC" | "SMC" | "M" | "RM";
+
+export interface PalikaEntry {
+  ne: string;
+  en: string;
+  tier: PalikaTier;
+  district: string;
+  aliases?: string[];
+}
+
+export const PALIKA_TIER_SUFFIX: Record<PalikaTier, { ne: string; en: string }> = {
+  MC: { ne: " महानगरपालिका", en: " Metropolitan City" },
+  SMC: { ne: " उपमहानगरपालिका", en: " Sub-Metropolitan City" },
+  M: { ne: " नगरपालिका", en: " Municipality" },
+  RM: { ne: " गाउँपालिका", en: " Rural Municipality" },
+};
+
 export const NEPAL_DISTRICTS: DistrictEntry[] = [
   // Koshi Province
-  { ne: "ताप्लेजुङ", en: "Taplejung", province: "Koshi", aliases: ["ताप्लेजुङ्ग"] },
-  { ne: "पाँचथर", en: "Panchthar", province: "Koshi" },
-  { ne: "इलाम", en: "Ilam", province: "Koshi", aliases: ["ईलाम"] },
-  { ne: "झापा", en: "Jhapa", province: "Koshi" },
-  { ne: "मोरङ", en: "Morang", province: "Koshi", aliases: ["मोरङ्ग"] },
-  { ne: "सुनसरी", en: "Sunsari", province: "Koshi" },
-  { ne: "धनकुटा", en: "Dhankuta", province: "Koshi" },
-  { ne: "तेह्रथुम", en: "Terhathum", province: "Koshi", aliases: ["तेह्रथुम्"] },
-  { ne: "संखुवासभा", en: "Sankhuwasabha", province: "Koshi", aliases: ["सङ्खुवासभा"] },
-  { ne: "भोजपुर", en: "Bhojpur", province: "Koshi" },
-  { ne: "सोलुखुम्बु", en: "Solukhumbu", province: "Koshi" },
-  { ne: "ओखलढुङ्गा", en: "Okhaldhunga", province: "Koshi", aliases: ["ओखलढुंगा"] },
-  { ne: "खोटाङ", en: "Khotang", province: "Koshi", aliases: ["खोटाङ्ग"] },
-  { ne: "उदयपुर", en: "Udayapur", province: "Koshi" },
+  { ne: "ताप्लेजुङ", en: "Taplejung", province: "Koshi", region: "hill", aliases: ["ताप्लेजुङ्ग"] },
+  { ne: "पाँचथर", en: "Panchthar", province: "Koshi", region: "hill" },
+  { ne: "इलाम", en: "Ilam", province: "Koshi", region: "hill", aliases: ["ईलाम"] },
+  { ne: "झापा", en: "Jhapa", province: "Koshi", region: "terai" },
+  { ne: "मोरङ", en: "Morang", province: "Koshi", region: "terai", aliases: ["मोरङ्ग"] },
+  { ne: "सुनसरी", en: "Sunsari", province: "Koshi", region: "terai" },
+  { ne: "धनकुटा", en: "Dhankuta", province: "Koshi", region: "hill" },
+  { ne: "तेह्रथुम", en: "Terhathum", province: "Koshi", region: "hill", aliases: ["तेह्रथुम्"] },
+  { ne: "संखुवासभा", en: "Sankhuwasabha", province: "Koshi", region: "hill", aliases: ["सङ्खुवासभा"] },
+  { ne: "भोजपुर", en: "Bhojpur", province: "Koshi", region: "hill" },
+  { ne: "सोलुखुम्बु", en: "Solukhumbu", province: "Koshi", region: "hill" },
+  { ne: "ओखलढुङ्गा", en: "Okhaldhunga", province: "Koshi", region: "hill", aliases: ["ओखलढुंगा"] },
+  { ne: "खोटाङ", en: "Khotang", province: "Koshi", region: "hill", aliases: ["खोटाङ्ग"] },
+  { ne: "उदयपुर", en: "Udayapur", province: "Koshi", region: "hill" },
   // Madhesh Province
-  { ne: "सप्तरी", en: "Saptari", province: "Madhesh" },
-  { ne: "सिराहा", en: "Siraha", province: "Madhesh", aliases: ["सिरहा"] },
-  { ne: "धनुषा", en: "Dhanusha", province: "Madhesh", aliases: ["धनुसा"] },
-  { ne: "महोत्तरी", en: "Mahottari", province: "Madhesh" },
-  { ne: "सर्लाही", en: "Sarlahi", province: "Madhesh" },
-  { ne: "रौतहट", en: "Rautahat", province: "Madhesh" },
-  { ne: "बारा", en: "Bara", province: "Madhesh" },
-  { ne: "पर्सा", en: "Parsa", province: "Madhesh" },
+  { ne: "सप्तरी", en: "Saptari", province: "Madhesh", region: "terai" },
+  { ne: "सिराहा", en: "Siraha", province: "Madhesh", region: "terai", aliases: ["सिरहा"] },
+  { ne: "धनुषा", en: "Dhanusha", province: "Madhesh", region: "terai", aliases: ["धनुसा"] },
+  { ne: "महोत्तरी", en: "Mahottari", province: "Madhesh", region: "terai" },
+  { ne: "सर्लाही", en: "Sarlahi", province: "Madhesh", region: "terai" },
+  { ne: "रौतहट", en: "Rautahat", province: "Madhesh", region: "terai" },
+  { ne: "बारा", en: "Bara", province: "Madhesh", region: "terai" },
+  { ne: "पर्सा", en: "Parsa", province: "Madhesh", region: "terai" },
   // Bagmati Province
-  { ne: "दोलखा", en: "Dolakha", province: "Bagmati" },
-  { ne: "सिन्धुपाल्चोक", en: "Sindhupalchok", province: "Bagmati", aliases: ["सिन्धुपाल्चौक"] },
-  { ne: "रसुवा", en: "Rasuwa", province: "Bagmati" },
-  { ne: "धादिङ", en: "Dhading", province: "Bagmati", aliases: ["धादिङ्ग"] },
-  { ne: "नुवाकोट", en: "Nuwakot", province: "Bagmati" },
-  { ne: "काठमाडौं", en: "Kathmandu", province: "Bagmati", aliases: ["काठमाण्डौ", "काठमाण्डौं", "काठमाडौ", "काठमान्डौ"] },
-  { ne: "भक्तपुर", en: "Bhaktapur", province: "Bagmati" },
-  { ne: "ललितपुर", en: "Lalitpur", province: "Bagmati" },
-  { ne: "काभ्रेपलाञ्चोक", en: "Kavrepalanchok", province: "Bagmati", aliases: ["काभ्रे", "काभ्रेपलांचोक"] },
-  { ne: "रामेछाप", en: "Ramechhap", province: "Bagmati" },
-  { ne: "सिन्धुली", en: "Sindhuli", province: "Bagmati" },
-  { ne: "मकवानपुर", en: "Makwanpur", province: "Bagmati" },
-  { ne: "चितवन", en: "Chitwan", province: "Bagmati", aliases: ["चितौन"] },
+  { ne: "दोलखा", en: "Dolakha", province: "Bagmati", region: "hill" },
+  { ne: "सिन्धुपाल्चोक", en: "Sindhupalchok", province: "Bagmati", region: "hill", aliases: ["सिन्धुपाल्चौक"] },
+  { ne: "रसुवा", en: "Rasuwa", province: "Bagmati", region: "hill" },
+  { ne: "धादिङ", en: "Dhading", province: "Bagmati", region: "hill", aliases: ["धादिङ्ग"] },
+  { ne: "नुवाकोट", en: "Nuwakot", province: "Bagmati", region: "hill" },
+  { ne: "काठमाडौं", en: "Kathmandu", province: "Bagmati", region: "hill", aliases: ["काठमाण्डौ", "काठमाण्डौं", "काठमाडौ", "काठमान्डौ"] },
+  { ne: "भक्तपुर", en: "Bhaktapur", province: "Bagmati", region: "hill" },
+  { ne: "ललितपुर", en: "Lalitpur", province: "Bagmati", region: "hill" },
+  { ne: "काभ्रेपलाञ्चोक", en: "Kavrepalanchok", province: "Bagmati", region: "hill", aliases: ["काभ्रे", "काभ्रेपलांचोक"] },
+  { ne: "रामेछाप", en: "Ramechhap", province: "Bagmati", region: "hill" },
+  { ne: "सिन्धुली", en: "Sindhuli", province: "Bagmati", region: "hill" },
+  { ne: "मकवानपुर", en: "Makwanpur", province: "Bagmati", region: "hill" },
+  { ne: "चितवन", en: "Chitwan", province: "Bagmati", region: "terai", aliases: ["चितौन"] },
   // Gandaki Province
-  { ne: "गोरखा", en: "Gorkha", province: "Gandaki" },
-  { ne: "मनाङ", en: "Manang", province: "Gandaki" },
-  { ne: "मुस्ताङ", en: "Mustang", province: "Gandaki" },
-  { ne: "म्याग्दी", en: "Myagdi", province: "Gandaki" },
-  { ne: "कास्की", en: "Kaski", province: "Gandaki" },
-  { ne: "लमजुङ", en: "Lamjung", province: "Gandaki", aliases: ["लमजुङ्ग"] },
-  { ne: "तनहुँ", en: "Tanahun", province: "Gandaki", aliases: ["तनहु"] },
-  { ne: "नवलपुर", en: "Nawalpur", province: "Gandaki", aliases: ["नवलपरासी पूर्व"] },
-  { ne: "स्याङ्जा", en: "Syangja", province: "Gandaki", aliases: ["स्यांजा"] },
-  { ne: "पर्वत", en: "Parbat", province: "Gandaki" },
-  { ne: "बागलुङ", en: "Baglung", province: "Gandaki", aliases: ["वागलुङ", "बाग्लुङ"] },
+  { ne: "गोरखा", en: "Gorkha", province: "Gandaki", region: "hill" },
+  { ne: "मनाङ", en: "Manang", province: "Gandaki", region: "hill" },
+  { ne: "मुस्ताङ", en: "Mustang", province: "Gandaki", region: "hill" },
+  { ne: "म्याग्दी", en: "Myagdi", province: "Gandaki", region: "hill" },
+  { ne: "कास्की", en: "Kaski", province: "Gandaki", region: "hill" },
+  { ne: "लमजुङ", en: "Lamjung", province: "Gandaki", region: "hill", aliases: ["लमजुङ्ग"] },
+  { ne: "तनहुँ", en: "Tanahun", province: "Gandaki", region: "hill", aliases: ["तनहु"] },
+  { ne: "नवलपुर", en: "Nawalpur", province: "Gandaki", region: "terai", aliases: ["नवलपरासी पूर्व"] },
+  { ne: "स्याङ्जा", en: "Syangja", province: "Gandaki", region: "hill", aliases: ["स्यांजा"] },
+  { ne: "पर्वत", en: "Parbat", province: "Gandaki", region: "hill" },
+  { ne: "बागलुङ", en: "Baglung", province: "Gandaki", region: "hill", aliases: ["वागलुङ", "बाग्लुङ"] },
   // Lumbini Province
-  { ne: "रुकुम पूर्व", en: "Eastern Rukum", province: "Lumbini", aliases: ["रुकुम"] },
-  { ne: "रोल्पा", en: "Rolpa", province: "Lumbini" },
-  { ne: "प्यूठान", en: "Pyuthan", province: "Lumbini", aliases: ["प्युठान"] },
-  { ne: "गुल्मी", en: "Gulmi", province: "Lumbini" },
-  { ne: "अर्घाखाँची", en: "Arghakhanchi", province: "Lumbini" },
-  { ne: "पाल्पा", en: "Palpa", province: "Lumbini" },
-  { ne: "नवलपरासी", en: "Nawalparasi", province: "Lumbini", aliases: ["नवलपरासी पश्चिम"] },
-  { ne: "रूपन्देही", en: "Rupandehi", province: "Lumbini", aliases: ["रुपन्देही"] },
-  { ne: "कपिलवस्तु", en: "Kapilvastu", province: "Lumbini" },
-  { ne: "दाङ", en: "Dang", province: "Lumbini", aliases: ["दाङ्ग"] },
-  { ne: "बाँके", en: "Banke", province: "Lumbini", aliases: ["बांके"] },
-  { ne: "बर्दिया", en: "Bardiya", province: "Lumbini" },
+  { ne: "रुकुम पूर्व", en: "Eastern Rukum", province: "Lumbini", region: "hill", aliases: ["रुकुम", "पूर्वी रुकुम", "पूर्वी रूकुम", "रूकुम पूर्व"] },
+  { ne: "रोल्पा", en: "Rolpa", province: "Lumbini", region: "hill" },
+  { ne: "प्यूठान", en: "Pyuthan", province: "Lumbini", region: "hill", aliases: ["प्युठान"] },
+  { ne: "गुल्मी", en: "Gulmi", province: "Lumbini", region: "hill" },
+  { ne: "अर्घाखाँची", en: "Arghakhanchi", province: "Lumbini", region: "hill" },
+  { ne: "पाल्पा", en: "Palpa", province: "Lumbini", region: "hill" },
+  { ne: "नवलपरासी", en: "Nawalparasi", province: "Lumbini", region: "terai", aliases: ["नवलपरासी पश्चिम", "परासी"] },
+  { ne: "रूपन्देही", en: "Rupandehi", province: "Lumbini", region: "terai", aliases: ["रुपन्देही"] },
+  { ne: "कपिलवस्तु", en: "Kapilvastu", province: "Lumbini", region: "terai" },
+  { ne: "दाङ", en: "Dang", province: "Lumbini", region: "terai", aliases: ["दाङ्ग"] },
+  { ne: "बाँके", en: "Banke", province: "Lumbini", region: "terai", aliases: ["बांके"] },
+  { ne: "बर्दिया", en: "Bardiya", province: "Lumbini", region: "terai" },
   // Karnali Province
-  { ne: "डोल्पा", en: "Dolpa", province: "Karnali" },
-  { ne: "मुगु", en: "Mugu", province: "Karnali" },
-  { ne: "हुम्ला", en: "Humla", province: "Karnali" },
-  { ne: "जुम्ला", en: "Jumla", province: "Karnali" },
-  { ne: "कालिकोट", en: "Kalikot", province: "Karnali" },
-  { ne: "दैलेख", en: "Dailekh", province: "Karnali" },
-  { ne: "जाजरकोट", en: "Jajarkot", province: "Karnali" },
-  { ne: "रुकुम पश्चिम", en: "Western Rukum", province: "Karnali" },
-  { ne: "सल्यान", en: "Salyan", province: "Karnali" },
-  { ne: "सुर्खेत", en: "Surkhet", province: "Karnali" },
+  { ne: "डोल्पा", en: "Dolpa", province: "Karnali", region: "hill" },
+  { ne: "मुगु", en: "Mugu", province: "Karnali", region: "hill" },
+  { ne: "हुम्ला", en: "Humla", province: "Karnali", region: "hill" },
+  { ne: "जुम्ला", en: "Jumla", province: "Karnali", region: "hill" },
+  { ne: "कालिकोट", en: "Kalikot", province: "Karnali", region: "hill" },
+  { ne: "दैलेख", en: "Dailekh", province: "Karnali", region: "hill" },
+  { ne: "जाजरकोट", en: "Jajarkot", province: "Karnali", region: "hill" },
+  { ne: "रुकुम पश्चिम", en: "Western Rukum", province: "Karnali", region: "hill", aliases: ["पश्चिम रुकुम", "पश्चिमी रुकुम", "रूकुम पश्चिम"] },
+  { ne: "सल्यान", en: "Salyan", province: "Karnali", region: "hill" },
+  { ne: "सुर्खेत", en: "Surkhet", province: "Karnali", region: "hill" },
   // Sudurpashchim Province
-  { ne: "बाजुरा", en: "Bajura", province: "Sudurpashchim" },
-  { ne: "बझाङ", en: "Bajhang", province: "Sudurpashchim" },
-  { ne: "दार्चुला", en: "Darchula", province: "Sudurpashchim" },
-  { ne: "बैतडी", en: "Baitadi", province: "Sudurpashchim" },
-  { ne: "डडेल्धुरा", en: "Dadeldhura", province: "Sudurpashchim" },
-  { ne: "डोटी", en: "Doti", province: "Sudurpashchim" },
-  { ne: "अछाम", en: "Achham", province: "Sudurpashchim" },
-  { ne: "कैलाली", en: "Kailali", province: "Sudurpashchim" },
-  { ne: "कञ्चनपुर", en: "Kanchanpur", province: "Sudurpashchim", aliases: ["कंचनपुर"] },
+  { ne: "बाजुरा", en: "Bajura", province: "Sudurpashchim", region: "hill" },
+  { ne: "बझाङ", en: "Bajhang", province: "Sudurpashchim", region: "hill" },
+  { ne: "दार्चुला", en: "Darchula", province: "Sudurpashchim", region: "hill" },
+  { ne: "बैतडी", en: "Baitadi", province: "Sudurpashchim", region: "hill" },
+  { ne: "डडेल्धुरा", en: "Dadeldhura", province: "Sudurpashchim", region: "hill" },
+  { ne: "डोटी", en: "Doti", province: "Sudurpashchim", region: "hill" },
+  { ne: "अछाम", en: "Achham", province: "Sudurpashchim", region: "hill" },
+  { ne: "कैलाली", en: "Kailali", province: "Sudurpashchim", region: "terai" },
+  { ne: "कञ्चनपुर", en: "Kanchanpur", province: "Sudurpashchim", region: "terai", aliases: ["कंचनपुर"] },
 ];
 
-export const NEPAL_MUNICIPALITIES: Record<string, string> = {
-  "काठमाडौं": "Kathmandu",
-  "काठमाण्डौ": "Kathmandu",
-  "ललितपुर": "Lalitpur",
-  "भक्तपुर": "Bhaktapur",
-  "पोखरा": "Pokhara",
-  "विराटनगर": "Biratnagar",
-  "बिराटनगर": "Biratnagar",
-  "वीरगञ्ज": "Birgunj",
-  "भरतपुर": "Bharatpur",
-  "बुटवल": "Butwal",
-  "धरान": "Dharan",
-  "इटहरी": "Itahari",
-  "हेटौंडा": "Hetauda",
-  "जनकपुर": "Janakpur",
-  "जनकपुरधाम": "Janakpurdham",
-  "नेपालगञ्ज": "Nepalgunj",
-  "नेपालगंज": "Nepalgunj",
-  "धनगढी": "Dhangadhi",
-  "तुल्सीपुर": "Tulsipur",
-  "घोराही": "Ghorahi",
-  "कलैया": "Kalaiya",
-  "जीतपुरसिमरा": "Jitpur Simara",
-  "गौरादह": "Gauradaha",
-  "दमक": "Damak",
-  "बिर्तामोड": "Birtamod",
-  "मेचीनगर": "Mechinagar",
-  "भद्रपुर": "Bhadrapur",
-  "अर्जुनधारा": "Arjundhara",
-  "कन्काई": "Kankai",
-  "शिवसताक्षी": "Shivasatakshi",
-  "सुन्दरहरैंचा": "Sundarharaicha",
-  "बेलबारी": "Belbari",
-  "पथरी शनिश्चरे": "Pathari Shanishchare",
-  "उर्लाबारी": "Urlabari",
-  "इनरुवा": "Inaruwa",
-  "दुहबी": "Duhabi",
-  "बनेपा": "Banepa",
-  "धुलिखेल": "Dhulikhel",
-  "पनौती": "Panauti",
-  "कीर्तिपुर": "Kirtipur",
-  "मध्यपुर थिमी": "Madhyapur Thimi",
-  "सूर्यविनायक": "Suryabinayak",
-  "चाँगुनारायण": "Changunarayan",
-  "बूढानीलकण्ठ": "Budhanilkantha",
-  "टोखा": "Tokha",
-  "तारकेश्वर": "Tarakeshwar",
-  "नागार्जुन": "Nagarjun",
-  "चन्द्रागिरि": "Chandragiri",
-  "कागेश्वरी मनोहरा": "Kageshwari Manohara",
-  "गोकर्णेश्वर": "Gokarneshwar",
-  "शङ्खरापुर": "Shankharapur",
-  "दक्षिणकाली": "Dakshinkali",
-  "गोदावरी": "Godawari",
-  "महालक्ष्मी": "Mahalaxmi",
-  "सिद्धार्थनगर": "Siddharthanagar",
-  "तिलोत्तमा": "Tilottama",
-  "लुम्बिनी सांस्कृतिक": "Lumbini Sanskritik",
-  "तानसेन": "Tansen",
-  "व्यास": "Byas",
-  "शुक्लागण्डकी": "Shuklagandaki",
-  "गैँडाकोट": "Gaindakot",
-  "कावासोती": "Kawasoti",
-  "रत्ननगर": "Ratnanagar",
-  "खैरहनी": "Khairahani",
-  "राप्ती": "Rapti",
-  "बीरेन्द्रनगर": "Birendranagar",
-  "भीमदत्त": "Bhimdatta",
-  "टीकापुर": "Tikapur",
-  "लम्कीचुहा": "Lamkichuha",
-  "कोहलपुर": "Kohalpur",
-  "गुलरिया": "Gulariya",
-  "राजविराज": "Rajbiraj",
-  "लाहान": "Lahan",
-  "गौर": "Gaur",
-  "मलङ्गवा": "Malangwa",
-  "बर्दिबास": "Bardibas",
-  "त्रियुगा": "Triyuga",
-  "फिदिम": "Phidim",
-  "इलाम": "Ilam",
-  "धनकुटा": "Dhankuta",
-  "बागलुङ": "Baglung",
-  "बेनी": "Beni",
-  "पुतलीबजार": "Putalibazar",
-  "वालिङ": "Waling",
-  "कुश्मा": "Kushma",
-  "बेशीसहर": "Besisahar",
-  "चरीकोट": "Charikot",
-  "चौतारा": "Chautara",
-  "विदुर": "Bidur",
-  "नीलकण्ठ": "Nilkantha",
-  "कमलामाई": "Kamalamai",
-  "मन्थली": "Manthali",
-};
+export const NEPAL_PALIKAS: readonly PalikaEntry[] = rawPalikas as PalikaEntry[];
+
+export const NEPAL_MUNICIPALITIES: Record<string, string> = (() => {
+  const map: Record<string, string> = {};
+  for (const p of NEPAL_PALIKAS) {
+    if (!map[p.ne]) map[p.ne] = p.en;
+    if (p.aliases) {
+      for (const a of p.aliases) {
+        if (!map[a]) map[a] = p.en;
+      }
+    }
+  }
+  return map;
+})();
+
+const DISTRICT_BY_EN = new Map<string, DistrictEntry>(
+  NEPAL_DISTRICTS.map((d) => [d.en.toLowerCase(), d])
+);
+
+function normDevaKey(s: string): string {
+  return s
+    .normalize("NFC")
+    .replace(/व/g, "ब")
+    .replace(/[शष]/g, "स")
+    .replace(/ण/g, "न")
+    .replace(/ी/g, "ि")
+    .replace(/ू/g, "ु")
+    .replace(/ई/g, "इ")
+    .replace(/ऊ/g, "उ")
+    .replace(/[ँं]/g, "ं")
+    .replace(/[\s.:：,।\-–—]+/g, "")
+    .toLowerCase();
+}
+
+function normEnKey(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+const PALIKA_BY_NORM_NE = new Map<string, PalikaEntry[]>();
+const PALIKA_BY_NORM_EN = new Map<string, PalikaEntry[]>();
+const PALIKAS_BY_DISTRICT = new Map<string, PalikaEntry[]>();
+
+for (const p of NEPAL_PALIKAS) {
+  const addNe = (key: string) => {
+    const k = normDevaKey(key);
+    let arr = PALIKA_BY_NORM_NE.get(k);
+    if (!arr) {
+      arr = [];
+      PALIKA_BY_NORM_NE.set(k, arr);
+    }
+    if (!arr.includes(p)) arr.push(p);
+  };
+  addNe(p.ne);
+  if (p.aliases) {
+    for (const a of p.aliases) addNe(a);
+  }
+
+  const enK = normEnKey(p.en);
+  let enArr = PALIKA_BY_NORM_EN.get(enK);
+  if (!enArr) {
+    enArr = [];
+    PALIKA_BY_NORM_EN.set(enK, enArr);
+  }
+  if (!enArr.includes(p)) enArr.push(p);
+
+  const distK = p.district.toLowerCase();
+  let distArr = PALIKAS_BY_DISTRICT.get(distK);
+  if (!distArr) {
+    distArr = [];
+    PALIKAS_BY_DISTRICT.set(distK, distArr);
+  }
+  distArr.push(p);
+}
 
 export const NEPAL_CASTES: Record<string, string> = {
   "श्रेष्ठ": "Shrestha",
@@ -358,31 +359,87 @@ export function neDigitsToAscii(s: string): string {
   return s.replace(/[०-९]/g, (ch) => String(ch.charCodeAt(0) - 0x0966));
 }
 
-/** Confusion-aware Devanagari edit distance (low cost for ब/व, श/ष/स, ण/न, ि/ी, ु/ू). */
-function devaDistance(a: string, b: string): number {
-  const norm = (s: string) =>
-    s
-      .normalize("NFC")
-      .replace(/व/g, "ब")
-      .replace(/[शष]/g, "स")
-      .replace(/ण/g, "न")
-      .replace(/ी/g, "ि")
-      .replace(/ू/g, "ु")
-      .replace(/[ँं]/g, "ं");
-  const s1 = norm(a);
-  const s2 = norm(b);
+/** Confusion-aware Devanagari normalization (collapses ब/व, श/ष/स, ण/न, ि/ी, ु/ू, ँ/ं). */
+function normalizeDeva(s: string): string {
+  return s
+    .normalize("NFC")
+    .replace(/व/g, "ब")
+    .replace(/[शष]/g, "स")
+    .replace(/ण/g, "न")
+    .replace(/ी/g, "ि")
+    .replace(/ू/g, "ु")
+    .replace(/[ँं]/g, "ं");
+}
+
+interface IndexedDistrictCandidate {
+  raw: string;
+  norm: string;
+}
+
+interface IndexedDistrict {
+  entry: DistrictEntry;
+  enLower: string;
+  candidates: IndexedDistrictCandidate[];
+}
+
+interface IndexedNameEntry {
+  ne: string;
+  en: string;
+  norm: string;
+}
+
+const INDEXED_DISTRICTS: IndexedDistrict[] = NEPAL_DISTRICTS.map((entry) => ({
+  entry,
+  enLower: entry.en.toLowerCase(),
+  candidates: [entry.ne, ...(entry.aliases || [])].map((raw) => ({
+    raw,
+    norm: normalizeDeva(raw),
+  })),
+}));
+
+const INDEXED_MUNICIPALITIES: IndexedNameEntry[] = Object.entries(NEPAL_MUNICIPALITIES).map(
+  ([ne, en]) => ({ ne, en, norm: normalizeDeva(ne) }),
+);
+
+const INDEXED_CASTES: IndexedNameEntry[] = Object.entries(NEPAL_CASTES).map(
+  ([ne, en]) => ({ ne, en, norm: normalizeDeva(ne) }),
+);
+
+let dpBuf = new Int32Array(64);
+
+/** Bounded edit distance on pre-normalized Devanagari strings with length pruning and reusable DP buffer. */
+function devaDistance(s1: string, s2: string, maxDist: number): number {
+  if (maxDist < 0) return maxDist + 1;
   if (s1 === s2) return 0;
   const m = s1.length;
   const n = s2.length;
-  const dp = new Array(n + 1).fill(0).map((_, i) => i);
+  if (Math.abs(m - n) > maxDist) return maxDist + 1;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  if (n + 1 > dpBuf.length) {
+    let nextLen = dpBuf.length;
+    while (nextLen < n + 1) nextLen *= 2;
+    dpBuf = new Int32Array(nextLen);
+  }
+  const dp = dpBuf;
+  for (let j = 0; j <= n; j++) dp[j] = j;
   for (let i = 1; i <= m; i++) {
+    const c1 = s1.charCodeAt(i - 1);
     let prev = dp[0];
     dp[0] = i;
+    let rowMin = i;
     for (let j = 1; j <= n; j++) {
       const tmp = dp[j];
-      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + (s1[i - 1] === s2[j - 1] ? 0 : 1));
+      const cost = c1 === s2.charCodeAt(j - 1) ? 0 : 1;
+      const ins = dp[j] + 1;
+      const del = dp[j - 1] + 1;
+      const sub = prev + cost;
+      const val = ins < del ? (ins < sub ? ins : sub) : (del < sub ? del : sub);
+      dp[j] = val;
+      if (val < rowMin) rowMin = val;
       prev = tmp;
     }
+    if (rowMin > maxDist) return maxDist + 1;
   }
   return dp[n];
 }
@@ -446,32 +503,80 @@ export function transliterateDeva(input: string): string {
 export function snapDistrict(raw: string): SnapResult {
   const clean = raw.replace(/जिल्ला|[:：,.\s]+/g, " ").trim();
   if (!clean) return { original: raw, nepali: "", english: "", snapped: false };
+  const cleanLower = clean.toLowerCase();
 
-  let best: DistrictEntry | null = null;
-  let bestD = 99;
-  for (const d of NEPAL_DISTRICTS) {
-    const cands = [d.ne, ...(d.aliases || [])];
-    for (const c of cands) {
-      if (clean === c || clean.includes(c)) {
-        return {
-          original: raw,
-          nepali: d.ne,
-          english: d.en,
-          snapped: clean !== d.ne,
-          meta: `${d.province} Province`,
-        };
-      }
-      const dist = devaDistance(clean, c);
-      if (dist < bestD) {
-        bestD = dist;
-        best = d;
-      }
+  // Pass 1: Exact match across all 77 districts (Nepali canonical, aliases, or English)
+  for (const d of INDEXED_DISTRICTS) {
+    if (clean === d.entry.ne) {
+      return {
+        original: raw,
+        nepali: d.entry.ne,
+        english: d.entry.en,
+        snapped: false,
+        meta: `${d.entry.province} Province`,
+      };
     }
-    if (clean.toLowerCase() === d.en.toLowerCase()) {
-      return { original: raw, nepali: d.ne, english: d.en, snapped: false, meta: `${d.province} Province` };
+    if (d.entry.aliases?.some((a) => clean === a)) {
+      return {
+        original: raw,
+        nepali: d.entry.ne,
+        english: d.entry.en,
+        snapped: true,
+        meta: `${d.entry.province} Province`,
+      };
+    }
+    if (cleanLower === d.enLower) {
+      return {
+        original: raw,
+        nepali: d.entry.ne,
+        english: d.entry.en,
+        snapped: false,
+        meta: `${d.entry.province} Province`,
+      };
     }
   }
+
+  // Pass 2: Longest substring match across all 77 districts
+  let bestSub: DistrictEntry | null = null;
+  let bestSubLen = 0;
+  for (const d of INDEXED_DISTRICTS) {
+    for (const c of d.candidates) {
+      if (clean.includes(c.raw) && c.raw.length > bestSubLen) {
+        bestSub = d.entry;
+        bestSubLen = c.raw.length;
+      }
+    }
+    if (cleanLower.includes(d.enLower) && d.entry.en.length > bestSubLen) {
+      bestSub = d.entry;
+      bestSubLen = d.entry.en.length;
+    }
+  }
+  if (bestSub) {
+    return {
+      original: raw,
+      nepali: bestSub.ne,
+      english: bestSub.en,
+      snapped: clean !== bestSub.ne,
+      meta: `${bestSub.province} Province`,
+    };
+  }
+
+  // Pass 3: Bounded edit-distance fallback across all 77 pre-normalized districts
+  const cleanNorm = normalizeDeva(clean);
   const threshold = clean.length <= 4 ? 1 : 2;
+  let best: DistrictEntry | null = null;
+  let bestD = threshold + 1;
+  for (const d of INDEXED_DISTRICTS) {
+    for (const c of d.candidates) {
+      if (bestD > 0) {
+        const dist = devaDistance(cleanNorm, c.norm, bestD - 1);
+        if (dist < bestD) {
+          bestD = dist;
+          best = d.entry;
+        }
+      }
+    }
+  }
   if (best && bestD <= threshold) {
     return {
       original: raw,
@@ -484,69 +589,148 @@ export function snapDistrict(raw: string): SnapResult {
   return { original: raw, nepali: clean, english: transliterateDeva(clean), snapped: false };
 }
 
-/** Snap a raw OCR Municipality / VDC name against 100+ known Palikas & suffixes. */
-export function snapMunicipality(raw: string): SnapResult {
-  let clean = raw.trim();
+/** Snap a raw OCR Municipality / VDC name against all 753 official Nepali Palikas & suffixes. */
+export function snapMunicipality(raw: string, districtHint?: string): SnapResult {
+  const clean = raw.trim();
   if (!clean) return { original: raw, nepali: "", english: "", snapped: false };
 
-  let suffixEn = "";
-  let suffixNe = "";
-  if (/महानगरपालिका|म\.?\s*न\.?\s*पा\.?/.test(clean)) {
-    suffixEn = " Metropolitan City";
-    suffixNe = " महानगरपालिका";
-  } else if (/उपमहानगरपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?/.test(clean)) {
-    suffixEn = " Sub-Metropolitan City";
-    suffixNe = " उपमहानगरपालिका";
-  } else if (/नगरपालिका|न\.?\s*पा\.?/.test(clean)) {
-    suffixEn = " Municipality";
-    suffixNe = " नगरपालिका";
-  } else if (/गाउँपालिका|गा\.?\s*पा\.?/.test(clean)) {
-    suffixEn = " Rural Municipality";
-    suffixNe = " गाउँपालिका";
-  } else if (/गा\.?\s*वि\.?\s*स\.?/.test(clean)) {
-    suffixEn = " VDC";
-    suffixNe = " गा.वि.स.";
+  let explicitTier: PalikaTier | undefined;
+  let isVdc = false;
+  let fallbackSuffixEn = "";
+  let fallbackSuffixNe = "";
+
+  // IMPORTANT: Check Sub-Metropolitan BEFORE Metropolitan, and Rural Municipality BEFORE Municipality.
+  // Abbreviated forms (न.पा., गा.पा., etc.) require word/whitespace boundaries or dots so they never match inside names like धनपालथान.
+  const SMC_RE = /(?:उपमहानगरपालिका|(?:^|\s)उ\.?\s*म\.?\s*न\.?\s*पा\.?(?=$|\s|[:：,.])|उ\.\s*म\.\s*न\.\s*पा\.?|\bsub-?metropolitan(?:\s*city)?\b)/i;
+  const MC_RE = /(?:महानगरपालिका|(?:^|\s)म\.?\s*न\.?\s*पा\.?(?=$|\s|[:：,.])|म\.\s*न\.\s*पा\.?|\bmetropolitan(?:\s*city)?\b)/i;
+  const RM_RE = /(?:गाउँपालिका|(?:^|\s)गा\.?\s*पा\.?(?=$|\s|[:：,.])|गा\.\s*पा\.?|\brural\s*municipality\b)/i;
+  const VDC_RE = /(?:(?:^|\s)गा\.?\s*[बव]ि\.?\s*स\.?(?=$|\s|[:：,.])|गा\.\s*[बव]ि\.\s*स\.?|\bv\.?\s*d\.?\s*c\.?\b)/i;
+  const M_RE = /(?:नगरपालिका|(?:^|\s)न\.?\s*पा\.?(?=$|\s|[:：,.])|न\.\s*पा\.?|\bmunicipality\b)/i;
+
+  if (SMC_RE.test(clean)) {
+    explicitTier = "SMC";
+    fallbackSuffixEn = PALIKA_TIER_SUFFIX.SMC.en;
+    fallbackSuffixNe = PALIKA_TIER_SUFFIX.SMC.ne;
+  } else if (MC_RE.test(clean)) {
+    explicitTier = "MC";
+    fallbackSuffixEn = PALIKA_TIER_SUFFIX.MC.en;
+    fallbackSuffixNe = PALIKA_TIER_SUFFIX.MC.ne;
+  } else if (RM_RE.test(clean)) {
+    explicitTier = "RM";
+    fallbackSuffixEn = PALIKA_TIER_SUFFIX.RM.en;
+    fallbackSuffixNe = PALIKA_TIER_SUFFIX.RM.ne;
+  } else if (VDC_RE.test(clean)) {
+    isVdc = true;
+    fallbackSuffixEn = " VDC";
+    fallbackSuffixNe = " गा.वि.स.";
+  } else if (M_RE.test(clean)) {
+    explicitTier = "M";
+    fallbackSuffixEn = PALIKA_TIER_SUFFIX.M.en;
+    fallbackSuffixNe = PALIKA_TIER_SUFFIX.M.ne;
   }
 
   const base = clean
-    .replace(/(उप)?महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*वि\.?\s*स\.?|गा\.?\s*पा\.?/g, "")
+    .replace(
+      /(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|(?:^|\s)(?:उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)(?=$|\s|[:：,.])|उ\.\s*म\.\s*न\.\s*पा\.?|म\.\s*न\.\s*पा\.?|न\.\s*पा\.?|गा\.\s*[बव]ि\.\s*स\.?|गा\.\s*पा\.?|\bsub-?metropolitan(?:\s*city)?\b|\bmetropolitan(?:\s*city)?\b|\brural\s*municipality\b|\bmunicipality\b|\bv\.?\s*d\.?\s*c\.?\b)/gi,
+      " "
+    )
     .replace(/[:：,.\s]+/g, " ")
     .trim();
 
-  if (!base) return { original: raw, nepali: clean, english: suffixEn.trim(), snapped: false };
+  if (!base) return { original: raw, nepali: clean, english: fallbackSuffixEn.trim(), snapped: false };
 
-  let bestNe = "";
-  let bestEn = "";
-  let bestD = 99;
-  for (const [ne, en] of Object.entries(NEPAL_MUNICIPALITIES)) {
-    if (base === ne) {
-      return {
-        original: raw,
-        nepali: ne + suffixNe,
-        english: en + suffixEn,
-        snapped: false,
-      };
-    }
-    const d = devaDistance(base, ne);
-    if (d < bestD) {
-      bestD = d;
-      bestNe = ne;
-      bestEn = en;
+  // Resolve optional district hint to canonical English district name
+  let districtEn = "";
+  if (districtHint && districtHint.trim()) {
+    const snappedDist = snapDistrict(districtHint);
+    if (snappedDist.meta) {
+      districtEn = snappedDist.english;
     }
   }
-  const threshold = base.length <= 4 ? 1 : 2;
-  if (bestNe && bestD <= threshold) {
+
+  const pickBest = (cands: PalikaEntry[]): PalikaEntry => {
+    let pool = cands;
+    if (districtEn) {
+      const inDist = pool.filter((p) => p.district === districtEn);
+      if (inDist.length > 0) pool = inDist;
+    }
+    if (pool.length > 1 && explicitTier) {
+      const sameTier = pool.filter((p) => p.tier === explicitTier);
+      if (sameTier.length > 0) pool = sameTier;
+    }
+    return pool[0];
+  };
+
+  const formatEntry = (entry: PalikaEntry, wasSnapped: boolean): SnapResult => {
+    const suffixNe = isVdc ? " गा.वि.स." : PALIKA_TIER_SUFFIX[entry.tier].ne;
+    const suffixEn = isVdc ? " VDC" : PALIKA_TIER_SUFFIX[entry.tier].en;
     return {
       original: raw,
-      nepali: bestNe + suffixNe,
-      english: bestEn + suffixEn,
-      snapped: true,
+      nepali: entry.ne + suffixNe,
+      english: entry.en + suffixEn,
+      snapped: wasSnapped,
+      meta: entry.district,
     };
+  };
+
+  // Step 1: O(1) normalized hash-map lookup (Nepali & English)
+  const normNe = normDevaKey(base);
+  const exactNe = PALIKA_BY_NORM_NE.get(normNe);
+  if (exactNe && exactNe.length > 0) {
+    const chosen = pickBest(exactNe);
+    const tierMismatch = !isVdc && explicitTier !== undefined && explicitTier !== chosen.tier;
+    return formatEntry(chosen, base !== chosen.ne || tierMismatch);
   }
+
+  if (/^[A-Za-z0-9\s\-'.]+$/.test(base)) {
+    const exactEn = PALIKA_BY_NORM_EN.get(normEnKey(base));
+    if (exactEn && exactEn.length > 0) {
+      const chosen = pickBest(exactEn);
+      const tierMismatch = !isVdc && explicitTier !== undefined && explicitTier !== chosen.tier;
+      return formatEntry(chosen, base.toLowerCase() !== chosen.en.toLowerCase() || tierMismatch);
+    }
+  }
+
+  // Step 2: Bounded edit-distance fallback (preferring Palikas within the snapped district first)
+  const baseNorm = normalizeDeva(base);
+  const threshold = base.length <= 4 ? 1 : 2;
+  const searchPool = (pool: readonly PalikaEntry[]): { entry: PalikaEntry | null; dist: number } => {
+    let bestEntry: PalikaEntry | null = null;
+    let bestD = threshold + 1;
+    for (const p of pool) {
+      const names = p.aliases ? [p.ne, ...p.aliases] : [p.ne];
+      for (const name of names) {
+        const maxDist = Math.min(bestD, threshold);
+        const d = devaDistance(baseNorm, normalizeDeva(name), maxDist);
+        if (d < bestD || (d === bestD && bestEntry && explicitTier && p.tier === explicitTier && bestEntry.tier !== explicitTier)) {
+          bestD = d;
+          bestEntry = p;
+          if (bestD === 0) return { entry: bestEntry, dist: 0 };
+        }
+      }
+    }
+    return { entry: bestEntry, dist: bestD };
+  };
+
+  if (districtEn) {
+    const distPool = PALIKAS_BY_DISTRICT.get(districtEn.toLowerCase());
+    if (distPool && distPool.length > 0) {
+      const localRes = searchPool(distPool);
+      if (localRes.entry && localRes.dist <= threshold) {
+        return formatEntry(localRes.entry, true);
+      }
+    }
+  }
+
+  const globalRes = searchPool(NEPAL_PALIKAS);
+  if (globalRes.entry && globalRes.dist <= threshold) {
+    return formatEntry(globalRes.entry, true);
+  }
+
   return {
     original: raw,
-    nepali: base + suffixNe,
-    english: transliterateDeva(base) + suffixEn,
+    nepali: base + fallbackSuffixNe,
+    english: transliterateDeva(base) + fallbackSuffixEn,
     snapped: false,
   };
 }
@@ -573,18 +757,21 @@ export function snapPersonName(raw: string): SnapResult {
       return;
     }
     if (isLast && part.length >= 3) {
+      const partNorm = normalizeDeva(part);
+      const threshold = part.length <= 4 ? 1 : 2;
       let bestNe = "";
       let bestEn = "";
-      let bestD = 99;
-      for (const [ne, en] of Object.entries(NEPAL_CASTES)) {
-        const d = devaDistance(part, ne);
+      let bestD = threshold + 1;
+      for (const c of INDEXED_CASTES) {
+        const d = devaDistance(partNorm, c.norm, bestD - 1);
         if (d < bestD) {
           bestD = d;
-          bestNe = ne;
-          bestEn = en;
+          bestNe = c.ne;
+          bestEn = c.en;
+          if (bestD === 0) break;
         }
       }
-      if (bestNe && bestD <= (part.length <= 4 ? 1 : 2)) {
+      if (bestNe && bestD <= threshold) {
         snapped = true;
         neOut.push(bestNe);
         enOut.push(bestEn);
@@ -816,7 +1003,12 @@ export function bsToAd(bsInput: string): string {
 
 /** Convert NPR numeric amount to official English legal words. */
 export function nprToWords(amountStr: string): string {
-  const cleaned = neDigitsToAscii(amountStr).replace(/[^\d.]/g, "");
+  const stripped = neDigitsToAscii(amountStr)
+    .replace(/(?:रुपैयाँ|रुपैया|रु\.?|NRs\.?|Rs\.?|NPR\.?)/gi, "")
+    .replace(/\/-.*$/, "")
+    .replace(/,/g, "")
+    .trim();
+  const cleaned = stripped.replace(/[^\d.]/g, "").replace(/^\.+/, "");
   const num = Math.floor(parseFloat(cleaned));
   if (!Number.isFinite(num) || num <= 0) return "";
   const ones = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten",
@@ -848,18 +1040,71 @@ export function nprToWords(amountStr: string): string {
   return `Nepalese Rupees ${parts.join(" ")} Only`;
 }
 
-/** Convert Nepal Ropani-Aana-Paisa-Dam OR Bigha-Kattha-Dhur into Sq. Meters & Sq. Feet. */
-export function convertNepalArea(areaStr: string): string {
+export type NepalAreaContext =
+  | string
+  | {
+      district?: string;
+      region?: NepalRegion;
+    };
+
+function isTeraiAreaContext(context?: NepalAreaContext): boolean {
+  if (!context) return false;
+  if (typeof context === "string") {
+    const low = context.trim().toLowerCase();
+    if (low === "terai") return true;
+    if (low === "hill") return false;
+    const dist = snapDistrict(context);
+    if (!dist.meta) return false;
+    return DISTRICT_BY_EN.get(dist.english.toLowerCase())?.region === "terai";
+  }
+  if (context.region) return context.region === "terai";
+  if (context.district) {
+    const dist = snapDistrict(context.district);
+    if (!dist.meta) return false;
+    return DISTRICT_BY_EN.get(dist.english.toLowerCase())?.region === "terai";
+  }
+  return false;
+}
+
+/** Convert Nepal Ropani-Aana-Paisa-Dam, Bigha-Kattha-Dhur, OR Square Meter inputs into Sq. Meters & Sq. Feet. */
+export function convertNepalArea(areaStr: string, context?: NepalAreaContext): string {
   const s = neDigitsToAscii(areaStr);
   const nums = s.match(/\d+(\.\d+)?/g)?.map(Number) || [];
   if (!nums.length) return "";
-  if (/बिघा|कट्ठा|धुर|bigha|kattha|dhur/i.test(areaStr)) {
+
+  // Explicit square-meter inputs (वर्ग मिटर, व.मि., sq.m, m², m2)
+  if (/वर्ग\s*मि(?:टर|\.)?|व\.?\s*मि\.?|sq\.?\s*m(?:eters?|etres?)?\b|m²|m2\b/i.test(areaStr)) {
+    const sqm = nums[0];
+    if (!Number.isFinite(sqm) || sqm < 0) return "";
+    const sqft = sqm * 10.7639;
+    return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
+  }
+
+  // Explicit Bigha-Kattha-Dhur unit keywords
+  if (/बिघा|विघा|कट्ठा|कठ्ठा|धुर|bigha|kattha|katha|dhur/i.test(areaStr)) {
     const [b = 0, k = 0, d = 0] = nums;
     const sqm = b * 6772.63 + k * 338.63 + d * 16.93;
     const sqft = sqm * 10.7639;
     return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
   }
-  // Default Ropani-Aana-Paisa-Dam (0-4-2-0 format)
+
+  // Explicit Ropani-Aana-Paisa-Dam unit keywords
+  if (/रोपनी|आना|पैसा|दाम|ropani|aana|ana|paisa|dam/i.test(areaStr)) {
+    const [r = 0, a = 0, p = 0, dm = 0] = nums;
+    const sqm = r * 508.72 + a * 31.8 + p * 7.95 + dm * 1.99;
+    const sqft = sqm * 10.7639;
+    return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
+  }
+
+  // Bare 3-part Terai tuples -> Bigha-Kattha-Dhur
+  if (nums.length === 3 && isTeraiAreaContext(context)) {
+    const [b = 0, k = 0, d = 0] = nums;
+    const sqm = b * 6772.63 + k * 338.63 + d * 16.93;
+    const sqft = sqm * 10.7639;
+    return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
+  }
+
+  // Default Ropani-Aana-Paisa-Dam (4-part tuples or non-Terai tuples)
   if (nums.length >= 2) {
     const [r = 0, a = 0, p = 0, dm = 0] = nums;
     const sqm = r * 508.72 + a * 31.8 + p * 7.95 + dm * 1.99;
