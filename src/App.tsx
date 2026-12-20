@@ -18,8 +18,10 @@ import {
   snapPersonName,
   transliterateDeva,
 } from "./lib/nepaliGazetteer";
+import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
 import { canvasToBlobUrl, collectBlobUrls, revokeRemovedBlobUrls } from "./lib/blobPreview";
 import { ocrClient, type LineResult, type TableResult } from "./lib/ocrClient";
+import { boundedSize, LIMITS, validateFile } from "./lib/limits";
 import { nextPageRotation, prepareCanvas, type PageRotation } from "./lib/preprocess";
 import { ScanCanvas } from "./components/ScanCanvas";
 import { FieldEditor } from "./components/FieldEditor";
@@ -74,6 +76,8 @@ async function renderPageToCanvas(
   rotation: PageRotation;
   deskewAngle: number;
 }> {
+  validateFile(file);
+
   let sourceCanvas: HTMLCanvasElement;
   let ctx: CanvasRenderingContext2D | null;
   let pageCount = 1;
@@ -85,30 +89,56 @@ async function renderPageToCanvas(
       import.meta.url
     ).toString();
     const buf = await file.arrayBuffer();
-    const pdf = await pdfjs.getDocument({ data: buf }).promise;
-    pageCount = pdf.numPages;
-    const clampedPage = Math.max(1, Math.min(pageNumber, pageCount));
-    const page = await pdf.getPage(clampedPage);
-    const vp = page.getViewport({ scale: 2.2 });
-    sourceCanvas = document.createElement("canvas");
-    sourceCanvas.width = vp.width;
-    sourceCanvas.height = vp.height;
-    ctx = sourceCanvas.getContext("2d", { willReadFrequently: true });
-    if (!ctx) throw new Error("Failed to acquire 2D canvas context.");
-    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    const loadingTask = pdfjs.getDocument({
+      data: buf,
+      isEvalSupported: false,
+      maxImageSize: LIMITS.sourcePixels,
+    });
+    let pdf: PDFDocumentProxy | null = null;
+    let page: PDFPageProxy | null = null;
+    try {
+      pdf = await loadingTask.promise;
+      pageCount = pdf.numPages;
+      if (pageCount > LIMITS.pages) {
+        throw new Error(`This PDF exceeds ${LIMITS.pages} pages. Split it into smaller documents.`);
+      }
+      const clampedPage = Math.max(1, Math.min(pageNumber, pageCount));
+      page = await pdf.getPage(clampedPage);
+      const base = page.getViewport({ scale: 1 });
+      const desired = boundedSize(base.width * 2.2, base.height * 2.2);
+      const vp = page.getViewport({
+        scale: Math.min(desired.width / base.width, desired.height / base.height),
+      });
+      sourceCanvas = document.createElement("canvas");
+      sourceCanvas.width = Math.max(1, Math.min(desired.width, Math.floor(vp.width)));
+      sourceCanvas.height = Math.max(1, Math.min(desired.height, Math.floor(vp.height)));
+      ctx = sourceCanvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) throw new Error("Unable to render this PDF page.");
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    } finally {
+      page?.cleanup();
+      if (pdf) {
+        await pdf.destroy().catch(() => {});
+      } else {
+        await loadingTask.destroy().catch(() => {});
+      }
+    }
   } else {
     const bmp = await createImageBitmap(file);
-    const scale = Math.min(1, 2200 / Math.max(bmp.width, bmp.height));
-    sourceCanvas = document.createElement("canvas");
-    sourceCanvas.width = Math.round(bmp.width * scale);
-    sourceCanvas.height = Math.round(bmp.height * scale);
-    ctx = sourceCanvas.getContext("2d", { willReadFrequently: true });
-    if (!ctx) {
+    try {
+      if (bmp.width * bmp.height > LIMITS.sourcePixels) {
+        throw new Error("This image exceeds 50 megapixels. Resize it before importing.");
+      }
+      const target = boundedSize(bmp.width, bmp.height);
+      sourceCanvas = document.createElement("canvas");
+      sourceCanvas.width = target.width;
+      sourceCanvas.height = target.height;
+      ctx = sourceCanvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) throw new Error("Unable to render this image.");
+      ctx.drawImage(bmp, 0, 0, sourceCanvas.width, sourceCanvas.height);
+    } finally {
       bmp.close();
-      throw new Error("Failed to acquire 2D canvas context.");
     }
-    ctx.drawImage(bmp, 0, 0, sourceCanvas.width, sourceCanvas.height);
-    bmp.close();
   }
 
   const prepared = prepareCanvas(sourceCanvas, rotation, true, 15);
