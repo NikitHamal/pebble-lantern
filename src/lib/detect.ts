@@ -24,6 +24,41 @@ function boxMean(a: ArrayLike<number>, w: number, h: number, r: number): Float32
   return out;
 }
 
+/** Determines whether red-margin suppression should run for a given layout mode.
+ *  Never activates on "auto" mode; requires explicit "notebook" mode (and not explicitly disabled). */
+export function shouldSuppressRed(
+  mode: "auto" | "notebook" | "line" | "scene",
+  suppressRed?: boolean
+): boolean {
+  return mode === "notebook" && (suppressRed ?? true);
+}
+
+/** Precomputed smooth, strictly monotonic S-curve LUT (k=0.36, max midtone gain 1.18x,
+ *  endpoint slope 0.64) for opt-in low-contrast blurry scans without clipping faint strokes. */
+const SOFT_BOOST_LUT = (() => {
+  const lut = new Uint8Array(256);
+  const k = 0.36;
+  for (let v = 0; v < 256; v++) {
+    const t = v / 255;
+    const s = t + k * (t * (1 - t) * (2 * t - 1));
+    lut[v] = Math.max(0, Math.min(255, Math.round(s * 255)));
+  }
+  return lut;
+})();
+
+/** Opt-in soft tone-curve contrast enhancement for genuinely low-contrast blurry scans.
+ *  Applies a bounded-gain S-curve to RGB channels while preserving alpha and avoiding hard clipping. */
+export function applySoftBlurBoost(rgba: Uint8ClampedArray): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(rgba.length);
+  for (let i = 0; i < rgba.length; i += 4) {
+    out[i] = SOFT_BOOST_LUT[rgba[i]];
+    out[i + 1] = SOFT_BOOST_LUT[rgba[i + 1]];
+    out[i + 2] = SOFT_BOOST_LUT[rgba[i + 2]];
+    out[i + 3] = rgba[i + 3];
+  }
+  return out;
+}
+
 /** Converts RGBA to luminance. Red/pink margin suppression is opt-in (off by default) so
  *  Nepali citizenship crimson headers, emblems, stamps, and security patterns are preserved. */
 export function suppressRedMarks(
@@ -474,7 +509,7 @@ export function splitTallBoxes(boxes: Box[], flGray: ArrayLike<number>, W: numbe
 }
 
 /** Groups detector boxes into handwritten text rows without jumping across page gutters. */
-export function mergeRows(boxes: Box[], gapH = 2.2, ov = 0.4, dcy = 0.6): Box[] {
+export function mergeRows(boxes: Box[], gapH = 2.2, ov = 0.4, dcy = 0.6, maxHeightRatio = 1.8): Box[] {
   const rows: Box[][] = [];
   for (const b of [...boxes].sort((a, c) => a[0] - c[0])) {
     let placed = false;
@@ -484,11 +519,15 @@ export function mergeRows(boxes: Box[], gapH = 2.2, ov = 0.4, dcy = 0.6): Box[] 
     });
     for (const r of sorted) {
       const l = r[r.length - 1];
+      const minH = Math.min(l[3], b[3]);
+      const maxH = Math.max(l[3], b[3]);
       const oy = Math.min(l[1] + l[3], b[1] + b[3]) - Math.max(l[1], b[1]);
       const same =
-        oy > ov * Math.min(l[3], b[3]) &&
-        Math.abs((l[1] + l[3] / 2) - (b[1] + b[3] / 2)) < dcy * Math.max(l[3], b[3]) &&
-        b[0] - (l[0] + l[2]) < gapH * Math.max(l[3], b[3]);
+        minH > 0 &&
+        maxH / minH <= maxHeightRatio &&
+        oy > ov * minH &&
+        Math.abs((l[1] + l[3] / 2) - (b[1] + b[3] / 2)) < dcy * maxH &&
+        b[0] - (l[0] + l[2]) < gapH * maxH;
       if (same) { r.push([...b] as Box); placed = true; break; }
     }
     if (!placed) rows.push([[...b] as Box]);
