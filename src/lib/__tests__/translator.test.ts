@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import { getDemoSample } from "../docParsers";
 import {
   collectEntitiesFromFields,
+  createHttpTranslationProvider,
   defaultOfflineTranslator,
+  isValidHttpUrl,
   protectEntities,
   restoreEntities,
   translateTextWithProtection,
@@ -115,5 +117,80 @@ describe("Pluggable TranslationProvider with entity protection and offline fallb
     const { maskedText, spans } = protectEntities("गौरादह नगरपालिका, झापा", entities);
     expect(maskedText).toContain("__ENT_");
     expect(restoreEntities(maskedText, spans)).toBe("Gauradaha Municipality, Jhapa");
+  });
+
+  it("preserves Gregorian A.D. dates while converting B.S. dates accurately", async () => {
+    const dobAd = await translateTextWithProtection("Date of Birth (A.D.): 1999-08-27", defaultOfflineTranslator);
+    expect(dobAd.text).toBe("Date of Birth (A.D.): 1999-08-27");
+    expect(dobAd.text).not.toContain("1942");
+
+    const agreementAd = await translateTextWithProtection("Agreement Date: 2024-05-15", defaultOfflineTranslator);
+    expect(agreementAd.text).toBe("Agreement Date: 2024-05-15");
+    expect(agreementAd.text).not.toContain("1967");
+
+    const devaBs = await translateTextWithProtection("मिति २०८१-०९-१५", defaultOfflineTranslator);
+    expect(devaBs.text).toContain("2081-09-15 B.S. (December 30, 2024 A.D.)");
+
+    const bilingual = await translateTextWithProtection(
+      "मिति २०८१-०९-१५ / Date of Birth (A.D.): 1999-08-27",
+      defaultOfflineTranslator
+    );
+    expect(bilingual.text).toContain("2081-09-15 B.S. (December 30, 2024 A.D.)");
+    expect(bilingual.text).toContain("1999-08-27");
+    expect(bilingual.text).not.toContain("1942");
+
+    const explicitBs = await translateTextWithProtection("वि.सं. 2024-05-15", defaultOfflineTranslator);
+    expect(explicitBs.text).toContain("2024-05-15 B.S.");
+  });
+
+  it("enforces Devanagari and ASCII word boundaries when locking short entities", () => {
+    const ramRes = protectEntities("राम र रामेछाप", [{ source: "राम", replacement: "Ram", kind: "person" }]);
+    expect(ramRes.maskedText).toBe("__ENT_0__ र रामेछाप");
+    expect(restoreEntities(ramRes.maskedText, ramRes.spans)).toBe("Ram र रामेछाप");
+
+    const onlyRamechhap = protectEntities("रामेछाप जिल्ला", [{ source: "राम", replacement: "Ram", kind: "person" }]);
+    expect(onlyRamechhap.maskedText).toBe("रामेछाप जिल्ला");
+    expect(onlyRamechhap.spans).toHaveLength(0);
+
+    const baraRes = protectEntities("बारा र बाराही", [{ source: "बारा", replacement: "Bara", kind: "district" }]);
+    expect(baraRes.maskedText).toBe("__ENT_0__ र बाराही");
+    expect(restoreEntities(baraRes.maskedText, baraRes.spans)).toBe("Bara र बाराही");
+
+    const latinRes = protectEntities("Bara and Barahi", [{ source: "Bara", replacement: "Bara District", kind: "district" }]);
+    expect(latinRes.maskedText).toBe("__ENT_0__ and Barahi");
+    expect(restoreEntities(latinRes.maskedText, latinRes.spans)).toBe("Bara District and Barahi");
+  });
+
+  it("validates http(s) endpoint URLs and skips fallback on aborted requests", async () => {
+    expect(isValidHttpUrl("")).toBe(false);
+    expect(isValidHttpUrl("https://")).toBe(false);
+    expect(isValidHttpUrl("https://l")).toBe(false);
+    expect(isValidHttpUrl("https://libretranslate")).toBe(false);
+    expect(isValidHttpUrl("ftp://example.com/translate")).toBe(false);
+    expect(isValidHttpUrl("https://libretranslate.example/translate")).toBe(true);
+    expect(isValidHttpUrl("http://localhost:5000/translate")).toBe(true);
+    expect(isValidHttpUrl("http://127.0.0.1:8080/translate")).toBe(true);
+
+    const badProvider = createHttpTranslationProvider({ endpointUrl: "https://incomplete" });
+    await expect(badProvider.translate("नेपाल")).rejects.toThrow("valid http(s) URL");
+
+    const controller = new AbortController();
+    const abortableProvider: TranslationProvider = {
+      id: "abortable-http",
+      name: "Abortable HTTP",
+      isOffline: false,
+      translate: vi.fn(async (_text, opts) => {
+        controller.abort();
+        if (opts?.signal?.aborted) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+        return "unreachable";
+      }),
+    };
+    const res = await translateTextWithProtection("नेपाल सरकार", abortableProvider, {
+      signal: controller.signal,
+    });
+    expect(res.usedFallback).toBe(false);
+    expect(res.error).toBe("Aborted");
   });
 });
