@@ -44,9 +44,15 @@ import {
   type Groups,
   type LineResult,
 } from "./recognition";
-import { boxInsideTables, detectTables, toMarkdownTable } from "./table";
+import {
+  boxInsideTables,
+  detectTables,
+  toMarkdownTable,
+  type TableCellResult,
+  type TableResult,
+} from "./table";
 
-export type { LineResult };
+export type { LineResult, TableCellResult, TableResult };
 export type LayoutMode = "auto" | "notebook" | "line" | "scene";
 export type RunOptions = {
   denoise?: boolean;
@@ -54,20 +60,10 @@ export type RunOptions = {
   deskew?: boolean;
   blurBoost?: boolean;
 };
-export type TableCellResult = {
-  row: number;
-  col: number;
-  rowSpan: number;
-  colSpan: number;
-  text: string;
-};
-export type TableResult = {
+export type DocBlock = {
   box: Box;
-  rows: number;
-  cols: number;
-  grid: string[][];
-  cells: TableCellResult[];
-  markdown: string;
+  text: string;
+  kind?: "prose" | "table";
 };
 
 type Geometry = { height: number; wstretch: number; wmax: number };
@@ -101,7 +97,7 @@ type WorkerOut =
   | { type: "line"; jobId: number; line: LineResult }
   | { type: "lines"; jobId: number; lines: LineResult[] }
   | { type: "table"; jobId: number; table: TableResult }
-  | { type: "done"; jobId: number; lines: LineResult[]; droppedLines: LineResult[]; tables: TableResult[]; plainText: string; totalMs: number; cached: boolean }
+  | { type: "done"; jobId: number; lines: LineResult[]; droppedLines: LineResult[]; tables: TableResult[]; plainText: string; proseText?: string; totalMs: number; cached: boolean }
   | { type: "error"; jobId: number; message: string };
 
 export const CACHE_NAME =
@@ -1057,15 +1053,19 @@ export async function recognizeBoxes(
 
 export function finalizeDocumentOrder(
   rawLines: LineResult[],
-  docBlocks: { box: Box; text: string }[],
+  docBlocks: DocBlock[],
   hasTables: boolean,
   mapLine: (line: LineResult) => LineResult
-): { orderedLines: LineResult[]; plainText: string } {
+): { orderedLines: LineResult[]; plainText: string; proseText: string } {
   const orderedRawLines = orderRegions(rawLines);
   const orderedLines = orderedRawLines.map(mapLine);
   const orderedBlocks = hasTables ? orderRegions(docBlocks) : orderedRawLines;
   const plainText = orderedBlocks.map((b) => b.text).join("\n\n");
-  return { orderedLines, plainText };
+  const proseBlocks = hasTables
+    ? orderRegions(docBlocks).filter((b) => b.kind !== "table")
+    : orderedRawLines.filter((l) => !l.isTableCell);
+  const proseText = proseBlocks.map((b) => b.text).join("\n\n");
+  return { orderedLines, plainText, proseText };
 }
 
 export async function checkCached(baseUrl: string): Promise<boolean> {
@@ -1169,7 +1169,7 @@ if (typeof self !== "undefined") {
       const rawResults: LineResult[] = [];
       const droppedLines: LineResult[] = [];
       const tableResults: TableResult[] = [];
-      const docBlocks: { box: Box; text: string }[] = [];
+      const docBlocks: DocBlock[] = [];
 
       const mapLine = (rawLine: LineResult): LineResult => ({
         ...rawLine,
@@ -1185,7 +1185,7 @@ if (typeof self !== "undefined") {
         if (latestJobId !== jobId) return;
         if (keepLine(line)) {
           rawResults.push(line);
-          docBlocks.push({ box: line.box, text: line.text });
+          docBlocks.push({ box: line.box, text: line.text, kind: "prose" });
           post({ type: "line", jobId, line });
         } else {
           droppedLines.push(line);
@@ -1259,7 +1259,7 @@ if (typeof self !== "undefined") {
             const line = mapLine(rawLine);
             if (keepLine(rawLine)) {
               rawResults.push(rawLine);
-              docBlocks.push({ box: rawLine.box, text: rawLine.text });
+              docBlocks.push({ box: rawLine.box, text: rawLine.text, kind: "prose" });
               batchLines.push(line);
             } else {
               droppedLines.push(line);
@@ -1374,14 +1374,14 @@ if (typeof self !== "undefined") {
             markdown,
           };
           tableResults.push(tRes);
-          docBlocks.push({ box: tbl.box, text: markdown });
+          docBlocks.push({ box: tbl.box, text: markdown, kind: "table" });
           post({ type: "table", jobId, table: tRes });
         }
       }
 
       if (latestJobId !== jobId) return;
       // Sort final document output in deskewed coordinates before unrotating boxes for overlay display
-      const { orderedLines, plainText } = finalizeDocumentOrder(
+      const { orderedLines, plainText, proseText } = finalizeDocumentOrder(
         rawResults,
         docBlocks,
         tableResults.length > 0,
@@ -1395,6 +1395,7 @@ if (typeof self !== "undefined") {
         droppedLines,
         tables: tableResults,
         plainText,
+        proseText,
         totalMs: performance.now() - tStart,
         cached: await checkCached(baseUrl),
       });

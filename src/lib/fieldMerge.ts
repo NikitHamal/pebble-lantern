@@ -1,9 +1,11 @@
 import type { DocType, ExtractedField } from "./docParsers";
+import type { TableResult } from "./ocrClient";
 
 export interface CertificatePageInput {
   page: number;
   docType: DocType;
   fields: ExtractedField[];
+  tables?: TableResult[];
 }
 
 interface RankedFieldCandidate {

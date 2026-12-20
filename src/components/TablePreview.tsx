@@ -1,15 +1,34 @@
 import React, { useState } from "react";
 import { Check, Copy, Table2 } from "lucide-react";
 import type { TableResult } from "../lib/ocrClient";
-import { toMarkdownTable } from "../lib/table";
+import { ensureTableCells, toMarkdownTable } from "../lib/table";
+
+export type TableViewMode = "bilingual" | "english" | "nepali";
+
+export interface TableCellEditPatch {
+  text?: string;
+  english?: string;
+}
 
 interface TablePreviewProps {
   tables: TableResult[];
   compact?: boolean;
+  onChangeTableCell?: (tableIndex: number, row: number, col: number, patch: TableCellEditPatch) => void;
 }
 
-export const TablePreview: React.FC<TablePreviewProps> = ({ tables, compact = false }) => {
+const VIEW_MODES: Array<[TableViewMode, string]> = [
+  ["bilingual", "Bilingual"],
+  ["english", "English"],
+  ["nepali", "Nepali"],
+];
+
+export const TablePreview: React.FC<TablePreviewProps> = ({
+  tables,
+  compact = false,
+  onChangeTableCell,
+}) => {
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
+  const [viewMode, setViewMode] = useState<TableViewMode>("bilingual");
 
   if (!tables.length) {
     if (compact) return null;
@@ -27,7 +46,13 @@ export const TablePreview: React.FC<TablePreviewProps> = ({ tables, compact = fa
   }
 
   const copyMarkdown = async (tbl: TableResult, idx: number) => {
-    const md = tbl.markdown?.trim() ? tbl.markdown : toMarkdownTable(tbl.grid);
+    const md =
+      viewMode === "nepali"
+        ? tbl.markdown?.trim() || toMarkdownTable(tbl.grid)
+        : tbl.englishMarkdown?.trim() ||
+          (tbl.englishGrid ? toMarkdownTable(tbl.englishGrid) : "") ||
+          tbl.markdown?.trim() ||
+          toMarkdownTable(tbl.grid);
     await navigator.clipboard.writeText(md);
     setCopiedIdx(idx);
     setTimeout(() => setCopiedIdx((cur) => (cur === idx ? null : cur)), 1400);
@@ -36,15 +61,16 @@ export const TablePreview: React.FC<TablePreviewProps> = ({ tables, compact = fa
   return (
     <div className={compact ? "space-y-3" : "h-full overflow-y-auto px-3 py-2.5 space-y-3"}>
       {tables.map((tbl, idx) => {
-        const hasStructuredCells = tbl.cells && tbl.cells.length > 0;
-        const rows = Array.from({ length: tbl.rows || tbl.grid.length }, (_, r) => r);
+        const structuredCells = ensureTableCells(tbl);
+        const rowCount = Math.max(tbl.rows || 0, tbl.grid.length);
+        const rows = Array.from({ length: rowCount }, (_, r) => r);
 
         return (
           <div
             key={idx}
             className="rounded-2xl bg-[#F3EFE8] border border-[#DFD8CC] overflow-hidden"
           >
-            <div className="px-3 py-1.5 bg-[#EBE5DC] border-b border-[#DFD8CC] flex items-center justify-between gap-2">
+            <div className="px-3 py-1.5 bg-[#EBE5DC] border-b border-[#DFD8CC] flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-[#1B365D]">
                 <Table2 className="w-3.5 h-3.5 text-[#B84228]" />
                 <span>Table {idx + 1}</span>
@@ -52,18 +78,38 @@ export const TablePreview: React.FC<TablePreviewProps> = ({ tables, compact = fa
                   ({tbl.rows} × {tbl.cols})
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => copyMarkdown(tbl, idx)}
-                className="m3-flat inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-[11px] font-medium text-[#1B365D] hover:bg-white cursor-pointer"
-              >
-                {copiedIdx === idx ? (
-                  <Check className="w-3 h-3 text-[#146C43]" />
-                ) : (
-                  <Copy className="w-3 h-3" />
-                )}
-                <span>{copiedIdx === idx ? "Copied" : "Copy MD"}</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                <div
+                  className="flex items-center gap-0.5 p-0.5 rounded-full bg-[#DFD8CC]"
+                  role="group"
+                  aria-label="Table language view"
+                >
+                  {VIEW_MODES.map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => setViewMode(mode)}
+                      className={`m3-flat px-2 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer ${
+                        viewMode === mode ? "bg-[#1B365D] text-white" : "text-[#4E5563]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => copyMarkdown(tbl, idx)}
+                  className="m3-flat inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-[11px] font-medium text-[#1B365D] hover:bg-white cursor-pointer"
+                >
+                  {copiedIdx === idx ? (
+                    <Check className="w-3 h-3 text-[#146C43]" />
+                  ) : (
+                    <Copy className="w-3 h-3" />
+                  )}
+                  <span>{copiedIdx === idx ? "Copied" : "Copy MD"}</span>
+                </button>
+              </div>
             </div>
 
             <div className="overflow-x-auto bg-[#FAF8F5]">
@@ -71,37 +117,10 @@ export const TablePreview: React.FC<TablePreviewProps> = ({ tables, compact = fa
                 <tbody>
                   {rows.map((r) => {
                     const isHeader = r === 0;
-                    if (hasStructuredCells) {
-                      const rowCells = tbl.cells
-                        .filter((c) => c.row === r)
-                        .sort((a, b) => a.col - b.col);
-                      return (
-                        <tr
-                          key={r}
-                          className={
-                            isHeader
-                              ? "bg-[#F3EFE8] font-semibold text-[#1B365D]"
-                              : "border-t border-[#E5DFD5] hover:bg-white"
-                          }
-                        >
-                          {rowCells.map((cell) => {
-                            const Tag = isHeader ? "th" : "td";
-                            return (
-                              <Tag
-                                key={`${cell.row}-${cell.col}`}
-                                rowSpan={cell.rowSpan > 1 ? cell.rowSpan : undefined}
-                                colSpan={cell.colSpan > 1 ? cell.colSpan : undefined}
-                                className="font-ne px-2.5 py-1.5 text-left align-top border-r last:border-r-0 border-[#E5DFD5] whitespace-pre-wrap"
-                              >
-                                {cell.text || <span className="text-[#9CA3AF]">—</span>}
-                              </Tag>
-                            );
-                          })}
-                        </tr>
-                      );
-                    }
+                    const rowCells = structuredCells
+                      .filter((c) => c.row === r)
+                      .sort((a, b) => a.col - b.col);
 
-                    const gridRow = tbl.grid[r] ?? [];
                     return (
                       <tr
                         key={r}
@@ -111,14 +130,72 @@ export const TablePreview: React.FC<TablePreviewProps> = ({ tables, compact = fa
                             : "border-t border-[#E5DFD5] hover:bg-white"
                         }
                       >
-                        {gridRow.map((val, c) => {
+                        {rowCells.map((cell) => {
                           const Tag = isHeader ? "th" : "td";
+                          const englishVal = cell.english ?? "";
+                          const inputBaseClass =
+                            "w-full min-w-[72px] px-1.5 py-0.5 rounded bg-white/80 border border-transparent hover:border-[#D8D0C5] focus:bg-white focus:border-[#1B365D] focus:outline-none text-xs";
+
                           return (
                             <Tag
-                              key={c}
-                              className="font-ne px-2.5 py-1.5 text-left align-top border-r last:border-r-0 border-[#E5DFD5] whitespace-pre-wrap"
+                              key={`${cell.row}-${cell.col}`}
+                              rowSpan={cell.rowSpan > 1 ? cell.rowSpan : undefined}
+                              colSpan={cell.colSpan > 1 ? cell.colSpan : undefined}
+                              className="px-2 py-1.5 text-left align-top border-r last:border-r-0 border-[#E5DFD5] whitespace-pre-wrap"
                             >
-                              {val || <span className="text-[#9CA3AF]">—</span>}
+                              {onChangeTableCell ? (
+                                <div className="space-y-1">
+                                  {(viewMode === "nepali" || viewMode === "bilingual") && (
+                                    <input
+                                      type="text"
+                                      aria-label={`Table ${idx + 1} row ${cell.row + 1} column ${cell.col + 1} Nepali`}
+                                      value={cell.text}
+                                      onChange={(e) =>
+                                        onChangeTableCell(idx, cell.row, cell.col, {
+                                          text: e.target.value,
+                                        })
+                                      }
+                                      placeholder="—"
+                                      className={`${inputBaseClass} font-ne ${
+                                        isHeader ? "font-semibold text-[#1B365D]" : "text-[#191C20]"
+                                      }`}
+                                    />
+                                  )}
+                                  {(viewMode === "english" || viewMode === "bilingual") && (
+                                    <input
+                                      type="text"
+                                      aria-label={`Table ${idx + 1} row ${cell.row + 1} column ${cell.col + 1} English`}
+                                      value={englishVal}
+                                      onChange={(e) =>
+                                        onChangeTableCell(idx, cell.row, cell.col, {
+                                          english: e.target.value,
+                                        })
+                                      }
+                                      placeholder={cell.text ? "Translating…" : "—"}
+                                      className={`${inputBaseClass} ${
+                                        isHeader
+                                          ? "font-semibold text-[#1B365D]"
+                                          : "font-medium text-[#1B365D]"
+                                      }`}
+                                    />
+                                  )}
+                                </div>
+                              ) : (
+                                <div className="space-y-0.5">
+                                  {(viewMode === "nepali" || viewMode === "bilingual") && (
+                                    <div className="font-ne">
+                                      {cell.text || <span className="text-[#9CA3AF]">—</span>}
+                                    </div>
+                                  )}
+                                  {(viewMode === "english" || viewMode === "bilingual") && (
+                                    <div className="font-medium text-[#1B365D]">
+                                      {englishVal || cell.text || (
+                                        <span className="text-[#9CA3AF]">—</span>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
                             </Tag>
                           );
                         })}
