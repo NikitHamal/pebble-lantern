@@ -8,6 +8,7 @@ import {
   buildMultiPageExportPayload,
   buildMultiPageMarkdown,
   buildMultiPageText,
+  formatTranslatedPageText,
   type ExportPageData,
 } from "../export";
 import { mergePageFields, resolveDocumentType, type CertificatePageInput } from "../fieldMerge";
@@ -90,7 +91,7 @@ describe("multi-page export builders", () => {
   it("orders pages ascending in buildMultiPageText and respects translated vs raw mode", () => {
     const translated = buildMultiPageText([page2, page1], "translated");
     expect(translated).toBe(
-      "=== Page 1 ===\nTax Clearance Certificate\n\n=== Page 2 ===\nSignature of Office Chief"
+      "=== Page 1 ===\nTax Clearance Certificate\n\n| Fiscal Year | Tax Paid |\n| --- | --- |\n| 2080/81 | 25,500 |\n\n=== Page 2 ===\nSignature of Office Chief"
     );
 
     const raw = buildMultiPageText([page2, page1], "raw");
@@ -100,8 +101,62 @@ describe("multi-page export builders", () => {
   });
 
   it("returns plain text without page wrapper for single-page buildMultiPageText", () => {
-    expect(buildMultiPageText([page1], "translated")).toBe("Tax Clearance Certificate");
+    expect(buildMultiPageText([page1], "translated")).toBe(
+      "Tax Clearance Certificate\n\n| Fiscal Year | Tax Paid |\n| --- | --- |\n| 2080/81 | 25,500 |"
+    );
+    expect(buildMultiPageText([page2], "translated")).toBe("Signature of Office Chief");
     expect(buildMultiPageText([page1], "raw")).toBe("कर चुक्ता प्रमाणपत्र");
+  });
+
+  it("appends preferred English table Markdown in translated text output without duplicating raw pipe tables", () => {
+    const translatedTable: TableResult = {
+      box: [10, 100, 300, 80],
+      rows: 2,
+      cols: 2,
+      grid: [
+        ["आर्थिक वर्ष", "कर रकम"],
+        ["२०८०/८१", "२५,५००"],
+      ],
+      englishGrid: [
+        ["Fiscal Year", "Tax Amount"],
+        ["2080/81", "25,500"],
+      ],
+      cells: [
+        { row: 0, col: 0, rowSpan: 1, colSpan: 1, text: "आर्थिक वर्ष", english: "Fiscal Year" },
+        { row: 0, col: 1, rowSpan: 1, colSpan: 1, text: "कर रकम", english: "Tax Amount" },
+        { row: 1, col: 0, rowSpan: 1, colSpan: 1, text: "२०८०/८१", english: "2080/81" },
+        { row: 1, col: 1, rowSpan: 1, colSpan: 1, text: "२५,५००", english: "25,500" },
+      ],
+      markdown: "| आर्थिक वर्ष | कर रकम |\n| --- | --- |\n| २०८०/८१ | २५,५०० |",
+      englishMarkdown: "| Fiscal Year | Tax Amount |\n| --- | --- |\n| 2080/81 | 25,500 |",
+    };
+
+    // Single-page helper strips any leaked pipe table in prose and appends preferred English table once
+    const singleWithLeakedPipe = formatTranslatedPageText(
+      "Header prose\n\n| raw | leaked |\n| --- | --- |\n| a | b |\n\nFooter prose",
+      [translatedTable]
+    );
+    expect(singleWithLeakedPipe).toBe(
+      "Header prose\n\nFooter prose\n\n| Fiscal Year | Tax Amount |\n| --- | --- |\n| 2080/81 | 25,500 |"
+    );
+    expect(singleWithLeakedPipe).not.toContain("| raw | leaked |");
+
+    // Table-only page (empty prose) still emits the translated table
+    expect(formatTranslatedPageText("", [translatedTable])).toBe(
+      "| Fiscal Year | Tax Amount |\n| --- | --- |\n| 2080/81 | 25,500 |"
+    );
+
+    // Multi-page text includes preferred English table Markdown on the page with tables
+    const multi = buildMultiPageText(
+      [
+        { ...page1, tables: [translatedTable], translatedText: "Tax Clearance Summary" },
+        page2,
+      ],
+      "translated"
+    );
+    expect(multi).toBe(
+      "=== Page 1 ===\nTax Clearance Summary\n\n| Fiscal Year | Tax Amount |\n| --- | --- |\n| 2080/81 | 25,500 |\n\n=== Page 2 ===\nSignature of Office Chief"
+    );
   });
 
   it("builds ordered multi-page Markdown with per-page headings, fields, translations, tables, and lines", () => {
