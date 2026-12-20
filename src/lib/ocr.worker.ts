@@ -29,8 +29,11 @@ import { orderRegions } from "./layout";
 import {
   BATCH_MAX_SIZE,
   BATCH_MAX_WIDTH_RATIO,
+  borderMedianGrey,
   computeRetryCrop,
+  computeSegmentOverlaps,
   decodeAndSummarize,
+  DEFAULT_BORDER_FILL,
   groupWidthBuckets,
   keepLine,
   makeGroups,
@@ -873,6 +876,14 @@ function unionBoxes(boxes: Box[]): Box {
   return [rx0, ry0, Math.max(0, rx1 - rx0), Math.max(0, ry1 - ry0)];
 }
 
+function intersectBoxes(a: Box, b: Box): Box {
+  const x0 = Math.max(a[0], b[0]);
+  const y0 = Math.max(a[1], b[1]);
+  const x1 = Math.min(a[0] + a[2], b[0] + b[2]);
+  const y1 = Math.min(a[1] + a[3], b[1] + b[3]);
+  return [x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0)];
+}
+
 async function recognizeBox(
   m: LoadedModel,
   gray: ArrayLike<number>,
@@ -887,10 +898,9 @@ async function recognizeBox(
   const pieces = splitWideBox(gray, W, H, box, m.geo.wmax / (geoH * m.geo.wstretch));
   if (pieces.length > 1) {
     const parts: LineResult[] = [];
-    const overlaps: boolean[] = [];
     for (let i = 0; i < pieces.length; i++) {
-      overlaps.push(i > 0 && pieces[i][0] < pieces[i - 1][0] + pieces[i - 1][2]);
-      parts.push(await recognizeBox(m, gray, W, H, pieces[i], isTableCell, padding, bounds));
+      const pieceBounds = bounds ? intersectBoxes(pieces[i], bounds) : pieces[i];
+      parts.push(await recognizeBox(m, gray, W, H, pieces[i], isTableCell, padding, pieceBounds));
     }
     const characters = parts.reduce((n, part) => n + Array.from(part.text).length, 0);
     const weightedConf =
@@ -900,7 +910,9 @@ async function recognizeBox(
       parts.reduce((n, part) => n + (part.rawConfidence ?? part.confidence) * Array.from(part.text).length, 0) /
       Math.max(1, characters);
     const usedPadTta = parts.some((part) => Boolean(part.usedPadTta));
-    const recognitionBox = unionBoxes(parts.map((part) => part.recognitionBox ?? part.box));
+    const finalBoxes = parts.map((part) => part.recognitionBox ?? part.box);
+    const recognitionBox = unionBoxes(finalBoxes);
+    const overlaps = computeSegmentOverlaps(finalBoxes);
     return {
       box,
       recognitionBox,
@@ -917,9 +929,16 @@ async function recognizeBox(
     };
   }
 
-  const runCrop = async (bx: number, by: number, bw: number, bh: number, clipBounds?: Box) => {
+  const runCrop = async (
+    bx: number,
+    by: number,
+    bw: number,
+    bh: number,
+    fill = DEFAULT_BORDER_FILL,
+    clipBounds?: Box
+  ) => {
     const outW = computeOutWidth(bw, bh, m.geo);
-    return infer(m, resizeRegion(gray, W, H, bx, by, bw, bh, outW, geoH, 250, clipBounds), outW, isTableCell);
+    return infer(m, resizeRegion(gray, W, H, bx, by, bw, bh, outW, geoH, fill, clipBounds), outW, isTableCell);
   };
   const [x, y, w, h] = box;
   const r1 = await runCrop(x, y, w, h);
@@ -928,8 +947,10 @@ async function recognizeBox(
   let recognitionBox: Box = box;
   let usedPadTta = false;
   if (shouldRetryPadded(r1.text, r1.conf, padding)) {
-    const retry = computeRetryCrop(box, W, H, padding, bounds);
-    const r2 = await runCrop(retry.bx, retry.by, retry.bw, retry.bh, retry.clipBounds);
+    const effectiveBounds = bounds ? intersectBoxes(box, bounds) : box;
+    const retry = computeRetryCrop(box, W, H, padding, effectiveBounds);
+    const fill = borderMedianGrey(gray, W, H, retry.clipBounds ?? effectiveBounds);
+    const r2 = await runCrop(retry.bx, retry.by, retry.bw, retry.bh, fill, retry.clipBounds);
     const chosen = selectRetryResult({ ...r1, usedPadTta: false }, { ...r2, usedPadTta: true });
     r = chosen;
     usedPadTta = chosen.usedPadTta;
@@ -970,7 +991,6 @@ type ParentMeta = {
   box: Box;
   isTableCell: boolean;
   leafIndices: number[];
-  overlaps: boolean[];
 };
 
 export async function recognizeBoxes(
@@ -992,10 +1012,9 @@ export async function recognizeBoxes(
     const { box, isTableCell, padding, bounds } = inputs[i];
     const pieces = splitWideBox(gray, W, H, box, maxAspect);
     const leafIndices: number[] = [];
-    const overlaps: boolean[] = [];
     for (let p = 0; p < pieces.length; p++) {
       const piece = pieces[p];
-      overlaps.push(p > 0 && piece[0] < pieces[p - 1][0] + pieces[p - 1][2]);
+      const pieceBounds = bounds ? intersectBoxes(piece, bounds) : piece;
       const leafIdx = leaves.length;
       leafIndices.push(leafIdx);
       leaves.push({
@@ -1004,10 +1023,10 @@ export async function recognizeBoxes(
         outW: computeOutWidth(piece[2], piece[3], m.geo),
         isTableCell,
         padding,
-        bounds,
+        bounds: pieceBounds,
       });
     }
-    parents.push({ box, isTableCell, leafIndices, overlaps });
+    parents.push({ box, isTableCell, leafIndices });
   }
 
   const leafResults: InferResult[] = new Array(leaves.length);
@@ -1066,23 +1085,26 @@ export async function recognizeBoxes(
     const retryBuckets = groupWidthBuckets(retryItems, maxBatchSize, BATCH_MAX_WIDTH_RATIO);
     for (const bucket of retryBuckets) {
       if (latestJobId !== jobId) return null;
-      const resized = bucket.items.map((item) => ({
-        data: resizeRegion(
-          gray,
-          W,
-          H,
-          item.bx,
-          item.by,
-          item.bw,
-          item.bh,
-          item.outW,
-          geoH,
-          250,
-          item.clipBounds
-        ),
-        outW: item.outW,
-        relaxOrtho: item.leaf.isTableCell,
-      }));
+      const resized = bucket.items.map((item) => {
+        const fill = borderMedianGrey(gray, W, H, item.clipBounds ?? item.leaf.box);
+        return {
+          data: resizeRegion(
+            gray,
+            W,
+            H,
+            item.bx,
+            item.by,
+            item.bw,
+            item.bh,
+            item.outW,
+            geoH,
+            fill,
+            item.clipBounds
+          ),
+          outW: item.outW,
+          relaxOrtho: item.leaf.isTableCell,
+        };
+      });
       const retryOut = await inferBatch(m, resized, bucket.width);
       if (latestJobId !== jobId) return null;
       for (let i = 0; i < bucket.items.length; i++) {
@@ -1138,13 +1160,15 @@ export async function recognizeBoxes(
     const weightedRawConf =
       parts.reduce((n, part) => n + (part.rawConfidence ?? part.confidence) * Array.from(part.text).length, 0) /
       Math.max(1, characters);
-    const recognitionBox = unionBoxes(parts.map((part) => part.recognitionBox ?? part.box));
+    const finalBoxes = parts.map((part) => part.recognitionBox ?? part.box);
+    const recognitionBox = unionBoxes(finalBoxes);
+    const overlaps = computeSegmentOverlaps(finalBoxes);
     return {
       box: parent.box,
       recognitionBox,
       text: stitchWideSegments(
         parts.map((part) => part.text),
-        parent.overlaps
+        overlaps
       ),
       confidence: weightedConf,
       rawConfidence: weightedRawConf,
@@ -1361,7 +1385,7 @@ if (typeof self !== "undefined") {
             cleanGray,
             workW,
             workH,
-            boxes.map((box) => ({ box, isTableCell: false, padding: linePadding })),
+            boxes.map((box) => ({ box, isTableCell: false, padding: linePadding, bounds: box })),
             jobId,
             (done, total) => {
               post({ type: "status", jobId, text: `Reading text line ${done} of ${total}…` });
@@ -1398,12 +1422,13 @@ if (typeof self !== "undefined") {
             if (cell.cropBoxes.length > 0) {
               for (let ci = 0; ci < cell.cropBoxes.length; ci++) {
                 const crop = cell.cropBoxes[ci];
+                const clampedX = Boolean(cell.cropClampedX[ci]);
                 const clampedY = Boolean(cell.cropClampedY[ci]);
                 cellCropInputs.push({
                   box: crop,
                   isTableCell: true,
-                  padding: { prePaddedX: true, prePaddedY: !clampedY },
-                  bounds: cell.cellBox,
+                  padding: { prePaddedX: !clampedX, prePaddedY: !clampedY },
+                  bounds: intersectBoxes(crop, cell.cellBox),
                 });
               }
             } else if (tableDbBoxes.length > 0) {
@@ -1413,7 +1438,7 @@ if (typeof self !== "undefined") {
                   box: crop,
                   isTableCell: true,
                   padding: UNPADDED_CROP,
-                  bounds: cell.cellBox,
+                  bounds: intersectBoxes(crop, cell.cellBox),
                 });
               }
             }
