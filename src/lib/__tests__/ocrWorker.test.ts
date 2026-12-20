@@ -1,11 +1,54 @@
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const MODEL_BYTES = 8_925_375;
-const DET_BYTES = 2_429_873;
 const CHARSET_JSON = JSON.stringify({
   chars: "abc",
   geometry: { height: 64, wstretch: 1, wmax: 896 },
 });
+const CHARSET_BYTES = new TextEncoder().encode(CHARSET_JSON);
+const DEFAULT_MODEL_BYTES = new Uint8Array([1]);
+const DEFAULT_DET_BYTES = new Uint8Array([2]);
+
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function makeManifest(modelBytes: Uint8Array, detBytes: Uint8Array) {
+  return {
+    release: "test",
+    assets: [
+      {
+        name: "glyph-core.int8.onnx",
+        url: "https://example.test/models/glyph-core.int8.onnx",
+        bytes: modelBytes.byteLength,
+        sha256: sha256Hex(modelBytes),
+      },
+      {
+        name: "charset.json",
+        url: "https://example.test/models/charset.json",
+        bytes: CHARSET_BYTES.byteLength,
+        sha256: sha256Hex(CHARSET_BYTES),
+      },
+      {
+        name: "det.onnx",
+        url: "https://example.test/models/det.onnx",
+        bytes: detBytes.byteLength,
+        sha256: sha256Hex(detBytes),
+      },
+    ],
+  };
+}
+
+const testManifest = makeManifest(DEFAULT_MODEL_BYTES, DEFAULT_DET_BYTES);
+
+function setTestManifest(modelBytes: Uint8Array, detBytes: Uint8Array) {
+  const next = makeManifest(modelBytes, detBytes);
+  testManifest.assets = next.assets;
+}
+
+vi.mock("../../../models.lock.json", () => ({
+  default: testManifest,
+}));
 
 type CreateSessionHandler = (buffer: ArrayBuffer, options?: unknown) => Promise<unknown>;
 let createSessionImpl: CreateSessionHandler;
@@ -72,10 +115,10 @@ function makePageRgba(width: number, height: number): ArrayBuffer {
   return rgba.buffer;
 }
 
-function makeFakeCaches(initial: Record<string, ArrayBuffer> = {}) {
+function makeFakeCaches(initial: Record<string, Response> = {}) {
   const store = new Map<string, Response>();
-  for (const [url, buf] of Object.entries(initial)) {
-    store.set(url, new Response(buf));
+  for (const [url, res] of Object.entries(initial)) {
+    store.set(url, res);
   }
   const cache = {
     match: vi.fn(async (url: string) => {
@@ -85,6 +128,7 @@ function makeFakeCaches(initial: Record<string, ArrayBuffer> = {}) {
     put: vi.fn(async (url: string, res: Response) => {
       store.set(url, res.clone());
     }),
+    delete: vi.fn(async (url: string) => store.delete(url)),
   };
   return {
     store,
@@ -112,6 +156,7 @@ async function loadWorker() {
 }
 
 beforeEach(() => {
+  setTestManifest(DEFAULT_MODEL_BYTES, DEFAULT_DET_BYTES);
   createSessionImpl = async () => makeFakeRecSession();
 });
 
@@ -222,9 +267,16 @@ describe("pebble-lantern ocr.worker overlapped model loading", () => {
 
   it("reports checkCached as false when det.onnx is missing and true only when all three files are cached", async () => {
     const base = "https://example.test/";
+    const modelSha = sha256Hex(DEFAULT_MODEL_BYTES);
+    const charsetSha = sha256Hex(CHARSET_BYTES);
+    const detSha = sha256Hex(DEFAULT_DET_BYTES);
     const { cachesApi, store } = makeFakeCaches({
-      [base + "models/glyph-core.int8.onnx"]: new Uint8Array([1]).buffer,
-      [base + "models/charset.json"]: new TextEncoder().encode(CHARSET_JSON).buffer,
+      [base + "models/glyph-core.int8.onnx"]: new Response(DEFAULT_MODEL_BYTES, {
+        headers: { "X-Glyph-SHA256": modelSha },
+      }),
+      [base + "models/charset.json"]: new Response(CHARSET_BYTES, {
+        headers: { "X-Glyph-SHA256": charsetSha },
+      }),
     });
     vi.stubGlobal("caches", cachesApi);
 
@@ -232,29 +284,39 @@ describe("pebble-lantern ocr.worker overlapped model loading", () => {
     await dispatch({ type: "init", baseUrl: base });
     expect(posted[0]).toEqual({ type: "cache-status", cached: false });
 
-    store.set(base + "models/det.onnx", new Response(new Uint8Array([2])));
+    store.set(
+      base + "models/det.onnx",
+      new Response(DEFAULT_DET_BYTES, { headers: { "X-Glyph-SHA256": detSha } })
+    );
     await dispatch({ type: "init", baseUrl: base });
     expect(posted[1]).toEqual({ type: "cache-status", cached: true });
   });
 
   it("emits monotonic combined downloadPct across concurrent streamed fetches", async () => {
+    const streamModel = new Uint8Array(1000);
+    streamModel[0] = 1;
+    const streamDet = new Uint8Array(500);
+    streamDet[0] = 2;
+    setTestManifest(streamModel, streamDet);
+
     const { cachesApi } = makeFakeCaches();
     vi.stubGlobal("caches", cachesApi);
 
-    const makeStreamResponse = (tag: number, total: number, chunkDelays: number[], chunkSizes: number[]) => {
+    const makeStreamResponse = (payload: Uint8Array, chunkDelays: number[], chunkSizes: number[]) => {
       const stream = new ReadableStream<Uint8Array>({
         async start(controller) {
+          let offset = 0;
           for (let i = 0; i < chunkSizes.length; i++) {
             await new Promise((r) => setTimeout(r, chunkDelays[i]));
-            const chunk = new Uint8Array(chunkSizes[i]);
-            if (i === 0) chunk[0] = tag;
+            const chunk = payload.slice(offset, offset + chunkSizes[i]);
+            offset += chunkSizes[i];
             controller.enqueue(chunk);
           }
           controller.close();
         },
       });
       return new Response(stream, {
-        headers: { "content-length": String(total) },
+        headers: { "content-length": String(payload.byteLength) },
       });
     };
 
@@ -262,11 +324,10 @@ describe("pebble-lantern ocr.worker overlapped model loading", () => {
       "fetch",
       vi.fn(async (url: string) => {
         if (url.endsWith("glyph-core.int8.onnx")) {
-          // Use small actual payloads with synthetic content-length so tests are fast
-          return makeStreamResponse(1, MODEL_BYTES, [10, 90, 90], [100, 100, MODEL_BYTES - 200]);
+          return makeStreamResponse(streamModel, [10, 90, 90], [100, 100, 800]);
         }
         if (url.endsWith("det.onnx")) {
-          return makeStreamResponse(2, DET_BYTES, [5, 90], [100, DET_BYTES - 100]);
+          return makeStreamResponse(streamDet, [5, 90], [100, 400]);
         }
         return new Response(CHARSET_JSON);
       })
