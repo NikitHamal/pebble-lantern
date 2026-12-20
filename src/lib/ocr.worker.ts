@@ -483,14 +483,56 @@ function rgbaToDbTensor(rgba: Uint8ClampedArray, W: number, H: number, nw: numbe
   return out;
 }
 
+export function grayToDbTensor(gray: ArrayLike<number>, W: number, H: number, nw: number, nh: number): Float32Array {
+  const out = new Float32Array(3 * nh * nw);
+  const sx = W / nw;
+  const sy = H / nh;
+  const plane = nh * nw;
+  for (let y = 0; y < nh; y++) {
+    const fy = Math.min(H - 1, Math.max(0, (y + 0.5) * sy - 0.5));
+    const y0 = fy | 0;
+    const y1 = Math.min(H - 1, y0 + 1);
+    const wy = fy - y0;
+    const row0 = y0 * W;
+    const row1 = y1 * W;
+    for (let x = 0; x < nw; x++) {
+      const fx = Math.min(W - 1, Math.max(0, (x + 0.5) * sx - 0.5));
+      const x0 = fx | 0;
+      const x1 = Math.min(W - 1, x0 + 1);
+      const wx = fx - x0;
+
+      const w00 = (1 - wx) * (1 - wy);
+      const w10 = wx * (1 - wy);
+      const w01 = (1 - wx) * wy;
+      const w11 = wx * wy;
+
+      const v =
+        (gray[row0 + x0] * w00 +
+          gray[row0 + x1] * w10 +
+          gray[row1 + x0] * w01 +
+          gray[row1 + x1] * w11) /
+        255;
+
+      const idx = y * nw + x;
+      out[idx] = (v - MEAN[0]) / STD[0];
+      out[plane + idx] = (v - MEAN[1]) / STD[1];
+      out[2 * plane + idx] = (v - MEAN[2]) / STD[2];
+    }
+  }
+  return out;
+}
+
 export async function detectBoxes(
   det: ort.InferenceSession,
-  rgba: Uint8ClampedArray,
+  pixels: Uint8ClampedArray | Uint8Array | Float32Array,
   W: number,
   H: number
 ): Promise<Box[]> {
   const { nh, nw } = dbInputSize(W, H);
-  const input = rgbaToDbTensor(rgba, W, H, nw, nh);
+  const input =
+    pixels instanceof Uint8ClampedArray && pixels.length === W * H * 4
+      ? rgbaToDbTensor(pixels, W, H, nw, nh)
+      : grayToDbTensor(pixels, W, H, nw, nh);
   const inputTensor = new ort.Tensor("float32", input, [1, 3, nh, nw]);
   let out: Record<string, ort.Tensor> | null = null;
   try {
@@ -1049,7 +1091,7 @@ if (typeof self !== "undefined") {
               : "Detecting text…",
         });
 
-        let boxes = await detectBoxes(det, workRgba, width, height);
+        let boxes = await detectBoxes(det, cleanGray, width, height);
         if (latestJobId !== jobId) return;
 
         if (detectedTables.length) {
@@ -1165,7 +1207,9 @@ if (typeof self !== "undefined") {
               }
             }
             const text = parts.join(" ").trim();
-            grid[cell.row][cell.col] = text;
+            if (cell.row >= 0 && cell.row < tbl.rows && cell.col >= 0 && cell.col < tbl.cols) {
+              grid[cell.row][cell.col] = text;
+            }
             cellResults.push({
               row: cell.row,
               col: cell.col,
@@ -1176,6 +1220,18 @@ if (typeof self !== "undefined") {
           }
 
           const markdown = toMarkdownTable(grid);
+          for (const cell of cellResults) {
+            if (!cell.text) continue;
+            const rStart = Math.max(0, cell.row);
+            const cStart = Math.max(0, cell.col);
+            const rEnd = Math.min(tbl.rows, cell.row + Math.max(1, cell.rowSpan));
+            const cEnd = Math.min(tbl.cols, cell.col + Math.max(1, cell.colSpan));
+            for (let r = rStart; r < rEnd; r++) {
+              for (let c = cStart; c < cEnd; c++) {
+                if (!grid[r][c]) grid[r][c] = cell.text;
+              }
+            }
+          }
           const tRes: TableResult = {
             box: mapBox(tbl.box),
             rows: tbl.rows,

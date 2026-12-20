@@ -332,4 +332,86 @@ describe("parseDocument — citizenship (office header, Western Rukum, multi-box
     expect(byKey.municipality.english).toBe("Godawari VDC");
     expect(byKey.wardNo.english).toBe("04");
   });
+
+  it("isolates back-only English citizenship scans from frontLines and normalizes sex to canonical Nepali", () => {
+    const backOnlyLines = makeVerticalLines([
+      "Government of Nepal",
+      "Citizenship Certificate No.: 27-01-76-04821",
+      "Full Name: SITA SHARMA",
+      "Sex: Female",
+      "Date of Birth: Year: 1999 Month: JUL Day: 28",
+      "Birth Place",
+      "District: Kathmandu",
+      "Municipality: Budhanilkantha",
+      "Ward No.: 08",
+      "Permanent Address",
+      "District: Lalitpur",
+      "Municipality: Godawari",
+      "Ward No.: 03",
+    ]);
+
+    const parsed = parseDocument(backOnlyLines, "citizenship");
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+
+    expect(byKey.citizenshipNo.english).toBe("27-01-76-04821");
+    expect(byKey.fullName.nepali).toBe("");
+    expect(byKey.fullName.english).toBe("Sita Sharma");
+    expect(byKey.sex.nepali).toBe("महिला");
+    expect(byKey.sex.english).toBe("Female");
+    expect(byKey.dateOfBirth.english).toContain("1999-JUL-28 A.D.");
+    expect(byKey.dateOfBirth.badge).toBe("Back A.D.");
+    expect(byKey.birthDistrict.english).toBe("Kathmandu");
+    expect(byKey.district.english).toBe("Lalitpur");
+    expect(byKey.wardNo.english).toBe("03");
+  });
+
+  it("normalizes OCR-typo Nepali sex values to canonical नेपाली labels", () => {
+    const lines = makeVerticalLines([
+      "नेपाली नागरिकताको प्रमाणपत्र",
+      "ना.प्र.नं.: २७-०१-७६-०४८२१",
+      "नाम थर: राम थापा",
+      "लिङ्ग: पुरूष",
+    ]);
+
+    const parsed = parseDocument(lines, "citizenship");
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+    expect(byKey.sex.nepali).toBe("पुरुष");
+    expect(byKey.sex.english).toBe("Male");
+  });
+});
+
+describe("parseDocument — tax_clearance exact district fallback", () => {
+  it("accepts exact canonical Nepali district names without an explicit जिल्ला prefix", () => {
+    const lines = makeVerticalLines([
+      "काठमाडौं महानगरपालिका · वडा नं. १० कार्यालय",
+      "कर चुक्ता प्रमाणपत्र",
+      "च.नं.: ४१९२",
+      "मिति: २०८२-०१-२२",
+      "नाम थर: लक्ष्मण खड्का",
+      "स्थायी लेखा नं.: ६०९८२१४५३",
+      "आर्थिक वर्ष: २०८०/०८१",
+    ]);
+
+    const parsed = parseDocument(lines, "tax_clearance");
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+    expect(byKey.district.nepali).toBe("काठमाडौं");
+    expect(byKey.district.english).toBe("Kathmandu");
+    expect(byKey.district.badge).toBe("Bagmati Province");
+  });
+
+  it("accepts exact English district names in tax_clearance fallback", () => {
+    const lines = makeVerticalLines([
+      "Inland Revenue Office, Jhapa",
+      "कर चुक्ता प्रमाणपत्र",
+      "च.नं.: ४१९२",
+      "स्थायी लेखा नं.: ६०९८२१४५३",
+      "आर्थिक वर्ष: २०८०/०८१",
+    ]);
+
+    const parsed = parseDocument(lines, "tax_clearance");
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+    expect(byKey.district.nepali).toBe("झापा");
+    expect(byKey.district.english).toBe("Jhapa");
+    expect(byKey.district.badge).toBe("Koshi Province");
+  });
 });
