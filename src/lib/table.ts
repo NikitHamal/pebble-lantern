@@ -6,6 +6,7 @@
    every cell (including multi-line merged cells and tiny punctuation cells). */
 
 import type { Box } from "./detect";
+import { splitBoxBySoftValley } from "./softValley";
 
 export interface TableCellBox {
   row: number;
@@ -368,23 +369,28 @@ function hasVerticalBorder(dark: Uint8Array, W: number, x: number, y0: number, y
   return bestRun / span >= 0.7 && bestDark / span >= 0.65;
 }
 
+const MAX_CELL_LINE_BAND_H = 34;
+
 /** Extracts 1 or more tight text-line crops inside a cell region on cleanGray. */
-function extractCellLineCrops(
+export function extractCellLineCrops(
   cleanGray: ArrayLike<number>,
   W: number,
   cx0: number,
   cy0: number,
   cx1: number,
   cy1: number,
-  inkThr = 195
+  inkThr = 195,
+  paperLum?: number
 ): { cropBoxes: Box[]; cropClampedY: boolean[] } {
   const cw = cx1 - cx0 + 1;
   const ch = cy1 - cy0 + 1;
   if (cw < 6 || ch < 8) return { cropBoxes: [], cropClampedY: [] };
+  const H = Math.floor(cleanGray.length / W);
 
   // Project ink counts per row to detect stacked lines inside tall / rowspan cells
   const rowCounts = new Int32Array(ch);
   let totalInk = 0;
+  let maxRowInk = 0;
   for (let dy = 0; dy < ch; dy++) {
     const off = (cy0 + dy) * W;
     let c = 0;
@@ -393,38 +399,48 @@ function extractCellLineCrops(
     }
     rowCounts[dy] = c;
     totalInk += c;
+    if (c > maxRowInk) maxRowInk = c;
   }
   // Allow tiny punctuation cells like '.' or ',' (>= 4 dark pixels)
   if (totalInk < 4) return { cropBoxes: [], cropClampedY: [] };
 
-  // Find contiguous vertical ink bands separated by >= 3px blank gaps
-  const bands: [number, number][] = [];
-  let inBand = false;
-  let bStart = 0;
-  let zeroRun = 0;
-  for (let dy = 0; dy < ch; dy++) {
-    if (rowCounts[dy] > 0) {
-      if (!inBand) {
-        inBand = true;
-        bStart = dy;
-      }
-      zeroRun = 0;
-    } else if (inBand) {
-      zeroRun++;
-      if (zeroRun >= 3) {
-        bands.push([bStart, dy - zeroRun]);
-        inBand = false;
+  // Require a minimum row ink density before resetting a gap run so isolated 1px speckles
+  // do not bridge two lines, while falling back to > 0 for ultra-thin punctuation cells.
+  const minRowInk = Math.max(2, Math.min(Math.floor(maxRowInk * 0.15), Math.ceil(cw * 0.015)));
+  const collectBands = (threshold: number): [number, number][] => {
+    const out: [number, number][] = [];
+    let inBand = false;
+    let bStart = 0;
+    let zeroRun = 0;
+    for (let dy = 0; dy < ch; dy++) {
+      if (rowCounts[dy] >= threshold) {
+        if (!inBand) {
+          inBand = true;
+          bStart = dy;
+        }
+        zeroRun = 0;
+      } else if (inBand) {
+        zeroRun++;
+        if (zeroRun >= 3) {
+          out.push([bStart, dy - zeroRun]);
+          inBand = false;
+        }
       }
     }
-  }
-  if (inBand) bands.push([bStart, ch - 1 - zeroRun]);
+    if (inBand) out.push([bStart, ch - 1 - zeroRun]);
+    return out;
+  };
+
+  let bands = collectBands(minRowInk);
+  if (!bands.length) bands = collectBands(1);
   if (!bands.length) return { cropBoxes: [], cropClampedY: [] };
 
-  // Merge tiny stray fragments (e.g. a floating Devanagari top matra / dot) into the nearest main line band
+  // Align stray-fragment merging with the >= 3px gap split threshold (gap <= 2px => b[0] - prev[1] <= 3)
+  // so valid 3px gaps (b[0] - prev[1] === 4) stay split, while < 9px diacritic bands are merged into
+  // their nearest substantial neighbor below.
   const mergedBands: [number, number][] = [];
   for (const b of bands) {
-    const bh = b[1] - b[0] + 1;
-    if (mergedBands.length && (bh < 6 || b[0] - mergedBands[mergedBands.length - 1][1] <= 4)) {
+    if (mergedBands.length && b[0] - mergedBands[mergedBands.length - 1][1] <= 3) {
       mergedBands[mergedBands.length - 1][1] = b[1];
     } else {
       mergedBands.push([b[0], b[1]]);
@@ -470,9 +486,37 @@ function extractCellLineCrops(
     finalBands = [[mergedBands[0][0], mergedBands[mergedBands.length - 1][1]]];
   }
 
+  // Route any tall cell band (without a pure white gap) through the shared soft-valley splitter
+  const splitBands: [number, number][] = [];
+  for (const [bs, be] of finalBands) {
+    const bh = be - bs + 1;
+    if (bh > MAX_CELL_LINE_BAND_H) {
+      const subBoxes = splitBoxBySoftValley([cx0, cy0 + bs, cw, bh], cleanGray, W, H, {
+        maxLineHeight: MAX_CELL_LINE_BAND_H,
+        minBandHeight: 10,
+        maxDepth: 5,
+        valleyRatio: 0.65,
+        overlapPx: 0,
+        minWidth: 6,
+        paperLum,
+      });
+      if (subBoxes.length > 1) {
+        for (const [, subY, , subH] of subBoxes) {
+          let s = Math.max(bs, Math.floor(subY - cy0));
+          let e = Math.min(be, Math.ceil(subY + subH - cy0) - 1);
+          while (s <= e && rowCounts[s] === 0) s++;
+          while (e >= s && rowCounts[e] === 0) e--;
+          if (s <= e) splitBands.push([s, e]);
+        }
+        continue;
+      }
+    }
+    splitBands.push([bs, be]);
+  }
+
   const cropBoxes: Box[] = [];
   const cropClampedY: boolean[] = [];
-  for (const [bs, be] of finalBands) {
+  for (const [bs, be] of splitBands) {
     const y0 = cy0 + bs;
     const y1 = cy0 + be;
     let ix0 = cx1, ix1 = cx0;
@@ -721,7 +765,8 @@ export function detectTables<T extends Uint8Array | Float32Array>(
           y0Cell + 2,
           x1Cell - 2,
           y1Cell - 2,
-          Math.min(220, inkThr + 10)
+          Math.min(220, inkThr + 10),
+          paperLum
         );
 
         cells.push({ row: r, col: c, rowSpan, colSpan, cellBox, cropBoxes, cropClampedY });
