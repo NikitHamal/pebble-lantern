@@ -15,7 +15,7 @@ import {
   snapMunicipality,
   snapPersonName,
 } from "./nepaliGazetteer";
-import { translateLegalPhrase } from "./nepaliLegalGlossary";
+import { applyLegalGlossaryOnly, translateLegalPhrase } from "./nepaliLegalGlossary";
 
 export interface FieldNormalizationContext {
   /** Known district (Nepali or English) used to disambiguate identically named local levels. */
@@ -95,12 +95,13 @@ function normalizeOfficeWithPlace(val: string, districtHint?: string): { english
   if (iroMatch) {
     const branch = iroMatch[2].trim();
     if (!branch) return { english: "Inland Revenue Office", snapped: false };
+    const glossaryMatched = applyLegalGlossaryOnly(branch).matchedCount > 0;
     const translated = toCleanEnglish(branch);
     const munSnap = snapMunicipality(branch, districtHint);
     const branchEn = munSnap.meta ? munSnap.english : translated;
     return {
       english: `Inland Revenue Office, ${branchEn}`,
-      snapped: munSnap.snapped,
+      snapped: munSnap.snapped || glossaryMatched,
     };
   }
 
@@ -108,12 +109,13 @@ function normalizeOfficeWithPlace(val: string, districtHint?: string): { english
   if (tsoMatch) {
     const branch = tsoMatch[2].trim();
     if (!branch) return { english: "Taxpayer Service Office", snapped: false };
+    const glossaryMatched = applyLegalGlossaryOnly(branch).matchedCount > 0;
     const translated = toCleanEnglish(branch);
     const munSnap = snapMunicipality(branch, districtHint);
     const branchEn = munSnap.meta ? munSnap.english : translated;
     return {
       english: `Taxpayer Service Office, ${branchEn}`,
-      snapped: munSnap.snapped,
+      snapped: munSnap.snapped || glossaryMatched,
     };
   }
 

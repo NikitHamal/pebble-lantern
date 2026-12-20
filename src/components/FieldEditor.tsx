@@ -36,7 +36,7 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField 
   };
 
   return (
-    <div className="h-full overflow-y-auto px-3 py-2.5 space-y-3">
+    <div className="px-3 py-2.5 space-y-3">
       <datalist id="nepal-districts-list">
         {NEPAL_DISTRICTS.map((d) => (
           <option key={d.ne} value={d.ne}>

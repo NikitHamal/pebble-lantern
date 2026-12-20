@@ -6,7 +6,6 @@
 */
 
 import type { LineResult, TableResult } from "./ocrClient";
-import { escapeMarkdownCell, toMarkdownTable } from "./table";
 import {
   bsToAd,
   formatBsDateWithAd,
@@ -181,6 +180,67 @@ function matchVal(lines: LineResult[], regex: RegExp, cutRegex?: RegExp): string
       if (!v) v = findRightValue(l, lines);
       if (cutRegex) v = cleanVal(v.replace(cutRegex, ""));
       if (v) return v;
+    }
+  }
+  return "";
+}
+
+/** Finds a cell value directly beneath a matching column header in any detected table. */
+function findTableValueByHeader(tables: TableResult[], headerRegex: RegExp): string {
+  for (const tbl of tables) {
+    const grid = tbl.grid;
+    for (let r = 0; r < grid.length - 1; r++) {
+      const row = grid[r];
+      for (let c = 0; c < row.length; c++) {
+        if (headerRegex.test(row[c] ?? "")) {
+          for (let nr = r + 1; nr < grid.length; nr++) {
+            const val = cleanVal(grid[nr]?.[c] ?? "");
+            if (val && !headerRegex.test(val)) return val;
+          }
+        }
+      }
+    }
+  }
+  return "";
+}
+
+/** Finds a cell value to the right of a matching label cell in a key-value table row. */
+function findTableValueRight(tables: TableResult[], labelRegex: RegExp): string {
+  for (const tbl of tables) {
+    for (const row of tbl.grid) {
+      for (let c = 0; c < row.length; c++) {
+        const cell = row[c] ?? "";
+        if (labelRegex.test(cell)) {
+          const inline = stripAfter(cell, labelRegex);
+          if (inline) return inline;
+          for (let nc = c + 1; nc < row.length; nc++) {
+            const val = cleanVal(row[nc] ?? "");
+            if (val) return val;
+          }
+        }
+      }
+    }
+  }
+  return "";
+}
+
+/** Queries structured table grids first (column header -> below cell, then key -> right cell). */
+function matchTableField(tables: TableResult[], regex: RegExp): string {
+  if (!tables.length) return "";
+  return findTableValueByHeader(tables, regex) || findTableValueRight(tables, regex);
+}
+
+/** Finds a numeric total from a summary row (e.g. "जम्मा" / "कुल") by reading the rightmost numeric cell. */
+function findTableSummaryTotal(tables: TableResult[], labelRegex: RegExp): string {
+  for (const tbl of tables) {
+    for (const row of tbl.grid) {
+      const labelIdx = row.findIndex((c) => labelRegex.test(c ?? ""));
+      if (labelIdx >= 0) {
+        for (let c = row.length - 1; c > labelIdx; c--) {
+          const val = cleanVal(row[c] ?? "");
+          if (/[०-९0-9]/.test(val)) return val;
+        }
+      }
     }
   }
   return "";
@@ -378,18 +438,39 @@ export function parseDocument(
       { key: "issueDate", label: "Issued Date", labelNe: "जारी मिति", nepali: issueNorm.nepali, english: issueNorm.english, badge: issueNorm.badge, group: "office" },
     ];
   } else if (docType === "lalpurja") {
-    const rawOwner = matchVal(sorted, /जग्गाधनीको\s*नाम\s*(?:थर)?\s*[:：\-]?|नाम\s*थर\s*[:：\-]?/);
-    const rawFather = matchVal(sorted, /(?:[बव]ा[बव]ु|पति)(?:को)?\s*नाम\s*[:：\-]?/);
-    const rawDist = matchVal(sorted, /जिल्ला\s*[:：\-]?/);
-    const rawMun = matchVal(
-      sorted,
-      /(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/
-    );
-    const rawWard = matchVal(sorted, /[बव]डा\s*नं?\.?\s*[:：\-]?/);
-    const rawSheet = matchVal(sorted, /(?:नक्सा\s*)?सिट\s*नं?\.?\s*[:：\-]?/);
-    const rawKitta = matchVal(sorted, /कित्ता\s*नं?\.?\s*[:：\-]?/);
-    const rawArea = matchVal(sorted, /क्षेत्रफल\s*[:：\-]?/);
-    const rawGrade = matchVal(sorted, /किसिम\s*[:：\-]?/);
+    const rawOwner =
+      matchTableField(tables, /जग्गाधनीको\s*नाम\s*(?:थर)?\s*[:：\-]?|नाम\s*थर\s*[:：\-]?/) ||
+      matchVal(sorted, /जग्गाधनीको\s*नाम\s*(?:थर)?\s*[:：\-]?|नाम\s*थर\s*[:：\-]?/);
+    const rawFather =
+      matchTableField(tables, /(?:[बव]ा[बव]ु|पति)(?:को)?\s*नाम\s*[:：\-]?/) ||
+      matchVal(sorted, /(?:[बव]ा[बव]ु|पति)(?:को)?\s*नाम\s*[:：\-]?/);
+    const rawDist =
+      matchTableField(tables, /जिल्ला\s*[:：\-]?/) ||
+      matchVal(sorted, /जिल्ला\s*[:：\-]?/);
+    const rawMun =
+      matchTableField(
+        tables,
+        /(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/
+      ) ||
+      matchVal(
+        sorted,
+        /(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/
+      );
+    const rawWard =
+      matchTableField(tables, /[बव]डा\s*नं?\.?\s*[:：\-]?/) ||
+      matchVal(sorted, /[बव]डा\s*नं?\.?\s*[:：\-]?/);
+    const rawSheet =
+      matchTableField(tables, /(?:नक्सा\s*)?सिट\s*नं?\.?\s*[:：\-]?/) ||
+      matchVal(sorted, /(?:नक्सा\s*)?सिट\s*नं?\.?\s*[:：\-]?/);
+    const rawKitta =
+      matchTableField(tables, /कित्ता\s*नं?\.?\s*[:：\-]?/) ||
+      matchVal(sorted, /कित्ता\s*नं?\.?\s*[:：\-]?/);
+    const rawArea =
+      matchTableField(tables, /क्षेत्रफल\s*[:：\-]?/) ||
+      matchVal(sorted, /क्षेत्रफल\s*[:：\-]?/);
+    const rawGrade =
+      matchTableField(tables, /(?:जग्गाको\s*)?किसिम\s*[:：\-]?/) ||
+      matchVal(sorted, /किसिम\s*[:：\-]?/);
 
     const ownerNorm = normalizeFieldValue("ownerName", rawOwner).patch;
     const fatherNorm = normalizeFieldValue("fatherName", rawFather).patch;
@@ -416,12 +497,26 @@ export function parseDocument(
       { key: "office", label: "Land Revenue Office", labelNe: "मालपोत कार्यालय", nepali: officeNorm.nepali, english: officeNorm.english || "Land Revenue Office", group: "office" },
     ];
   } else if (docType === "tax_receipt") {
-    const rawReceipt = matchVal(sorted, /रसिद\s*नं?\.?\s*[:：\-]?/);
-    const rawFy = matchVal(sorted, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/);
-    const rawDate = matchVal(sorted, /मिति\s*[:：\-]?/);
-    const rawTaxpayer = matchVal(sorted, /(?:करदाताको\s*नाम|नाम\s*थर|बुझाउनेको\s*नाम)\s*[:：\-]?/);
-    const rawDist = matchVal(sorted, /जिल्ला\s*[:：\-]?/);
+    const rawReceipt =
+      matchTableField(tables, /रसिद\s*नं?\.?\s*[:：\-]?/) ||
+      matchVal(sorted, /रसिद\s*नं?\.?\s*[:：\-]?/);
+    const rawFy =
+      matchTableField(tables, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/) ||
+      matchVal(sorted, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/);
+    const rawDate =
+      matchTableField(tables, /मिति\s*[:：\-]?/) ||
+      matchVal(sorted, /मिति\s*[:：\-]?/);
+    const rawTaxpayer =
+      matchTableField(tables, /(?:करदाताको\s*नाम|नाम\s*थर|बुझाउनेको\s*नाम)\s*[:：\-]?/) ||
+      matchVal(sorted, /(?:करदाताको\s*नाम|नाम\s*थर|बुझाउनेको\s*नाम)\s*[:：\-]?/);
+    const rawDist =
+      matchTableField(tables, /जिल्ला\s*[:：\-]?/) ||
+      matchVal(sorted, /जिल्ला\s*[:：\-]?/);
     const rawMun =
+      matchTableField(
+        tables,
+        /(?:(?:^|\s)(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका)\s*[:：\-]?|(?:उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?)/
+      ) ||
       matchVal(
         sorted,
         /(?:(?:^|\s)(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका)\s*[:：\-]|(?:उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?)/
@@ -429,8 +524,13 @@ export function parseDocument(
       (sorted
         .map((l) => l.text.match(/([\u0900-\u097F][\u0900-\u097F\s]{1,35}?(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका))/)?.[1] ?? "")
         .find(Boolean) ?? "");
-    const rawKitta = matchVal(sorted, /कित्ता\s*नं?\.?\s*[:：\-]?/);
-    const rawTotal = matchVal(sorted, /(?:जम्मा\s*(?:रकम\s*)?(?:रु\.?)?|कुल\s*रकम\s*(?:रु\.?)?|रकम\s*रु\.?)\s*[:：\-]?/);
+    const rawKitta =
+      matchTableField(tables, /कित्ता\s*नं?\.?\s*[:：\-]?/) ||
+      matchVal(sorted, /कित्ता\s*नं?\.?\s*[:：\-]?/);
+    const rawTotal =
+      findTableSummaryTotal(tables, /(?:जम्मा|कुल\s*रकम|कुल)/) ||
+      matchTableField(tables, /(?:जम्मा\s*रकम|जम्मा|कुल\s*रकम|कर\s*रकम|रकम\s*रु\.?)\s*[:：\-]?/) ||
+      matchVal(sorted, /(?:जम्मा\s*(?:रकम\s*)?(?:रु\.?)?|कुल\s*रकम\s*(?:रु\.?)?|रकम\s*रु\.?)\s*[:：\-]?/);
 
     const receiptNorm = normalizeFieldValue("receiptNo", rawReceipt).patch;
     const fyNorm = normalizeFieldValue("fiscalYear", rawFy).patch;
@@ -484,13 +584,18 @@ export function parseDocument(
       ? rawApplicantLine.text.trim().replace(/^(?:श्री|सुश्री|करदाताको\s*नाम|करदाता|नाम\s*थर)\s*[:：\-]?\s*/, "")
       : matchVal(sorted, /(?:नाम\s*थर|श्री|सुश्री|करदाता)\s*[:：\-]?/);
 
-    const rawPanCand = matchVal(sorted, /(?:स्थायी\s*लेखा\s*नं?\.?|PAN)\s*[:：\-]?/i);
+    const rawPanCand =
+      matchTableField(tables, /(?:स्थायी\s*लेखा\s*नं?\.?|PAN)\s*[:：\-]?/i) ||
+      matchVal(sorted, /(?:स्थायी\s*लेखा\s*नं?\.?|PAN)\s*[:：\-]?/i);
     const rawPan = (neDigitsToAscii(rawPanCand).match(/\d{9}/) ? rawPanCand.match(/[०-९0-9]{9}/)?.[0] || rawPanCand : extractCode(rawPanCand));
 
+    const tableFy = extractFy(matchTableField(tables, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/));
     const fyLine = sorted.find((l) => /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?\s*[०-९0-9]{4}/.test(l.text));
-    const rawFy = fyLine
-      ? extractFy(fyLine.text.slice(fyLine.text.search(/(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)/)))
-      : extractFy(matchVal(sorted, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/));
+    const rawFy =
+      tableFy ||
+      (fyLine
+        ? extractFy(fyLine.text.slice(fyLine.text.search(/(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)/)))
+        : extractFy(matchVal(sorted, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/)));
 
     // Issuing Office: Inland Revenue Office / Taxpayer Service Office / Municipality
     const iroLine = sorted.find((l) => /आन्तरिक\s*राजस्व\s*कार्यालय/.test(l.text))?.text.trim() || "";
@@ -526,27 +631,17 @@ export function parseDocument(
       }
     }
 
-    // Bottom income / tax table cells (e.g. पारिश्रमिक आय रु | दाखिला भएको आयकर रु)
-    let rawIncome = "";
-    let rawTaxPaid = "";
-    const incomeHdr = sorted.find((l) => /पारिश्रमिक\s*आय|करयोग्य\s*आय/.test(l.text));
-    if (incomeHdr) {
-      const numsBelow = sorted
-        .filter((l) => l.box[1] > incomeHdr.box[1] && l.box[1] < incomeHdr.box[1] + 120 && /^[०-९0-9,]+\.[०-९0-9]{2}$/.test(l.text.trim()))
-        .sort((a, b) => a.box[0] - b.box[0]);
-      if (numsBelow.length >= 1) rawIncome = numsBelow[0].text.trim();
-      if (numsBelow.length >= 2) rawTaxPaid = numsBelow[1].text.trim();
-    }
-    if ((!rawIncome || !rawTaxPaid) && tables.length) {
-      for (const tbl of tables) {
-        for (let r = 0; r < tbl.grid.length - 1; r++) {
-          const row = tbl.grid[r];
-          const nextRow = tbl.grid[r + 1];
-          const incCol = row.findIndex((c) => /पारिश्रमिक\s*आय|करयोग्य\s*आय/.test(c));
-          const taxCol = row.findIndex((c) => /दाखिला.*आयकर|आयकर\s*रु/.test(c));
-          if (!rawIncome && incCol >= 0 && nextRow[incCol]?.trim()) rawIncome = nextRow[incCol].trim();
-          if (!rawTaxPaid && taxCol >= 0 && nextRow[taxCol]?.trim()) rawTaxPaid = nextRow[taxCol].trim();
-        }
+    // Bottom income / tax table cells: query structured tables FIRST, then fall back to flat LineResult heuristics
+    let rawIncome = findTableValueByHeader(tables, /पारिश्रमिक\s*आय|करयोग्य\s*आय|कुल\s*आय/);
+    let rawTaxPaid = findTableValueByHeader(tables, /दाखिला.*आयकर|आयकर\s*रु|जम्मा\s*कर/);
+    if (!rawIncome || !rawTaxPaid) {
+      const incomeHdr = sorted.find((l) => /पारिश्रमिक\s*आय|करयोग्य\s*आय/.test(l.text));
+      if (incomeHdr) {
+        const numsBelow = sorted
+          .filter((l) => l.box[1] > incomeHdr.box[1] && l.box[1] < incomeHdr.box[1] + 120 && /^[०-९0-9,]+\.[०-९0-9]{2}$/.test(l.text.trim()))
+          .sort((a, b) => a.box[0] - b.box[0]);
+        if (!rawIncome && numsBelow.length >= 1) rawIncome = numsBelow[0].text.trim();
+        if (!rawTaxPaid && numsBelow.length >= 2) rawTaxPaid = numsBelow[1].text.trim();
       }
     }
 
@@ -579,102 +674,7 @@ export function parseDocument(
   return { docType, detectedAuto: !forcedType, fields, snappedCount, avgConfidence };
 }
 
-/** Formats extracted fields, translated text, detected tables, and raw OCR lines into clean GitHub-Flavored Markdown. */
-export function buildMarkdown(
-  docName: string,
-  pageNum: number,
-  docType: DocType,
-  fields: ExtractedField[],
-  lines: LineResult[],
-  tables: TableResult[] = [],
-  translatedText = ""
-): string {
-  const filled = fields.filter((f) => f.english.trim() || f.nepali.trim());
-  const tableRows = filled
-    .map((f) => {
-      const label = escapeMarkdownCell(f.label);
-      const nepali = escapeMarkdownCell(f.nepali) || "—";
-      const english = escapeMarkdownCell(f.english) || "—";
-      return `| ${label} | ${nepali} | ${english} |`;
-    })
-    .join("\n");
-  const rawLines = lines
-    .filter((l) => !l.isTableCell)
-    .map((l) => `- ${l.text}${l.review ? " _(review)_" : ""}`)
-    .join("\n");
-
-  const sections: string[] = [
-    `# ${DOC_META[docType].title} — ${docName} (Page ${pageNum})`,
-    "",
-    "| Field | Nepali | English |",
-    "| :--- | :--- | :--- |",
-    tableRows || "| — | — | — |",
-  ];
-
-  if (translatedText.trim()) {
-    sections.push("", "## Translated Text", "", translatedText.trim());
-  }
-
-  const renderedTables = tables
-    .map((t) => (t.markdown && t.markdown.trim() ? t.markdown.trim() : toMarkdownTable(t.grid)))
-    .filter(Boolean);
-  if (renderedTables.length > 0) {
-    sections.push("", "## Detected Tables", "", renderedTables.join("\n\n"));
-  }
-
-  sections.push("", "## Raw OCR Lines", rawLines || "_No text detected._");
-  return sections.join("\n");
-}
-
-/** Formats extracted fields, detected tables, and OCR lines into structured JSON export payload. */
-export function buildJsonExport(params: {
-  file: string | null;
-  page: number;
-  pageCount: number;
-  documentType: DocType;
-  fields: ExtractedField[];
-  tables: TableResult[];
-  lines: LineResult[];
-  translationProvider?: string;
-  translatedText?: string;
-}): string {
-  return JSON.stringify(
-    {
-      file: params.file,
-      page: params.page,
-      pageCount: params.pageCount,
-      documentType: params.documentType,
-      ...(params.translationProvider !== undefined ? { translationProvider: params.translationProvider } : {}),
-      fields: Object.fromEntries(
-        params.fields.map((f) => [f.key, { nepali: f.nepali, english: f.english }])
-      ),
-      ...(params.translatedText !== undefined ? { translatedText: params.translatedText } : {}),
-      tables: params.tables.map((t) => ({
-        box: t.box,
-        rows: t.rows,
-        cols: t.cols,
-        grid: t.grid,
-        cells: t.cells.map((c) => ({
-          row: c.row,
-          col: c.col,
-          rowSpan: c.rowSpan,
-          colSpan: c.colSpan,
-          text: c.text,
-        })),
-        markdown: t.markdown,
-      })),
-      lines: params.lines.map((l) => ({
-        text: l.text,
-        confidence: +l.confidence.toFixed(3),
-        box: l.box,
-        isTableCell: Boolean(l.isTableCell),
-        ...(l.review ? { review: true } : {}),
-      })),
-    },
-    null,
-    2
-  );
-}
+export { buildJsonExport, buildMarkdown } from "./export";
 
 /** Realistic instant demo samples for all 4 document types (shows intentional blurry OCR typos getting auto-snapped!). */
 export function getDemoSample(docType: DocType): ParsedDocument {

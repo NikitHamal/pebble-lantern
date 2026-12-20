@@ -3,23 +3,104 @@
 
 export type Box = [number, number, number, number]; // x, y, w, h
 
-function boxMean(a: ArrayLike<number>, w: number, h: number, r: number): Float32Array {
+function boxMean(
+  a: ArrayLike<number>,
+  w: number,
+  h: number,
+  r: number,
+  I?: Float64Array,
+  out?: Float32Array
+): Float32Array {
   const W = w + 1;
-  const I = new Float64Array(W * (h + 1));
+  const integral = I ?? new Float64Array(W * (h + 1));
+  integral.fill(0, 0, W);
   for (let y = 0; y < h; y++) {
     let row = 0;
+    const srcOff = y * w;
+    const prevOff = y * W;
+    const curOff = prevOff + W;
+    integral[curOff] = 0;
     for (let x = 0; x < w; x++) {
-      row += a[y * w + x];
-      I[(y + 1) * W + x + 1] = I[y * W + x + 1] + row;
+      row += a[srcOff + x];
+      integral[curOff + x + 1] = integral[prevOff + x + 1] + row;
     }
   }
-  const out = new Float32Array(w * h);
+  const dst = out ?? new Float32Array(w * h);
+  const r1 = r + 1;
+  const xLeftEnd = r < w ? r : w;
+  const xMidEnd = w - r;
+  const xRightStart = xMidEnd > xLeftEnd ? xMidEnd : xLeftEnd;
+  const midWidth = 2 * r + 1;
   for (let y = 0; y < h; y++) {
-    const y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
-    for (let x = 0; x < w; x++) {
-      const x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1);
-      out[y * w + x] = (I[y1 * W + x1] - I[y0 * W + x1] - I[y1 * W + x0] + I[y0 * W + x0]) / ((x1 - x0) * (y1 - y0));
+    const y0 = y > r ? y - r : 0;
+    const y1 = y + r1 < h ? y + r1 : h;
+    const i0 = y0 * W;
+    const i1 = y1 * W;
+    const dy = y1 - y0;
+    const dstOff = y * w;
+    for (let x = 0; x < xLeftEnd; x++) {
+      const x1 = x + r1 < w ? x + r1 : w;
+      dst[dstOff + x] = (integral[i1 + x1] - integral[i0 + x1] - integral[i1] + integral[i0]) / (x1 * dy);
     }
+    if (xMidEnd > xLeftEnd) {
+      const invArea = 1 / (midWidth * dy);
+      for (let x = xLeftEnd; x < xMidEnd; x++) {
+        const x0 = x - r;
+        const x1 = x + r1;
+        dst[dstOff + x] = (integral[i1 + x1] - integral[i0 + x1] - integral[i1 + x0] + integral[i0 + x0]) * invArea;
+      }
+    }
+    for (let x = xRightStart; x < w; x++) {
+      const x0 = x > r ? x - r : 0;
+      dst[dstOff + x] = (integral[i1 + w] - integral[i0 + w] - integral[i1 + x0] + integral[i0 + x0]) / ((w - x0) * dy);
+    }
+  }
+  return dst;
+}
+
+/** Applies the RGB contrast boost `(v - 128) * 1.32 + 132` clamped to `[0, 255]`
+ *  in-place on an RGBA buffer while leaving the alpha channel untouched. */
+export function applyContrastBoost(rgba: Uint8ClampedArray): Uint8ClampedArray {
+  for (let i = 0; i < rgba.length; i += 4) {
+    for (let c = 0; c < 3; c++) {
+      const v = (rgba[i + c] - 128) * 1.32 + 132;
+      rgba[i + c] = v < 0 ? 0 : v > 255 ? 255 : v;
+    }
+  }
+  return rgba;
+}
+
+/** Determines whether red-margin suppression should run for a given layout mode.
+ *  Never activates on "auto" mode; requires explicit "notebook" mode (and not explicitly disabled). */
+export function shouldSuppressRed(
+  mode: "auto" | "notebook" | "line" | "scene",
+  suppressRed?: boolean
+): boolean {
+  return mode === "notebook" && (suppressRed ?? true);
+}
+
+/** Precomputed smooth, strictly monotonic S-curve LUT (k=0.36, max midtone gain 1.18x,
+ *  endpoint slope 0.64) for opt-in low-contrast blurry scans without clipping faint strokes. */
+const SOFT_BOOST_LUT = (() => {
+  const lut = new Uint8Array(256);
+  const k = 0.36;
+  for (let v = 0; v < 256; v++) {
+    const t = v / 255;
+    const s = t + k * (t * (1 - t) * (2 * t - 1));
+    lut[v] = Math.max(0, Math.min(255, Math.round(s * 255)));
+  }
+  return lut;
+})();
+
+/** Opt-in soft tone-curve contrast enhancement for genuinely low-contrast blurry scans.
+ *  Applies a bounded-gain S-curve to RGB channels while preserving alpha and avoiding hard clipping. */
+export function applySoftBlurBoost(rgba: Uint8ClampedArray): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(rgba.length);
+  for (let i = 0; i < rgba.length; i += 4) {
+    out[i] = SOFT_BOOST_LUT[rgba[i]];
+    out[i + 1] = SOFT_BOOST_LUT[rgba[i + 1]];
+    out[i + 2] = SOFT_BOOST_LUT[rgba[i + 2]];
+    out[i + 3] = rgba[i + 3];
   }
   return out;
 }
@@ -31,13 +112,13 @@ export function suppressRedMarks(
   w: number,
   h: number,
   suppress = false
-): Float32Array {
+): Uint8Array {
   const n = w * h;
-  const gray = new Float32Array(n);
+  const gray = new Uint8Array(n);
   let redCount = 0;
   for (let i = 0; i < n; i++) {
     const r = rgba[i * 4], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
-    gray[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+    gray[i] = (0.299 * r + 0.587 * g + 0.114 * b + 0.5) | 0;
     if (suppress && r > 80 && r - Math.max(g, b) > 22) redCount++;
   }
   if (suppress && redCount > 0 && redCount / Math.max(1, n) < 0.18) {
@@ -47,6 +128,151 @@ export function suppressRedMarks(
     }
   }
   return gray;
+}
+
+const MAX_FLATTEN_BG_SIDE = 384;
+
+// Precomputed soft-shoulder background lift LUT: suppresses faint watermarks/dotted lines (218..248)
+// toward paper (250) while keeping faint blue/black ballpoint handwriting (<= 218) completely intact.
+const SOFT_SHOULDER_LUT = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+  let v = i;
+  if (v > 218 && v < 250) {
+    const t = (v - 218) / 32;
+    v = Math.round(218 + 32 * (t + 0.45 * t * (1 - t)));
+  }
+  SOFT_SHOULDER_LUT[i] = v;
+}
+
+/** 2x2-sampled downscaling of a grayscale image to sw x sh for fast smooth illumination estimation. */
+function downsampleGray(gray: ArrayLike<number>, w: number, h: number, sw: number, sh: number): Float32Array {
+  const small = new Float32Array(sw * sh);
+  const sx0 = new Int32Array(sw);
+  const sx1 = new Int32Array(sw);
+  for (let sx = 0; sx < sw; sx++) {
+    sx0[sx] = Math.floor(((sx + 0.25) * w) / sw);
+    sx1[sx] = Math.min(w - 1, Math.floor(((sx + 0.75) * w) / sw));
+  }
+  for (let sy = 0; sy < sh; sy++) {
+    const r0 = Math.floor(((sy + 0.25) * h) / sh) * w;
+    const r1 = Math.min(h - 1, Math.floor(((sy + 0.75) * h) / sh)) * w;
+    const dst = sy * sw;
+    for (let sx = 0; sx < sw; sx++) {
+      const a = sx0[sx];
+      const b = sx1[sx];
+      small[dst + sx] = (gray[r0 + a] + gray[r0 + b] + gray[r1 + a] + gray[r1 + b]) * 0.25;
+    }
+  }
+  return small;
+}
+
+function normalizeRowEnhanced(
+  gray: ArrayLike<number>,
+  fl: Uint8Array,
+  dstOff: number,
+  w: number,
+  sw: number,
+  maxSx: number,
+  scaleX: number,
+  rowInv: Float32Array,
+  xStartSpan: Int32Array,
+  xEndSpan: Int32Array,
+  xFracSpan: Float32Array,
+  curDark: Int32Array
+): number {
+  let curDarkLen = 0;
+  // Left boundary span (sx = 0)
+  {
+    const xb = xEndSpan[0];
+    const b0 = rowInv[0];
+    const diff = (sw > 1 ? rowInv[1] : b0) - b0;
+    for (let x = 0; x < xb; x++) {
+      const fx = (x + 0.5) * scaleX - 0.5;
+      const invFP = (fx <= 0 ? b0 : b0 + fx * diff) | 0;
+      const p = dstOff + x;
+      const iv = (gray[p] * invFP + 8192) >> 14;
+      const val = iv >= 255 ? 255 : iv <= 0 ? 0 : SOFT_SHOULDER_LUT[iv];
+      fl[p] = val;
+      if (val < 210 && x > 0) curDark[curDarkLen++] = p;
+    }
+  }
+  // Interior spans with Q14 fixed-point linear interpolation (max inv = 250/20 = 12.5 => 12.5*16384*255 < 2^31)
+  for (let sx = 1; sx < maxSx; sx++) {
+    const xa = xStartSpan[sx];
+    const xb = xEndSpan[sx];
+    const b0 = rowInv[sx];
+    const diff = rowInv[sx + 1] - b0;
+    const dInvFP = (diff * scaleX) | 0;
+    let invFP = (b0 + xFracSpan[sx] * diff) | 0;
+    for (let p = dstOff + xa, end = dstOff + xb; p < end; p++) {
+      const iv = (gray[p] * invFP + 8192) >> 14;
+      const val = iv >= 255 ? 255 : iv <= 0 ? 0 : SOFT_SHOULDER_LUT[iv];
+      fl[p] = val;
+      if (val < 210) curDark[curDarkLen++] = p;
+      invFP += dInvFP;
+    }
+  }
+  // Right boundary span (sx = maxSx)
+  if (maxSx > 0) {
+    const xa = xStartSpan[maxSx];
+    const invFP = rowInv[maxSx] | 0;
+    const pLim = dstOff + w - 1;
+    for (let p = dstOff + xa, end = dstOff + w; p < end; p++) {
+      const iv = (gray[p] * invFP + 8192) >> 14;
+      const val = iv >= 255 ? 255 : iv <= 0 ? 0 : SOFT_SHOULDER_LUT[iv];
+      fl[p] = val;
+      if (val < 210 && p < pLim) curDark[curDarkLen++] = p;
+    }
+  }
+  return curDarkLen;
+}
+
+function normalizeRowPlain(
+  gray: ArrayLike<number>,
+  fl: Uint8Array,
+  dstOff: number,
+  w: number,
+  sw: number,
+  maxSx: number,
+  scaleX: number,
+  rowInv: Float32Array,
+  xStartSpan: Int32Array,
+  xEndSpan: Int32Array,
+  xFracSpan: Float32Array
+): void {
+  {
+    const xb = xEndSpan[0];
+    const b0 = rowInv[0];
+    const diff = (sw > 1 ? rowInv[1] : b0) - b0;
+    for (let x = 0; x < xb; x++) {
+      const fx = (x + 0.5) * scaleX - 0.5;
+      const invFP = (fx <= 0 ? b0 : b0 + fx * diff) | 0;
+      const p = dstOff + x;
+      const iv = (gray[p] * invFP + 8192) >> 14;
+      fl[p] = iv >= 255 ? 255 : iv <= 0 ? 0 : iv;
+    }
+  }
+  for (let sx = 1; sx < maxSx; sx++) {
+    const xa = xStartSpan[sx];
+    const xb = xEndSpan[sx];
+    const b0 = rowInv[sx];
+    const diff = rowInv[sx + 1] - b0;
+    const dInvFP = (diff * scaleX) | 0;
+    let invFP = (b0 + xFracSpan[sx] * diff) | 0;
+    for (let p = dstOff + xa, end = dstOff + xb; p < end; p++) {
+      const iv = (gray[p] * invFP + 8192) >> 14;
+      fl[p] = iv >= 255 ? 255 : iv <= 0 ? 0 : iv;
+      invFP += dInvFP;
+    }
+  }
+  if (maxSx > 0) {
+    const xa = xStartSpan[maxSx];
+    const invFP = rowInv[maxSx] | 0;
+    for (let p = dstOff + xa, end = dstOff + w; p < end; p++) {
+      const iv = (gray[p] * invFP + 8192) >> 14;
+      fl[p] = iv >= 255 ? 255 : iv <= 0 ? 0 : iv;
+    }
+  }
 }
 
 /** Multi-scale document background normalization & denoising:
@@ -59,67 +285,170 @@ export function flatten(
   w: number,
   h: number,
   enhanced = true
-): { fl: Float32Array; bg: Float32Array } {
+): { fl: Uint8Array } {
   const n = w * h;
-  const rCoarse = Math.max(12, Math.round(Math.max(w, h) / 40));
-  const m1 = boxMean(gray, w, h, rCoarse);
-  const up1 = new Float32Array(n);
-  for (let i = 0; i < n; i++) up1[i] = Math.max(gray[i], m1[i]);
-  const bgCoarse = boxMean(up1, w, h, rCoarse);
+  if (n === 0) return { fl: new Uint8Array(0) };
 
-  if (!enhanced) {
-    const fl = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      fl[i] = Math.max(0, Math.min(255, (gray[i] / Math.max(20, bgCoarse[i])) * 250));
+  const maxDim = Math.max(w, h);
+  const scale = maxDim > MAX_FLATTEN_BG_SIDE ? MAX_FLATTEN_BG_SIDE / maxDim : 1;
+  const sw = scale < 1 ? Math.max(1, Math.round(w * scale)) : w;
+  const sh = scale < 1 ? Math.max(1, Math.round(h * scale)) : h;
+  const sn = sw * sh;
+  const small: ArrayLike<number> = scale < 1 ? downsampleGray(gray, w, h, sw, sh) : gray;
+
+  const integral = new Float64Array((sw + 1) * (sh + 1));
+  const scratch = new Float32Array(sn);
+  const estBgGrid = new Float32Array(sn);
+
+  const rCoarseFull = Math.max(12, Math.round(maxDim / 40));
+  const rCoarse = scale < 1 ? Math.max(3, Math.round(rCoarseFull * scale)) : rCoarseFull;
+  boxMean(small, sw, sh, rCoarse, integral, scratch);
+  for (let i = 0; i < sn; i++) {
+    const g = small[i];
+    if (g > scratch[i]) scratch[i] = g;
+  }
+  boxMean(scratch, sw, sh, rCoarse, integral, estBgGrid);
+
+  if (enhanced) {
+    // Fine-scale local background tracks guilloche patterns, tinted boxes, and dotted form lines
+    const rFineFull = Math.max(6, Math.min(rCoarseFull, Math.round(maxDim / 140)));
+    const rFine = scale < 1 ? Math.max(2, Math.min(rCoarse, Math.round(rFineFull * scale))) : rFineFull;
+    boxMean(small, sw, sh, rFine, integral, scratch);
+    for (let i = 0; i < sn; i++) {
+      const g = small[i];
+      if (g > scratch[i]) scratch[i] = g;
     }
-    return { fl, bg: bgCoarse };
+    const bgFine = new Float32Array(sn);
+    boxMean(scratch, sw, sh, rFine, integral, bgFine);
+    for (let i = 0; i < sn; i++) {
+      // Use the tighter local background when it is below coarse (suppresses tinted security regions),
+      // blended smoothly so dense dark ink blocks never pull the background down excessively.
+      const c = estBgGrid[i];
+      const f = bgFine[i];
+      const est = 0.55 * c + 0.45 * (f < c ? f : c);
+      estBgGrid[i] = 250 / (est > 20 ? est : 20);
+    }
+  } else {
+    for (let i = 0; i < sn; i++) {
+      const est = estBgGrid[i];
+      estBgGrid[i] = 250 / (est > 20 ? est : 20);
+    }
   }
 
-  // Fine-scale local background tracks guilloche patterns, tinted boxes, and dotted form lines
-  const rFine = Math.max(6, Math.min(rCoarse, Math.round(Math.max(w, h) / 140)));
-  const mFine = boxMean(gray, w, h, rFine);
-  const upFine = new Float32Array(n);
-  for (let i = 0; i < n; i++) upFine[i] = Math.max(gray[i], mFine[i]);
-  const bgFine = boxMean(upFine, w, h, rFine);
-
-  const bg = new Float32Array(n);
-  const fl = new Float32Array(n);
-  for (let i = 0; i < n; i++) {
-    // Use the tighter local background when it is below coarse (suppresses tinted security regions),
-    // blended smoothly so dense dark ink blocks never pull the background down excessively.
-    const localBg = Math.min(bgCoarse[i], bgFine[i]);
-    const estBg = 0.55 * bgCoarse[i] + 0.45 * localBg;
-    bg[i] = estBg;
-    let v = (gray[i] / Math.max(20, estBg)) * 250;
-    // Soft-shoulder background lift: suppresses faint watermarks/dotted lines (218..248) toward paper (250)
-    // while keeping faint blue/black ballpoint handwriting (<= 218) completely intact.
-    if (v > 218 && v < 250) {
-      const t = (v - 218) / 32;
-      v = 218 + 32 * (t + 0.45 * t * (1 - t));
-    }
-    fl[i] = Math.max(0, Math.min(255, v));
-  }
-
-  // Lightweight isolated-speckle filter: only removes 1px extreme outlier dust/grain
-  if (w >= 3 && h >= 3) {
-    const cleaned = new Float32Array(fl);
-    for (let y = 1; y < h - 1; y++) {
-      const off = y * w;
-      for (let x = 1; x < w - 1; x++) {
-        const idx = off + x;
-        const c = fl[idx];
-        const n4 = (fl[idx - 1] + fl[idx + 1] + fl[idx - w] + fl[idx + w]) * 0.25;
-        const min4 = Math.min(fl[idx - 1], fl[idx + 1], fl[idx - w], fl[idx + w]);
-        // Only suppress a dark 1px dot completely surrounded by near-paper pixels
-        if (min4 > 225 && n4 - c > 45) {
-          cleaned[idx] = n4;
+  const fl = new Uint8Array(n);
+  if (sw === w && sh === h) {
+    if (enhanced) {
+      for (let i = 0; i < n; i++) {
+        const iv = (gray[i] * estBgGrid[i] + 0.5) | 0;
+        fl[i] = iv >= 255 ? 255 : iv <= 0 ? 0 : SOFT_SHOULDER_LUT[iv];
+      }
+      if (w >= 3 && h >= 3) {
+        for (let y = 1; y < h - 1; y++) {
+          const off = y * w;
+          for (let x = 1; x < w - 1; x++) {
+            const idx = off + x;
+            const c = fl[idx];
+            if (c >= 210) continue;
+            const l = fl[idx - 1]; if (l <= 225) continue;
+            const r = fl[idx + 1]; if (r <= 225) continue;
+            const u = fl[idx - w]; if (u <= 225) continue;
+            const d = fl[idx + w]; if (d <= 225) continue;
+            const n4 = (l + r + u + d + 2) >> 2;
+            if (n4 - c > 45) fl[idx] = n4;
+          }
         }
       }
+    } else {
+      for (let i = 0; i < n; i++) {
+        const iv = (gray[i] * estBgGrid[i] + 0.5) | 0;
+        fl[i] = iv >= 255 ? 255 : iv <= 0 ? 0 : iv;
+      }
     }
-    return { fl: cleaned, bg };
+    return { fl };
   }
 
-  return { fl, bg };
+  // Pre-scale inverse illumination grid to Q14 fixed-point once on the small grid
+  for (let i = 0; i < sn; i++) estBgGrid[i] *= 16384;
+
+  // Bilinearly upsample smooth inverse-illumination field while normalizing pixels in place
+  const rowInv = new Float32Array(sw);
+  const maxSx = sw - 1;
+  const maxSy = sh - 1;
+  const scaleX = sw / w;
+  const scaleY = sh / h;
+  const xStartSpan = new Int32Array(sw);
+  const xEndSpan = new Int32Array(sw);
+  const xFracSpan = new Float32Array(sw);
+  for (let sx = 0; sx < sw; sx++) {
+    const a = Math.max(0, Math.min(w, sx === 0 ? 0 : Math.ceil((sx + 0.5) / scaleX - 0.5)));
+    const b = Math.max(0, Math.min(w, sx === maxSx ? w : Math.ceil((sx + 1.5) / scaleX - 0.5)));
+    xStartSpan[sx] = a;
+    xEndSpan[sx] = b;
+    xFracSpan[sx] = (a + 0.5) * scaleX - 0.5 - sx;
+  }
+
+  if (enhanced) {
+    const doSpeckle = w >= 3 && h >= 3;
+    let prevDark = new Int32Array(w);
+    let curDark = new Int32Array(w);
+    let prevDarkLen = 0;
+
+    for (let y = 0; y < h; y++) {
+      let fy = (y + 0.5) * scaleY - 0.5;
+      if (fy < 0) fy = 0;
+      else if (fy > maxSy) fy = maxSy;
+      const y0 = fy | 0;
+      const y1 = y0 < maxSy ? y0 + 1 : maxSy;
+      const wy = fy - y0;
+      const wy1 = 1 - wy;
+      const r0 = y0 * sw;
+      const r1 = y1 * sw;
+      for (let sx = 0; sx < sw; sx++) {
+        rowInv[sx] = estBgGrid[r0 + sx] * wy1 + estBgGrid[r1 + sx] * wy;
+      }
+      const dstOff = y * w;
+      const curDarkLen = normalizeRowEnhanced(
+        gray, fl, dstOff, w, sw, maxSx, scaleX, rowInv, xStartSpan, xEndSpan, xFracSpan, curDark
+      );
+
+      // In-place isolated-speckle filter on row y-1 while rows y-2, y-1, y are hot in L1 cache.
+      // Modifying in place is exact because any replaced pixel has all 4 neighbors > 225, so none
+      // of its neighbors can satisfy n4 - c > 45 (since n4 <= 255 implies n4 - c < 30).
+      if (doSpeckle && y >= 2 && prevDarkLen > 0) {
+        for (let k = 0; k < prevDarkLen; k++) {
+          const idx = prevDark[k];
+          const l = fl[idx - 1]; if (l <= 225) continue;
+          const r = fl[idx + 1]; if (r <= 225) continue;
+          const u = fl[idx - w]; if (u <= 225) continue;
+          const d = fl[idx + w]; if (d <= 225) continue;
+          const n4 = (l + r + u + d + 2) >> 2;
+          if (n4 - fl[idx] > 45) fl[idx] = n4;
+        }
+      }
+      const swap = prevDark;
+      prevDark = curDark;
+      curDark = swap;
+      prevDarkLen = curDarkLen;
+    }
+  } else {
+    for (let y = 0; y < h; y++) {
+      let fy = (y + 0.5) * scaleY - 0.5;
+      if (fy < 0) fy = 0;
+      else if (fy > maxSy) fy = maxSy;
+      const y0 = fy | 0;
+      const y1 = y0 < maxSy ? y0 + 1 : maxSy;
+      const wy = fy - y0;
+      const wy1 = 1 - wy;
+      const r0 = y0 * sw;
+      const r1 = y1 * sw;
+      for (let sx = 0; sx < sw; sx++) {
+        rowInv[sx] = estBgGrid[r0 + sx] * wy1 + estBgGrid[r1 + sx] * wy;
+      }
+      normalizeRowPlain(gray, fl, y * w, w, sw, maxSx, scaleX, rowInv, xStartSpan, xEndSpan, xFracSpan);
+    }
+  }
+
+  return { fl };
 }
 
 /** Estimates page skew angle in degrees within [-maxAngleDeg, +maxAngleDeg] using coarse-to-fine
@@ -129,7 +458,7 @@ export function estimateSkewAngle(
   gray: ArrayLike<number>,
   w: number,
   h: number,
-  maxAngleDeg = 10
+  maxAngleDeg = 15
 ): number {
   if (w < 40 || h < 40) return 0;
   const maxDim = 360;
@@ -221,7 +550,7 @@ export function estimateSkewAngle(
     }
   }
 
-  if (Math.abs(bestAngle) < 0.4 || bestScore < zeroScore * 1.05) {
+  if (Math.abs(bestAngle) < 0.5 || bestScore < zeroScore * 1.05) {
     return 0;
   }
   return Math.round(bestAngle * 10) / 10;
