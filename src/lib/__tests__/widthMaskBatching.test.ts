@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import * as ort from "onnxruntime-web/wasm";
 import { infer, inferBatch, recognizeBoxes } from "../ocr.worker";
-import { makeGroups } from "../recognition";
+import { makeGroups, UNPADDED_CROP } from "../recognition";
 import type { Box } from "../detect";
 
 function makeLogits(B: number, T: number, K: number, tokenIdx: number, confidenceHigh = true): Float32Array {
@@ -124,7 +124,7 @@ describe("ocr.worker width-masked dual-input batching and legacy fallback", () =
       page,
       400,
       200,
-      boxes.map((box) => ({ box, isTableCell: false, prePadded: false })),
+      boxes.map((box) => ({ box, isTableCell: false, padding: UNPADDED_CROP })),
       0
     );
 
@@ -176,7 +176,7 @@ describe("ocr.worker width-masked dual-input batching and legacy fallback", () =
       page,
       400,
       200,
-      boxes.map((box) => ({ box, isTableCell: false, prePadded: false })),
+      boxes.map((box) => ({ box, isTableCell: false, padding: UNPADDED_CROP })),
       0
     );
 
