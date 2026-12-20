@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { Check, Copy, Download, Printer } from "lucide-react";
-import { DOC_META, type DocType, type ExtractedField } from "../lib/docParsers";
+import { DOC_META, type DocType, type ExtractedField } from "../lib/docMeta";
 import type { TableResult } from "../lib/ocrClient";
 import { ensureTableCells } from "../lib/table";
 import { buildExportFilename, type ExportScope } from "../lib/export";

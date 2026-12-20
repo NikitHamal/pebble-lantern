@@ -1,11 +1,69 @@
+import type { ExtractedField } from "./docMeta";
 import type { LineResult } from "./ocrClient";
-import {
-  translateTextWithProtection,
-  type ProtectedEntity,
-  type TranslationOptions,
-  type TranslationProvider,
-  type TranslationResult,
+import type {
+  ProtectedEntity,
+  ProtectedEntityKind,
+  TranslationOptions,
+  TranslationProvider,
+  TranslationResult,
 } from "./translator";
+
+/** Validates that a user-supplied translation endpoint is a well-formed http/https URL. */
+export function isValidHttpUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    const host = url.hostname;
+    if (!host || host.endsWith(".")) return false;
+    return host === "localhost" || host.includes(".") || url.port.length > 0 || host.startsWith("[");
+  } catch {
+    return false;
+  }
+}
+
+/** Collects snapped/normalized field values as locked entities for translation protection. */
+export function collectEntitiesFromFields(fields: readonly ExtractedField[]): ProtectedEntity[] {
+  const entities: ProtectedEntity[] = [];
+  const seen = new Set<string>();
+
+  const pushEntity = (source: string | undefined, replacement: string | undefined, kind: ProtectedEntityKind) => {
+    const s = source?.trim();
+    const r = replacement?.trim();
+    if (!s || !r || s.length < 2) return;
+    const key = `${s}=>${r}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    entities.push({ source: s, replacement: r, kind });
+  };
+
+  for (const f of fields) {
+    if (!f.english?.trim()) continue;
+    let kind: ProtectedEntityKind | null = null;
+    if (f.key === "district" || f.key === "birthDistrict") kind = "district";
+    else if (f.key === "municipality" || f.key === "birthMunicipality") kind = "local_level";
+    else if (
+      ["fullName", "fatherName", "motherName", "spouseName", "issuingOfficer", "ownerName", "taxpayerName", "applicantName"].includes(
+        f.key
+      )
+    ) {
+      kind = "person";
+    } else if (["dateOfBirth", "issueDate", "paymentDate"].includes(f.key)) {
+      kind = "date";
+    } else if (["totalPaid", "taxableIncome", "taxPaid"].includes(f.key)) {
+      kind = "amount";
+    }
+    if (!kind) continue;
+
+    pushEntity(f.nepali, f.english, kind);
+    if (f.rawOcr && f.rawOcr !== f.nepali) {
+      pushEntity(f.rawOcr, f.english, kind);
+    }
+  }
+
+  return entities;
+}
 
 export type OutputTab = "fields" | "tables" | "text" | "markdown" | "json" | "certificate";
 export type TextViewMode = "translated" | "raw";
@@ -72,7 +130,12 @@ export interface TranslationController {
  */
 export function createTranslationController(options: TranslationControllerOptions): TranslationController {
   const debounceMs = options.debounceMs ?? TRANSLATION_DEBOUNCE_MS;
-  const translateFn = options.translate ?? translateTextWithProtection;
+  const translateFn =
+    options.translate ??
+    (async (text: string, provider: TranslationProvider, opts?: TranslationOptions) => {
+      const { translateTextWithProtection } = await import("./translator");
+      return translateTextWithProtection(text, provider, opts);
+    });
 
   let disposed = false;
   let prevPageKey: string | null | undefined = undefined;
