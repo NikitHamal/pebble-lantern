@@ -377,25 +377,83 @@ function resolveTableGrid(tbl: TableResult): string[][] {
   return grid;
 }
 
-/** Finds a cell value directly beneath a matching column header in any detected table. */
-function findTableValueByHeader(tables: TableResult[], headerRegex: RegExp): string {
+const SUMMARY_ROW_LABEL_RE = /^(?:जम्मा|कुल(?:\s*रकम)?|योग|total|grand\s*total)(?:$|\s|[:：\-])/i;
+
+/** Collects all non-empty cell values beneath a matching column header across detected tables. */
+export function findTableValuesByHeader(
+  tables: TableResult[],
+  headerRegex: RegExp,
+  options?: { skipSummaryRows?: boolean; dedupe?: boolean }
+): string[] {
+  const skipSummary = options?.skipSummaryRows ?? false;
+  const dedupe = options?.dedupe ?? false;
+  const values: string[] = [];
+  const seen = new Set<string>();
+
   for (const tbl of tables) {
     const grid = resolveTableGrid(tbl);
     for (let r = 0; r < grid.length - 1; r++) {
       const row = grid[r];
       for (let c = 0; c < row.length; c++) {
         const headerCell = row[c] ?? "";
-        if (headerRegex.test(headerCell)) {
-          const headerVal = cleanVal(headerCell);
-          for (let nr = r + 1; nr < grid.length; nr++) {
-            const val = cleanVal(grid[nr]?.[c] ?? "");
-            if (val && val !== headerVal && !headerRegex.test(val)) return val;
+        if (!headerRegex.test(headerCell)) continue;
+        const headerVal = cleanVal(headerCell);
+        for (let nr = r + 1; nr < grid.length; nr++) {
+          const dataRow = grid[nr] ?? [];
+          if (skipSummary && dataRow.some((cell, ci) => ci < c && SUMMARY_ROW_LABEL_RE.test(cleanVal(cell ?? "")))) {
+            continue;
           }
+          const val = cleanVal(dataRow[c] ?? "");
+          if (!val || val === headerVal || headerRegex.test(val)) continue;
+          if (skipSummary && SUMMARY_ROW_LABEL_RE.test(val)) continue;
+          if (dedupe) {
+            if (seen.has(val)) continue;
+            seen.add(val);
+          }
+          values.push(val);
         }
+        if (values.length > 0) return values;
       }
     }
   }
-  return "";
+  return values;
+}
+
+/** Finds the first cell value directly beneath a matching column header in any detected table. */
+function findTableValueByHeader(tables: TableResult[], headerRegex: RegExp): string {
+  return findTableValuesByHeader(tables, headerRegex)[0] ?? "";
+}
+
+/** Queries structured tables for all values under a matching column header, falling back to key->right value. */
+function matchTableFieldAll(
+  tables: TableResult[],
+  regex: RegExp,
+  options?: { skipSummaryRows?: boolean; dedupe?: boolean }
+): string[] {
+  if (!tables.length) return [];
+  const below = findTableValuesByHeader(tables, regex, options);
+  if (below.length > 0) return below;
+  const right = findTableValueRight(tables, regex);
+  return right ? [right] : [];
+}
+
+/** Normalizes a single or multi-row field value array while preserving exact single-row behavior. */
+function normalizeMultiFieldValues(
+  fieldKey: string,
+  values: string[],
+  context?: { district?: string },
+  englishJoiner = ", "
+) {
+  if (values.length <= 1) {
+    return normalizeFieldValue(fieldKey, values[0] ?? "", context).patch;
+  }
+  const normalized = values.map((v) => normalizeFieldValue(fieldKey, v, context).patch);
+  return {
+    nepali: normalized.map((n) => n.nepali).filter(Boolean).join(", "),
+    english: normalized.map((n) => n.english).filter(Boolean).join(englishJoiner),
+    snapped: normalized.some((n) => n.snapped),
+    badge: normalized.find((n) => n.badge)?.badge,
+  };
 }
 
 /** Finds a cell value to the right of a matching label cell in a key-value table row. */
@@ -693,28 +751,46 @@ export function parseDocument(
       matchVal(sorted, munRe),
       sorted
     );
+    const wardTableVals = matchTableFieldAll(tables, /[बव]डा\s*नं?\.?\s*[:：\-]?/, {
+      skipSummaryRows: true,
+      dedupe: true,
+    });
     const wardMatch = tableOrLine(
-      matchTableField(tables, /[बव]डा\s*नं?\.?\s*[:：\-]?/),
+      wardTableVals.join(", "),
       matchVal(sorted, /[बव]डा\s*नं?\.?\s*[:：\-]?/),
       sorted
     );
+    const sheetTableVals = matchTableFieldAll(tables, /(?:नक्सा\s*)?सिट\s*नं?\.?\s*[:：\-]?/, {
+      skipSummaryRows: true,
+      dedupe: true,
+    });
     const sheetMatch = tableOrLine(
-      matchTableField(tables, /(?:नक्सा\s*)?सिट\s*नं?\.?\s*[:：\-]?/),
+      sheetTableVals.join(", "),
       matchVal(sorted, /(?:नक्सा\s*)?सिट\s*नं?\.?\s*[:：\-]?/),
       sorted
     );
+    const kittaTableVals = matchTableFieldAll(tables, /कित्ता\s*नं?\.?\s*[:：\-]?/, {
+      skipSummaryRows: true,
+    });
     const kittaMatch = tableOrLine(
-      matchTableField(tables, /कित्ता\s*नं?\.?\s*[:：\-]?/),
+      kittaTableVals.join(", "),
       matchVal(sorted, /कित्ता\s*नं?\.?\s*[:：\-]?/),
       sorted
     );
+    const areaTableVals = matchTableFieldAll(tables, /क्षेत्रफल\s*[:：\-]?/, {
+      skipSummaryRows: true,
+    });
     const areaMatch = tableOrLine(
-      matchTableField(tables, /क्षेत्रफल\s*[:：\-]?/),
+      areaTableVals.join(", "),
       matchVal(sorted, /क्षेत्रफल\s*[:：\-]?/),
       sorted
     );
+    const gradeTableVals = matchTableFieldAll(tables, /(?:जग्गाको\s*)?किसिम\s*[:：\-]?/, {
+      skipSummaryRows: true,
+      dedupe: true,
+    });
     const gradeMatch = tableOrLine(
-      matchTableField(tables, /(?:जग्गाको\s*)?किसिम\s*[:：\-]?/),
+      gradeTableVals.join(", "),
       matchVal(sorted, /किसिम\s*[:：\-]?/),
       sorted
     );
@@ -733,11 +809,16 @@ export function parseDocument(
     const fatherNorm = normalizeFieldValue("fatherName", rawFather).patch;
     const distNorm = normalizeFieldValue("district", rawDist).patch;
     const munNorm = normalizeFieldValue("municipality", rawMun, { district: distNorm.english }).patch;
-    const wardNorm = normalizeFieldValue("wardNo", rawWard).patch;
-    const sheetNorm = normalizeFieldValue("sheetNo", rawSheet).patch;
-    const kittaNorm = normalizeFieldValue("kittaNo", rawKitta).patch;
-    const areaNorm = normalizeFieldValue("area", rawArea, { district: distNorm.english || rawDist }).patch;
-    const gradeNorm = normalizeFieldValue("landType", rawGrade).patch;
+    const wardNorm = normalizeMultiFieldValues("wardNo", wardTableVals.length > 1 ? wardTableVals : [rawWard]);
+    const sheetNorm = normalizeMultiFieldValues("sheetNo", sheetTableVals.length > 1 ? sheetTableVals : [rawSheet]);
+    const kittaNorm = normalizeMultiFieldValues("kittaNo", kittaTableVals.length > 1 ? kittaTableVals : [rawKitta]);
+    const areaNorm = normalizeMultiFieldValues(
+      "area",
+      areaTableVals.length > 1 ? areaTableVals : [rawArea],
+      { district: distNorm.english || rawDist },
+      "; "
+    );
+    const gradeNorm = normalizeMultiFieldValues("landType", gradeTableVals.length > 1 ? gradeTableVals : [rawGrade]);
     const officeSource = distNorm.nepali ? `मालपोत कार्यालय, ${distNorm.nepali}` : "";
     const officeNorm = normalizeFieldValue("office", officeSource, { district: distNorm.english }).patch;
 
@@ -759,8 +840,12 @@ export function parseDocument(
       matchVal(sorted, /रसिद\s*नं?\.?\s*[:：\-]?/),
       sorted
     );
+    const fyTableVals = matchTableFieldAll(tables, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/, {
+      skipSummaryRows: true,
+      dedupe: true,
+    });
     const fyMatch = tableOrLine(
-      matchTableField(tables, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/),
+      fyTableVals.join(", "),
       matchVal(sorted, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/),
       sorted
     );
@@ -796,8 +881,12 @@ export function parseDocument(
       ),
       sorted
     );
+    const kittaTableVals = matchTableFieldAll(tables, /कित्ता\s*नं?\.?\s*[:：\-]?/, {
+      skipSummaryRows: true,
+      dedupe: true,
+    });
     const kittaMatch = tableOrLine(
-      matchTableField(tables, /कित्ता\s*नं?\.?\s*[:：\-]?/),
+      kittaTableVals.join(", "),
       matchVal(sorted, /कित्ता\s*नं?\.?\s*[:：\-]?/),
       sorted
     );
@@ -884,7 +973,13 @@ export function parseDocument(
     );
     const rawPan = (neDigitsToAscii(panCand.value).match(/\d{9}/) ? panCand.value.match(/[०-९0-9]{9}/)?.[0] || panCand.value : extractCode(panCand.value));
 
-    const tableFy = extractFy(matchTableField(tables, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/));
+    const tableFyVals = matchTableFieldAll(tables, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/, {
+      skipSummaryRows: true,
+      dedupe: true,
+    })
+      .map((v) => extractFy(v))
+      .filter(Boolean);
+    const tableFy = tableFyVals.join(", ");
     const fyLineObj = sorted.find((l) => /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?\s*[०-९0-9]{4}/.test(l.text)) ?? null;
     const fyFallback = matchVal(sorted, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/);
     const rawFy =
@@ -892,8 +987,8 @@ export function parseDocument(
       (fyLineObj
         ? extractFy(fyLineObj.text.slice(fyLineObj.text.search(/(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)/)))
         : extractFy(fyFallback.value));
-    const fyLine = tableFy
-      ? sorted.find((l) => l.text.includes(tableFy)) ?? fyLineObj ?? fyFallback.line
+    const fyLine = tableFyVals[0]
+      ? sorted.find((l) => l.text.includes(tableFyVals[0])) ?? fyLineObj ?? fyFallback.line
       : fyLineObj ?? fyFallback.line;
 
     // Issuing Office: Inland Revenue Office / Taxpayer Service Office / Municipality
@@ -939,13 +1034,19 @@ export function parseDocument(
     }
 
     // Bottom income / tax table cells: query structured tables FIRST, then fall back to flat LineResult heuristics
-    let rawIncome = findTableValueByHeader(tables, /पारिश्रमिक\s*आय|करयोग्य\s*आय|कुल\s*आय/);
-    let rawTaxPaid = findTableValueByHeader(tables, /दाखिला.*आयकर|आयकर\s*रु|जम्मा\s*कर/);
-    let incomeSourceLine: LineResult | null = rawIncome
-      ? sorted.find((l) => l.text.trim() === rawIncome) ?? null
+    const incomeTableVals = findTableValuesByHeader(tables, /पारिश्रमिक\s*आय|करयोग्य\s*आय|कुल\s*आय/, {
+      skipSummaryRows: true,
+    });
+    const taxPaidTableVals = findTableValuesByHeader(tables, /दाखिला.*आयकर|आयकर\s*रु|जम्मा\s*कर/, {
+      skipSummaryRows: true,
+    });
+    let rawIncome = incomeTableVals.join(", ");
+    let rawTaxPaid = taxPaidTableVals.join(", ");
+    let incomeSourceLine: LineResult | null = incomeTableVals[0]
+      ? sorted.find((l) => l.text.trim() === incomeTableVals[0]) ?? null
       : null;
-    let taxPaidSourceLine: LineResult | null = rawTaxPaid
-      ? sorted.find((l) => l.text.trim() === rawTaxPaid) ?? null
+    let taxPaidSourceLine: LineResult | null = taxPaidTableVals[0]
+      ? sorted.find((l) => l.text.trim() === taxPaidTableVals[0]) ?? null
       : null;
     if (!rawIncome || !rawTaxPaid) {
       const incomeHdr = sorted.find((l) => /पारिश्रमिक\s*आय|करयोग्य\s*आय/.test(l.text));
@@ -971,9 +1072,9 @@ export function parseDocument(
     const dispatchNorm = normalizeFieldValue("dispatchNo", rawDispatch).patch;
     const dateNorm = normalizeFieldValue("issueDate", rawDate).patch;
     const panNorm = normalizeFieldValue("panNo", rawPan).patch;
-    const fyNorm = normalizeFieldValue("fiscalYear", rawFy).patch;
-    const incomeNorm = normalizeFieldValue("taxableIncome", rawIncome).patch;
-    const taxPaidNorm = normalizeFieldValue("taxPaid", rawTaxPaid).patch;
+    const fyNorm = normalizeMultiFieldValues("fiscalYear", tableFyVals.length > 1 ? tableFyVals : [rawFy]);
+    const incomeNorm = normalizeMultiFieldValues("taxableIncome", incomeTableVals.length > 1 ? incomeTableVals : [rawIncome]);
+    const taxPaidNorm = normalizeMultiFieldValues("taxPaid", taxPaidTableVals.length > 1 ? taxPaidTableVals : [rawTaxPaid]);
 
     fields = [
       { key: "refNo", label: "Reference / Cert. No.", labelNe: "च.नं. / नं.", nepali: refNorm.nepali, english: refNorm.english, ...provenanceFrom(refLine, rawRef), group: "office" },

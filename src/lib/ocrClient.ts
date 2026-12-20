@@ -21,7 +21,8 @@ export interface RunCallbacks {
     plainText: string,
     totalMs: number,
     cached: boolean,
-    droppedLines: LineResult[]
+    droppedLines: LineResult[],
+    proseText?: string
   ) => void;
   onError: (message: string) => void;
 }
@@ -82,7 +83,15 @@ export class OcrClient {
           this.cacheListeners.forEach((fn) => fn(this.cachedState));
           const cb = this.activeCallbacks;
           this.activeCallbacks = null;
-          cb.onDone(msg.lines, msg.tables ?? [], msg.plainText ?? "", msg.totalMs, msg.cached, msg.droppedLines ?? []);
+          cb.onDone(
+            msg.lines,
+            msg.tables ?? [],
+            msg.plainText ?? "",
+            msg.totalMs,
+            msg.cached,
+            msg.droppedLines ?? [],
+            msg.proseText
+          );
         } else if (msg.type === "error") {
           const cb = this.activeCallbacks;
           this.activeCallbacks = null;

@@ -772,3 +772,183 @@ export function toMarkdownTable(grid: string[][]): string {
   const body = norm.slice(1).map((r) => `| ${r.join(" | ")} |`);
   return [header, sep, ...body].join("\n");
 }
+
+export type TableCellResult = {
+  row: number;
+  col: number;
+  rowSpan: number;
+  colSpan: number;
+  text: string;
+  english?: string;
+  englishOverridden?: boolean;
+};
+
+export type TableResult = {
+  box: Box;
+  rows: number;
+  cols: number;
+  grid: string[][];
+  englishGrid?: string[][];
+  cells: TableCellResult[];
+  markdown: string;
+  englishMarkdown?: string;
+};
+
+/** Returns structured table cells, synthesizing 1x1 cells from grid when cells is empty. */
+export function ensureTableCells(table: TableResult): TableCellResult[] {
+  if (table.cells && table.cells.length > 0) {
+    return table.cells.map((c) => ({
+      row: c.row,
+      col: c.col,
+      rowSpan: Math.max(1, c.rowSpan || 1),
+      colSpan: Math.max(1, c.colSpan || 1),
+      text: c.text ?? "",
+      ...(c.english !== undefined ? { english: c.english } : {}),
+      ...(c.englishOverridden ? { englishOverridden: true } : {}),
+    }));
+  }
+  const rows = Math.max(table.rows || 0, table.grid.length);
+  const cols = Math.max(
+    table.cols || 0,
+    table.grid.reduce((m, r) => Math.max(m, r.length), 0)
+  );
+  const synthesized: TableCellResult[] = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const english = table.englishGrid?.[r]?.[c];
+      synthesized.push({
+        row: r,
+        col: c,
+        rowSpan: 1,
+        colSpan: 1,
+        text: table.grid[r]?.[c] ?? "",
+        ...(english !== undefined ? { english } : {}),
+      });
+    }
+  }
+  return synthesized;
+}
+
+/** Rebuilds derived Nepali and English grids and Markdown tables from structured cells while preserving spans. */
+export function rebuildTableDerived(table: TableResult): TableResult {
+  const cells = ensureTableCells(table);
+  const rows = Math.max(
+    table.rows || 0,
+    table.grid.length,
+    cells.reduce((m, c) => Math.max(m, c.row + Math.max(1, c.rowSpan || 1)), 0)
+  );
+  const cols = Math.max(
+    table.cols || 0,
+    table.grid.reduce((m, r) => Math.max(m, r.length), 0),
+    cells.reduce((m, c) => Math.max(m, c.col + Math.max(1, c.colSpan || 1)), 0)
+  );
+
+  const grid: string[][] = Array.from({ length: rows }, () => Array(cols).fill(""));
+  const hasEnglish =
+    cells.some((c) => c.english !== undefined) ||
+    Boolean(table.englishGrid && table.englishGrid.length > 0);
+  const englishGrid: string[][] | undefined = hasEnglish
+    ? Array.from({ length: rows }, () => Array(cols).fill(""))
+    : undefined;
+
+  for (const cell of cells) {
+    if (cell.row >= 0 && cell.row < rows && cell.col >= 0 && cell.col < cols) {
+      grid[cell.row][cell.col] = cell.text;
+      if (englishGrid) {
+        englishGrid[cell.row][cell.col] = cell.english ?? "";
+      }
+    }
+  }
+
+  const markdown = toMarkdownTable(grid);
+  const englishMarkdown = englishGrid ? toMarkdownTable(englishGrid) : undefined;
+
+  return {
+    ...table,
+    rows,
+    cols,
+    cells,
+    grid,
+    markdown,
+    ...(englishGrid ? { englishGrid } : {}),
+    ...(englishMarkdown !== undefined ? { englishMarkdown } : {}),
+  };
+}
+
+/** Updates a single table cell by (row, col) and regenerates derived grids and Markdown while preserving spans. */
+export function updateTableCell(
+  table: TableResult,
+  row: number,
+  col: number,
+  patch: { text?: string; english?: string; englishOverridden?: boolean }
+): TableResult {
+  const baseCells = ensureTableCells(table);
+  let matched = false;
+  const nextCells = baseCells.map((cell) => {
+    if (cell.row !== row || cell.col !== col) return cell;
+    matched = true;
+    const next: TableCellResult = {
+      ...cell,
+      ...(patch.text !== undefined ? { text: patch.text } : {}),
+      ...(patch.english !== undefined ? { english: patch.english } : {}),
+    };
+    if (patch.englishOverridden !== undefined) {
+      if (patch.englishOverridden) {
+        next.englishOverridden = true;
+      } else {
+        delete next.englishOverridden;
+      }
+    } else if (patch.english !== undefined && patch.text === undefined) {
+      next.englishOverridden = true;
+    } else if (patch.text !== undefined) {
+      delete next.englishOverridden;
+    }
+    return next;
+  });
+
+  if (!matched && row >= 0 && col >= 0) {
+    nextCells.push({
+      row,
+      col,
+      rowSpan: 1,
+      colSpan: 1,
+      text: patch.text ?? "",
+      ...(patch.english !== undefined ? { english: patch.english } : {}),
+      ...(patch.englishOverridden || (patch.english !== undefined && patch.text === undefined)
+        ? { englishOverridden: true }
+        : {}),
+    });
+  }
+
+  return rebuildTableDerived({ ...table, cells: nextCells });
+}
+
+const GFM_TABLE_SEP_LINE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
+const GFM_TABLE_ROW_LINE = /^\s*\|.*\|\s*$/;
+
+/** Removes GitHub-Flavored Markdown table blocks from prose text so tables are never duplicated or sent as raw pipes. */
+export function stripMarkdownTables(text: string): string {
+  if (!text || !text.includes("|")) return text;
+  const lines = text.split("\n");
+  const keep = new Array<boolean>(lines.length).fill(true);
+
+  for (let i = 0; i < lines.length; i++) {
+    if (!GFM_TABLE_SEP_LINE.test(lines[i])) continue;
+    keep[i] = false;
+    if (i > 0 && GFM_TABLE_ROW_LINE.test(lines[i - 1])) {
+      keep[i - 1] = false;
+    }
+    let j = i + 1;
+    while (j < lines.length && GFM_TABLE_ROW_LINE.test(lines[j])) {
+      keep[j] = false;
+      j++;
+    }
+    i = j - 1;
+  }
+
+  return lines
+    .filter((_, idx) => keep[idx])
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
