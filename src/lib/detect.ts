@@ -747,28 +747,70 @@ export function dbInputSize(w: number, h: number) {
   return { nh: Math.max(32, Math.round((h * s) / 32) * 32), nw: Math.max(32, Math.round((w * s) / 32) * 32) };
 }
 
-function mergeBoxes(input: Box[]): Box[] {
-  const bx = input.map((b) => [...b] as Box);
+export function mergeBoxes(input: Box[]): Box[] {
+  if (input.length <= 1) return input.map((b) => [...b] as Box);
+  let active: Box[] = input.map((b) => [...b] as Box);
   let changed = true;
   while (changed) {
     changed = false;
-    outer: for (let i = 0; i < bx.length; i++) {
-      for (let j = i + 1; j < bx.length; j++) {
-        const a = bx[i], b = bx[j];
-        const oy = Math.min(a[1] + a[3], b[1] + b[3]) - Math.max(a[1], b[1]);
-        const gap = Math.max(a[0], b[0]) - Math.min(a[0] + a[2], b[0] + b[2]);
-        if (oy > 0.6 * Math.min(a[3], b[3]) && gap < 0.9 * Math.max(a[3], b[3]) && Math.min(a[3], b[3]) > 0.55 * Math.max(a[3], b[3])) {
-          const x0 = Math.min(a[0], b[0]), y0 = Math.min(a[1], b[1]);
-          const x1 = Math.max(a[0] + a[2], b[0] + b[2]), y1 = Math.max(a[1] + a[3], b[1] + b[3]);
-          bx[i] = [x0, y0, x1 - x0, y1 - y0];
-          bx.splice(j, 1);
-          changed = true;
-          break outer;
+    active.sort((a, b) => a[1] - b[1] || a[0] - b[0]);
+    const n = active.length;
+    const merged = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      if (merged[i]) continue;
+      const a = active[i];
+      let expanded = true;
+      while (expanded) {
+        expanded = false;
+        let aBottom = a[1] + a[3];
+        let hadUnmerged = false;
+        for (let j = i + 1; j < n; j++) {
+          if (merged[j]) continue;
+          const b = active[j];
+          if (b[1] >= aBottom) break;
+          const minH = a[3] < b[3] ? a[3] : b[3];
+          const maxH = a[3] > b[3] ? a[3] : b[3];
+          if (minH <= 0.55 * maxH) {
+            hadUnmerged = true;
+            continue;
+          }
+          const bBottom = b[1] + b[3];
+          const oy = (aBottom < bBottom ? aBottom : bBottom) - (a[1] > b[1] ? a[1] : b[1]);
+          if (oy <= 0.6 * minH) {
+            hadUnmerged = true;
+            continue;
+          }
+          const aRight = a[0] + a[2];
+          const bRight = b[0] + b[2];
+          const gap = (a[0] > b[0] ? a[0] : b[0]) - (aRight < bRight ? aRight : bRight);
+          if (gap < 0.9 * maxH) {
+            const x0 = a[0] < b[0] ? a[0] : b[0];
+            const y0 = a[1] < b[1] ? a[1] : b[1];
+            const x1 = aRight > bRight ? aRight : bRight;
+            const y1 = aBottom > bBottom ? aBottom : bBottom;
+            a[0] = x0;
+            a[1] = y0;
+            a[2] = x1 - x0;
+            a[3] = y1 - y0;
+            aBottom = y1;
+            merged[j] = 1;
+            changed = true;
+            if (hadUnmerged) expanded = true;
+          } else {
+            hadUnmerged = true;
+          }
         }
       }
     }
+    if (changed) {
+      const next: Box[] = [];
+      for (let i = 0; i < n; i++) {
+        if (!merged[i]) next.push(active[i]);
+      }
+      active = next;
+    }
   }
-  return bx;
+  return active;
 }
 
 /** Splits vertically merged handwritten line boxes at the deepest horizontal ink valley. */
@@ -811,33 +853,69 @@ export function splitTallBoxes(boxes: Box[], flGray: ArrayLike<number>, W: numbe
 
 /** Groups detector boxes into handwritten text rows without jumping across page gutters. */
 export function mergeRows(boxes: Box[], gapH = 2.2, ov = 0.4, dcy = 0.6, maxHeightRatio = 1.8): Box[] {
-  const rows: Box[][] = [];
+  const rows: {
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
+    lastX1: number;
+    lastY: number;
+    lastH: number;
+    lastCy: number;
+  }[] = [];
   for (const b of [...boxes].sort((a, c) => a[0] - c[0])) {
-    let placed = false;
-    const sorted = [...rows].sort((r1, r2) => {
-      const l1 = r1[r1.length - 1], l2 = r2[r2.length - 1];
-      return Math.abs((l1[1] + l1[3] / 2) - (b[1] + b[3] / 2)) - Math.abs((l2[1] + l2[3] / 2) - (b[1] + b[3] / 2));
-    });
-    for (const r of sorted) {
-      const l = r[r.length - 1];
-      const minH = Math.min(l[3], b[3]);
-      const maxH = Math.max(l[3], b[3]);
-      const oy = Math.min(l[1] + l[3], b[1] + b[3]) - Math.max(l[1], b[1]);
-      const same =
+    const bx = b[0],
+      by = b[1],
+      bw = b[2],
+      bh = b[3];
+    const bRight = bx + bw;
+    const bBottom = by + bh;
+    const bCy = by + bh / 2;
+    let bestIdx = -1;
+    let bestDist = Infinity;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const dist = Math.abs(r.lastCy - bCy);
+      if (dist >= bestDist) continue;
+      const minH = r.lastH < bh ? r.lastH : bh;
+      const maxH = r.lastH > bh ? r.lastH : bh;
+      const rBottom = r.lastY + r.lastH;
+      const oy = (rBottom < bBottom ? rBottom : bBottom) - (r.lastY > by ? r.lastY : by);
+      if (
         minH > 0 &&
         maxH / minH <= maxHeightRatio &&
         oy > ov * minH &&
-        Math.abs((l[1] + l[3] / 2) - (b[1] + b[3] / 2)) < dcy * maxH &&
-        b[0] - (l[0] + l[2]) < gapH * maxH;
-      if (same) { r.push([...b] as Box); placed = true; break; }
+        dist < dcy * maxH &&
+        bx - r.lastX1 < gapH * maxH
+      ) {
+        bestDist = dist;
+        bestIdx = i;
+      }
     }
-    if (!placed) rows.push([[...b] as Box]);
+    if (bestIdx >= 0) {
+      const r = rows[bestIdx];
+      if (bx < r.x0) r.x0 = bx;
+      if (by < r.y0) r.y0 = by;
+      if (bRight > r.x1) r.x1 = bRight;
+      if (bBottom > r.y1) r.y1 = bBottom;
+      r.lastX1 = bRight;
+      r.lastY = by;
+      r.lastH = bh;
+      r.lastCy = bCy;
+    } else {
+      rows.push({
+        x0: bx,
+        y0: by,
+        x1: bRight,
+        y1: bBottom,
+        lastX1: bRight,
+        lastY: by,
+        lastH: bh,
+        lastCy: bCy,
+      });
+    }
   }
-  const out: Box[] = rows.map((r) => {
-    const x0 = Math.min(...r.map((b) => b[0])), y0 = Math.min(...r.map((b) => b[1]));
-    const x1 = Math.max(...r.map((b) => b[0] + b[2])), y1 = Math.max(...r.map((b) => b[1] + b[3]));
-    return [x0, y0, x1 - x0, y1 - y0];
-  });
+  const out: Box[] = rows.map((r) => [r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0]);
   out.sort((a, b) => a[1] + a[3] / 2 - (b[1] + b[3] / 2));
   return out;
 }
