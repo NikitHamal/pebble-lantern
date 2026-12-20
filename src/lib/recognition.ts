@@ -109,6 +109,7 @@ export function shouldRetryPadded(text: string, conf: number, prePadded: boolean
 }
 
 export function makeGroups(chars: string): Groups {
+  const vocabulary = Array.from(chars);
   const g: Groups = {
     lat: new Set(),
     adig: new Set(),
@@ -117,10 +118,10 @@ export function makeGroups(chars: string): Groups {
     matra: new Set(),
     indep: new Set(),
     top: new Set(),
-    halanta: chars.indexOf("\u094d") + 1,
-    space: chars.indexOf(" ") + 1,
+    halanta: vocabulary.indexOf("\u094d") + 1,
+    space: vocabulary.indexOf(" ") + 1,
   };
-  [...chars].forEach((c, i) => {
+  vocabulary.forEach((c, i) => {
     const o = c.codePointAt(0)!;
     if (o >= 48 && o <= 57) g.adig.add(i + 1);
     else if (o >= 0x966 && o <= 0x96f) g.ddig.add(i + 1);
@@ -317,22 +318,27 @@ export function decodeAndSummarize(
     text = "",
     conf = 0,
     n = 0,
+    nonBlank = 0,
     logp = 0;
   for (let t = 0; t < T; t++) {
     const best = ids[t];
     const base = t * K;
     logp += d[base + best] - logNorm[t];
-    if (best !== prev && best !== 0) {
-      text += vocabulary[best - 1] ?? "";
-      conf += P[base + best];
-      n++;
+    if (best !== 0) {
+      nonBlank++;
+      if (best !== prev) {
+        text += vocabulary[best - 1] ?? "";
+        conf += P[base + best];
+        n++;
+      }
     }
     prev = best;
   }
-  return { text, conf: n ? conf / n : 0, score: logp / Math.max(1, T) };
+  return { text, conf: n ? conf / n : 0, score: nonBlank ? logp / nonBlank : -Infinity };
 }
 
-/** Score the selected CTC path using true average selected-token log-probability. */
+/** Score the selected CTC path using true selected-token log-probability normalized by
+ *  non-blank emission steps so blank-heavy padded crops do not win retry comparisons unfairly. */
 export function summarizePath(
   data: Float32Array,
   steps: number,
@@ -345,6 +351,7 @@ export function summarizePath(
     text = "",
     conf = 0,
     n = 0,
+    nonBlank = 0,
     logp = 0;
   for (let t = 0; t < steps; t++) {
     let bv = -Infinity,
@@ -357,14 +364,31 @@ export function summarizePath(
     const best = ids[t];
     const lp = data[t * classes + best] - bv - Math.log(z);
     logp += lp;
-    if (best !== prev && best !== 0) {
-      text += vocabulary[best - 1] ?? "";
-      conf += Math.exp(lp);
-      n++;
+    if (best !== 0) {
+      nonBlank++;
+      if (best !== prev) {
+        text += vocabulary[best - 1] ?? "";
+        conf += Math.exp(lp);
+        n++;
+      }
     }
     prev = best;
   }
-  return { text, conf: n ? conf / n : 0, score: logp / Math.max(1, steps) };
+  return { text, conf: n ? conf / n : 0, score: nonBlank ? logp / nonBlank : -Infinity };
+}
+
+/** Choose between the initial crop result and a padded TTA retry result.
+ *  Always keeps the original result when the retry text is empty, and accepts the retry
+ *  when it is non-empty and either the original text is empty or the retry score is higher. */
+export function selectRetryResult<T extends { text: string; score: number; ms: number }>(
+  primary: T,
+  retry: T
+): T {
+  const totalMs = primary.ms + retry.ms;
+  if (retry.text.trim() && (!primary.text.trim() || retry.score > primary.score)) {
+    return { ...retry, ms: totalMs };
+  }
+  return { ...primary, ms: totalMs };
 }
 
 /** Keep all valid non-empty detected lines (preserving short ward numbers, sex codes, and handwritten names).
