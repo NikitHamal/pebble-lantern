@@ -1234,7 +1234,7 @@ export interface ParsedAdDate {
   day: number;
 }
 
-const BS_UNAMBIGUOUS_YEAR_MIN = 2036;
+export const BS_UNAMBIGUOUS_YEAR_MIN = 2036;
 const EXPLICIT_AD_MARKER = /(?<![A-Za-z])(?:A\.?\s*D\.?|C\.?\s*E\.?)(?![A-Za-z])|ई\.?\s*सं\.?/i;
 const EXPLICIT_BS_MARKER =
   /(?<![A-Za-z])B\.?\s*S\.?(?![A-Za-z])|वि\.?\s*सं\.?|बि\.?\s*सं\.?|साल|महिना|गते|बैशाख|वैशाख|जेठ|जेष्ठ|असार|आषाढ|साउन|श्रावण|भदौ|भाद्र|असोज|आश्विन|कार्तिक|कात्तिक|मंसिर|मङ्सिर|पुष|पुस|पौष|माघ|फागुन|फाल्गुन|चैत|चैत्र|\b(?:baisakh|baishakh|jestha|jeth|ashadh|asar|shrawan|saun|bhadra|bhadau|ashwin|asoj|kartik|mangsir|poush|push|magh|falgun|fagun|chaitra|chait)\b/i;
@@ -1277,44 +1277,68 @@ export function parseBsDate(bsInput: string): ParsedBsDate | null {
     bm = parseInt(m[2], 10);
     bd = parseInt(m[3], 10);
   } else {
-    // Pattern 2: Handwritten Nepali format ("साल २०५६ महिना साउन गते ०५", "साल २०५६ महिना ०४ गते ०५", or "२०५६ साउन ०५")
-    const ym = asciiRaw.match(/(19\d{2}|20\d{2}|2100)/);
-    if (ym) {
-      by = parseInt(ym[1], 10);
-      let rest = asciiRaw.replace(ym[1], " ");
-      const low = asciiRaw.toLowerCase();
+    // Pattern 1b: Bounded numeric DD-MM-YYYY / DD/MM/YYYY / DD.MM.YYYY
+    const dmy = asciiRaw.match(
+      /(?<!\d)(?<!\d\s*[/\-]\s*)(?<!\d\.)(\d{1,2})\s*[/\-.,:]\s*(\d{1,2})\s*[/\-.,:]\s*(19\d{2}|20\d{2}|2100)(?!\d)(?!\s*[/\-]\s*\d)(?!\.\d)/
+    );
+    if (dmy) {
+      bd = parseInt(dmy[1], 10);
+      bm = parseInt(dmy[2], 10);
+      by = parseInt(dmy[3], 10);
+    } else {
+      // Pattern 2: Handwritten Nepali format ("साल २०५६ महिना साउन गते ०५", "साल २०५६ महिना ०४ गते ०५", or "२०५६ साउन ०५")
+      const ym = asciiRaw.match(/(19\d{2}|20\d{2}|2100)/);
+      if (ym) {
+        by = parseInt(ym[1], 10);
+        const yearStart = ym.index ?? 0;
+        const yearEnd = yearStart + ym[0].length;
+        let rest =
+          asciiRaw.slice(0, yearStart) +
+          " ".repeat(ym[0].length) +
+          asciiRaw.slice(yearEnd);
+        let daySearchStart = yearEnd;
+        const low = asciiRaw.toLowerCase();
 
-      // Try named Nepali/English month first
-      for (const [k, v] of Object.entries(NE_MONTH_MAP)) {
-        if (low.includes(k)) {
-          bm = v;
-          break;
+        // Try named Nepali/English month first
+        for (const [k, v] of Object.entries(NE_MONTH_MAP)) {
+          let monthIdx = low.indexOf(k, yearEnd);
+          if (monthIdx === -1) monthIdx = low.indexOf(k);
+          if (monthIdx !== -1) {
+            bm = v;
+            daySearchStart = monthIdx + k.length;
+            break;
+          }
         }
-      }
 
-      // Try labeled numeric month ("महिना ०४" / "महिना: 4")
-      if (!bm) {
-        const mm = rest.match(/महिना\s*[:：\-]?\s*(0?[1-9]|1[0-2])\b/);
-        if (mm) {
-          bm = parseInt(mm[1], 10);
-          rest = rest.replace(mm[0], " ");
+        // Try labeled numeric month ("महिना ०४" / "महिना: 4")
+        if (!bm) {
+          const mm = rest.match(/महिना\s*[:：\-]?\s*(0?[1-9]|1[0-2])\b/);
+          if (mm) {
+            bm = parseInt(mm[1], 10);
+            const mmStart = mm.index ?? 0;
+            const mmEnd = mmStart + mm[0].length;
+            daySearchStart = mmEnd;
+            rest = rest.slice(0, mmStart) + " ".repeat(mm[0].length) + rest.slice(mmEnd);
+          }
         }
-      }
 
-      // Try labeled day ("गते ०५" / "गते: 5")
-      const gateMatch = rest.match(/गते\s*[:：\-]?\s*(0?[1-9]|[12]\d|3[0-2])\b/);
-      if (gateMatch) {
-        bd = parseInt(gateMatch[1], 10);
-      } else if (bm) {
-        // Remaining standalone day token (supports zero-padded 01-09 through 32)
-        const dm = rest.match(/\b(0?[1-9]|[12]\d|3[0-2])\b/);
-        if (dm) bd = parseInt(dm[1], 10);
-      } else {
-        // Space-separated numeric "YYYY MM DD" fallback
-        const spaceYmd = asciiRaw.match(/(19\d{2}|20\d{2}|2100)\s+(0?[1-9]|1[0-2])\s+(0?[1-9]|[12]\d|3[0-2])\b/);
-        if (spaceYmd) {
-          bm = parseInt(spaceYmd[2], 10);
-          bd = parseInt(spaceYmd[3], 10);
+        // Try labeled day ("गते ०५" / "गते: 5" or "१५ गते")
+        const gateMatch =
+          rest.match(/गते\s*[:：\-]?\s*(0?[1-9]|[12]\d|3[0-2])\b/) ??
+          rest.match(/\b(0?[1-9]|[12]\d|3[0-2])\s*गते/);
+        if (gateMatch) {
+          bd = parseInt(gateMatch[1], 10);
+        } else if (bm) {
+          // Remaining standalone day token after the matched month/year (supports zero-padded 01-09 through 32)
+          const dm = rest.slice(daySearchStart).match(/\b(0?[1-9]|[12]\d|3[0-2])\b/);
+          if (dm) bd = parseInt(dm[1], 10);
+        } else {
+          // Space-separated numeric "YYYY MM DD" fallback
+          const spaceYmd = asciiRaw.match(/(19\d{2}|20\d{2}|2100)\s+(0?[1-9]|1[0-2])\s+(0?[1-9]|[12]\d|3[0-2])\b/);
+          if (spaceYmd) {
+            bm = parseInt(spaceYmd[2], 10);
+            bd = parseInt(spaceYmd[3], 10);
+          }
         }
       }
     }

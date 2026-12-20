@@ -97,6 +97,42 @@ describe("BS-to-AD exact Panchanga date conversion", () => {
     expect(/[\u0900-\u097F]/.test(formatted)).toBe(false);
   });
 
+  it("parses bounded DD-MM-YYYY B.S. dates without matching hyphenated citizenship IDs", () => {
+    expect(parseBsDate("१२-०४-२०५६")).toEqual({
+      year: 2056,
+      month: 4,
+      monthName: "Shrawan",
+      day: 12,
+      iso: "2056-04-12",
+      formatted: "2056-04-12 B.S.",
+    });
+    expect(bsToAd("१२-०४-२०५६")).toBe("July 28, 1999 A.D.");
+    expect(bsToAd("12/04/2056")).toBe("July 28, 1999 A.D.");
+    expect(bsToAd("12.04.2056")).toBe("July 28, 1999 A.D.");
+    expect(bsToAd("मिति: १२-०४-२०५६")).toBe("July 28, 1999 A.D.");
+
+    // Multi-segment hyphenated citizenship IDs must not match as DD-MM-YYYY dates
+    expect(parseBsDate("12-01-75-01234")).toBeNull();
+    expect(parseBsDate("12-01-75-2056")).toBeNull();
+    expect(parseBsDate("01-04-2056-12")).toBeNull();
+  });
+
+  it("parses '<day> गते' prose dates and restricts standalone day fallback after month/year", () => {
+    expect(parseBsDate("वडा नं. ५, मिति २०८१ साल भाद्र १५ गते")).toEqual({
+      year: 2081,
+      month: 5,
+      monthName: "Bhadra",
+      day: 15,
+      iso: "2081-05-15",
+      formatted: "2081-05-15 B.S.",
+    });
+    expect(bsToAd("वडा नं. ५, मिति २०८१ साल भाद्र १५ गते")).toBe("August 31, 2024 A.D.");
+    expect(bsToAd("२०८१ साल भाद्र ०५ गते")).toBe("August 21, 2024 A.D.");
+    // Standalone day fallback ignores earlier numbers before the matched month/year
+    expect(bsToAd("वडा नं. ५, मिति २०८१ साल भाद्र १५")).toBe("August 31, 2024 A.D.");
+    expect(parseBsDate("वडा नं. ५, मिति २०८१ साल भाद्र")).toBeNull();
+  });
+
   it("normalizes A.D. dates across ISO, abbreviated month, and full month formats", () => {
     expect(parseAdDate("January 29, 2001 A.D.")).toEqual({ year: 2001, month: 1, day: 29 });
     expect(parseAdDate("2001-JAN-29 A.D.")).toEqual({ year: 2001, month: 1, day: 29 });
