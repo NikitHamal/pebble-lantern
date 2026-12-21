@@ -147,8 +147,8 @@ function needsAllPagesExportPrep(doc: PacketDoc, providerKey: string): boolean {
   return false;
 }
 
-function buildDocExportPages(doc: PacketDoc): ExportPageData[] {
-  return Object.entries(doc.pages)
+function buildDocExportPages(pages: Record<number, PageCache>): ExportPageData[] {
+  return Object.entries(pages)
     .map(([pageKey, pg]): ExportPageData => ({
       page: Number(pageKey),
       documentType: pg.docType,
@@ -162,8 +162,8 @@ function buildDocExportPages(doc: PacketDoc): ExportPageData[] {
     .sort((a, b) => a.page - b.page);
 }
 
-function buildDocCertificatePages(doc: PacketDoc): CertificatePageInput[] {
-  return Object.entries(doc.pages)
+function buildDocCertificatePages(pages: Record<number, PageCache>): CertificatePageInput[] {
+  return Object.entries(pages)
     .map(([pageKey, pg]): CertificatePageInput => ({
       page: Number(pageKey),
       docType: pg.docType,
@@ -172,6 +172,16 @@ function buildDocCertificatePages(doc: PacketDoc): CertificatePageInput[] {
     }))
     .sort((a, b) => a.page - b.page);
 }
+
+const EMPTY_DATASET_ITEM_COUNTS: DatasetItemCounts = {
+  verified: 0,
+  hard: 0,
+  verifiedFields: 0,
+  verifiedTableCells: 0,
+  ambiguousEdits: 0,
+  droppedLines: 0,
+  reviewLines: 0,
+};
 
 interface PacketDoc {
   id: string;
@@ -1676,9 +1686,13 @@ export default function App() {
     activeDistrictContext,
     entitySignature,
   ]);
-  const activePageFingerprint = activePageCache
-    ? computeTranslationFingerprint(proseTextOut, activePageCache.fields, activeProviderKey)
-    : null;
+  const activePageFingerprint = useMemo(
+    () =>
+      activePageCache
+        ? computeTranslationFingerprint(proseTextOut, activePageCache.fields, activeProviderKey)
+        : null,
+    [activePageCache, proseTextOut, activeProviderKey]
+  );
   const activeTargetRef = useRef<{ docId: string | null; pageNum: number; fingerprint: string | null }>({
     docId: null,
     pageNum: 1,
@@ -1870,17 +1884,18 @@ export default function App() {
     activeProviderKey,
   ]);
 
-  const scannedPageCount = activeDoc ? Object.keys(activeDoc.pages).length : 0;
+  const activeDocPages = activeDoc?.pages;
+  const scannedPageCount = activeDocPages ? Object.keys(activeDocPages).length : 0;
   const isMultiPageDoc = (activeDoc?.pageCount ?? 1) > 1;
   const hasUnscannedPages = Boolean(activeDoc && scannedPageCount < activeDoc.pageCount);
   const hasUntranslatedPages = useMemo(() => {
-    if (!activeDoc) return false;
-    return Object.values(activeDoc.pages).some((pg) => {
+    if (!activeDocPages) return false;
+    return Object.values(activeDocPages).some((pg) => {
       const canonicalProse = extractCanonicalProseText(pg);
       const fingerprint = computeTranslationFingerprint(canonicalProse, pg.fields, activeProviderKey);
       return pg.translationFingerprint !== fingerprint || pg.translatedText === undefined;
     });
-  }, [activeDoc, activeProviderKey]);
+  }, [activeDocPages, activeProviderKey]);
   const effectiveScope: ExportScope = isMultiPageDoc ? exportScope : "current";
   const isBatchScanningActive = Boolean(activeDoc && batchScanningDocId === activeDoc.id);
 
@@ -1899,12 +1914,12 @@ export default function App() {
   }, [tab, exportMod]);
 
   const activeExportPages = useMemo(
-    () => (activeDoc ? buildDocExportPages(activeDoc) : []),
-    [activeDoc]
+    () => (activeDocPages ? buildDocExportPages(activeDocPages) : []),
+    [activeDocPages]
   );
   const activeCertificatePages = useMemo(
-    () => (activeDoc ? buildDocCertificatePages(activeDoc) : []),
-    [activeDoc]
+    () => (activeDocPages ? buildDocCertificatePages(activeDocPages) : []),
+    [activeDocPages]
   );
 
   const computeRawOutput = useCallback(
@@ -1915,7 +1930,7 @@ export default function App() {
       mod: typeof import("./lib/export")
     ): string => {
       if (scope === "all" && doc && doc.pageCount > 1) {
-        const exportPages = buildDocExportPages(doc);
+        const exportPages = buildDocExportPages(doc.pages);
         if (exportPages.length > 0) {
           if (targetTab === "text") {
             return mod.buildMultiPageText(exportPages, textViewMode);
@@ -2109,45 +2124,34 @@ export default function App() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const [datasetItemCounts, setDatasetItemCounts] = useState<DatasetItemCounts>({
-    verified: 0,
-    hard: 0,
-    verifiedFields: 0,
-    verifiedTableCells: 0,
-    ambiguousEdits: 0,
-    droppedLines: 0,
-    reviewLines: 0,
-  });
+  const [datasetItemCounts, setDatasetItemCounts] = useState<DatasetItemCounts>(
+    EMPTY_DATASET_ITEM_COUNTS
+  );
   const datasetCountsModRef = useRef<typeof import("./lib/datasetCounts") | null>(null);
+  const prevPacketPagesRef = useRef<Array<Record<number, PageCache>>>([]);
+  const packetPages = useMemo(() => {
+    const prev = prevPacketPagesRef.current;
+    return prev.length === packet.length && packet.every((doc, i) => doc.pages === prev[i])
+      ? prev
+      : (prevPacketPagesRef.current = packet.map((doc) => doc.pages));
+  }, [packet]);
   useEffect(() => {
-    const pages = packet.flatMap((doc) => Object.values(doc.pages));
-    if (pages.length === 0) {
-      setDatasetItemCounts({
-        verified: 0,
-        hard: 0,
-        verifiedFields: 0,
-        verifiedTableCells: 0,
-        ambiguousEdits: 0,
-        droppedLines: 0,
-        reviewLines: 0,
-      });
-      return;
-    }
-    if (datasetCountsModRef.current) {
-      setDatasetItemCounts(datasetCountsModRef.current.countDatasetExportItems(pages));
-      return;
-    }
+    const pages = packetPages.flatMap((p) => Object.values(p));
+    const apply = (mod: typeof import("./lib/datasetCounts")) => {
+      const next = pages.length ? mod.countDatasetExportItems(pages) : EMPTY_DATASET_ITEM_COUNTS;
+      setDatasetItemCounts((prev) => (mod.areDatasetItemCountsEqual(prev, next) ? prev : next));
+    };
+    if (datasetCountsModRef.current) return apply(datasetCountsModRef.current);
+    if (!pages.length) return;
     let cancelled = false;
     void import("./lib/datasetCounts").then((mod) => {
       datasetCountsModRef.current = mod;
-      if (!cancelled) {
-        setDatasetItemCounts(mod.countDatasetExportItems(pages));
-      }
+      if (!cancelled) apply(mod);
     });
     return () => {
       cancelled = true;
     };
-  }, [packet]);
+  }, [packetPages]);
   const totalExportItems = datasetItemCounts.verified + datasetItemCounts.hard;
 
   const handleExportDataset = async (selection: DatasetExportSelection) => {
@@ -2647,7 +2651,7 @@ export default function App() {
                     activeDoc
                       ? async () => {
                           const readyDoc = await ensureAllPagesReadyForExport(activeDoc.id);
-                          return readyDoc ? buildDocCertificatePages(readyDoc) : null;
+                          return readyDoc ? buildDocCertificatePages(readyDoc.pages) : null;
                         }
                       : undefined
                   }

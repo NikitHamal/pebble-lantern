@@ -1,10 +1,11 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { Check, Copy, Table2 } from "lucide-react";
 import type { TableResult } from "../lib/ocrClient";
 import {
   ensureTableCells,
   getPreferredEnglishTableMarkdown,
   toMarkdownTable,
+  type TableCellResult,
 } from "../lib/table";
 
 export type TableViewMode = "bilingual" | "english" | "nepali";
@@ -26,13 +27,42 @@ const VIEW_MODES: Array<[TableViewMode, string]> = [
   ["nepali", "Nepali"],
 ];
 
-export const TablePreview: React.FC<TablePreviewProps> = ({
+export function groupTableCellsByRow(table: TableResult): Map<number, TableCellResult[]> {
+  const structuredCells = ensureTableCells(table);
+  const byRow = new Map<number, TableCellResult[]>();
+  for (const cell of structuredCells) {
+    let rowCells = byRow.get(cell.row);
+    if (!rowCells) {
+      rowCells = [];
+      byRow.set(cell.row, rowCells);
+    }
+    rowCells.push(cell);
+  }
+  for (const rowCells of byRow.values()) {
+    rowCells.sort((a, b) => a.col - b.col);
+  }
+  return byRow;
+}
+
+export const TablePreview = React.memo(function TablePreview({
   tables,
   compact = false,
   onChangeTableCell,
-}) => {
+}: TablePreviewProps) {
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [viewMode, setViewMode] = useState<TableViewMode>("bilingual");
+  const preparedTables = useMemo(
+    () =>
+      tables.map((tbl) => {
+        const rowCount = Math.max(tbl.rows || 0, tbl.grid.length);
+        return {
+          tbl,
+          rows: Array.from({ length: rowCount }, (_, r) => r),
+          rowsByIndex: groupTableCellsByRow(tbl),
+        };
+      }),
+    [tables]
+  );
 
   if (!tables.length) {
     if (compact) return null;
@@ -61,12 +91,7 @@ export const TablePreview: React.FC<TablePreviewProps> = ({
 
   return (
     <div className={compact ? "space-y-3" : "h-full overflow-y-auto px-3 py-2.5 space-y-3"}>
-      {tables.map((tbl, idx) => {
-        const structuredCells = ensureTableCells(tbl);
-        const rowCount = Math.max(tbl.rows || 0, tbl.grid.length);
-        const rows = Array.from({ length: rowCount }, (_, r) => r);
-
-        return (
+      {preparedTables.map(({ tbl, rows, rowsByIndex }, idx) => (
           <div
             key={idx}
             className="rounded-2xl bg-[#F3EFE8] border border-[#DFD8CC] overflow-hidden"
@@ -118,9 +143,7 @@ export const TablePreview: React.FC<TablePreviewProps> = ({
                 <tbody>
                   {rows.map((r) => {
                     const isHeader = r === 0;
-                    const rowCells = structuredCells
-                      .filter((c) => c.row === r)
-                      .sort((a, b) => a.col - b.col);
+                    const rowCells = rowsByIndex.get(r) ?? [];
 
                     return (
                       <tr
@@ -207,8 +230,7 @@ export const TablePreview: React.FC<TablePreviewProps> = ({
               </table>
             </div>
           </div>
-        );
-      })}
+      ))}
     </div>
   );
-};
+});
