@@ -730,16 +730,23 @@ export function beamDecode(
   return bestPref.normalize("NFC");
 }
 
-/** Beam-aligned confidence via CTC forced Viterbi alignment of `text` against probabilities (T, K).
- *  Mirrors `ctc_align_confidence` in glyph-ocr/glyph/lm.py. */
-export function ctcAlignConfidence(
+export interface CtcAlignmentSummary {
+  conf: number;
+  score: number;
+}
+
+/** Beam-aligned confidence and length-normalized acoustic path score via CTC forced Viterbi
+ *  alignment of `text` against probabilities (T, K). Separates non-blank and blank mean
+ *  log-probabilities like `summarizePath` in recognition.ts so Pad-TTA retry scores remain
+ *  comparable across different crop widths and between greedy and beam candidates. */
+export function ctcAlignSummary(
   probs: Float32Array,
   T: number,
   K: number,
   text: string,
   chars: string | readonly string[]
-): number {
-  if (!text || T === 0) return 0;
+): CtcAlignmentSummary {
+  if (!text || T === 0) return { conf: 0, score: -Infinity };
   const vocab = typeof chars === "string" ? Array.from(chars) : chars;
   const stoi = new Map<string, number>();
   for (let i = 0; i < vocab.length; i++) {
@@ -749,10 +756,10 @@ export function ctcAlignConfidence(
   const target: number[] = [];
   for (const ch of textChars) {
     const id = stoi.get(ch);
-    if (id === undefined) return 0;
+    if (id === undefined) return { conf: 0, score: -Infinity };
     target.push(id);
   }
-  if (target.length === 0) return 0;
+  if (target.length === 0) return { conf: 0, score: -Infinity };
 
   const S = 2 * target.length + 1;
   const ext = new Int32Array(S);
@@ -800,18 +807,41 @@ export function ctcAlignConfidence(
 
   const lastOff = (T - 1) * S;
   const endState = dp[lastOff + S - 1] >= dp[lastOff + S - 2] ? S - 1 : S - 2;
-  if (!Number.isFinite(dp[lastOff + endState])) return 0;
+  if (!Number.isFinite(dp[lastOff + endState])) return { conf: 0, score: -Infinity };
 
   let s = endState;
   let sumProb = 0;
-  let count = 0;
+  let nonBlank = 0;
+  let nonBlankLogp = 0;
+  let blank = 0;
+  let blankLogp = 0;
   for (let t = T - 1; t >= 0; t--) {
     const cls = ext[s];
+    const lp = logProb(t, cls);
     if (cls !== 0) {
       sumProb += probs[t * K + cls];
-      count++;
+      nonBlank++;
+      nonBlankLogp += lp;
+    } else {
+      blank++;
+      blankLogp += lp;
     }
     s = bp[t * S + s];
   }
-  return count > 0 ? sumProb / count : 0;
+  const conf = nonBlank > 0 ? sumProb / nonBlank : 0;
+  const score =
+    nonBlank > 0 ? nonBlankLogp / nonBlank + (blank > 0 ? blankLogp / blank : 0) : -Infinity;
+  return { conf, score };
+}
+
+/** Beam-aligned confidence via CTC forced Viterbi alignment of `text` against probabilities (T, K).
+ *  Mirrors `ctc_align_confidence` in glyph-ocr/glyph/lm.py. */
+export function ctcAlignConfidence(
+  probs: Float32Array,
+  T: number,
+  K: number,
+  text: string,
+  chars: string | readonly string[]
+): number {
+  return ctcAlignSummary(probs, T, K, text, chars).conf;
 }

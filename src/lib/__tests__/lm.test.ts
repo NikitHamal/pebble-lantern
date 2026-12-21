@@ -6,10 +6,12 @@ import {
   CharLM,
   CHARLM_MAX_CACHE_ENTRIES,
   ctcAlignConfidence,
+  ctcAlignSummary,
   isIllegalDevaTransition,
   logSoftmax,
   type CharLMPayload,
 } from "../lm";
+import { summarizePath } from "../recognition";
 
 // Golden GLM1 binary fixture generated directly by glyph-ocr/glyph/lm.py::CharLM.to_binary()
 // from GOLDEN_PAYLOAD below.
@@ -487,5 +489,60 @@ describe("beamDecode and ctcAlignConfidence parity", () => {
     const decoded = beamDecode(lp, 2, nfdK, nfdChars, null, { alpha: 0, beta: 0, beam: 4 });
     expect(decoded).toBe("\u0929");
     expect(decoded).toBe(decoded.normalize("NFC"));
+  });
+
+  it("computes blank-separated length-normalized beam scores matching summarizePath scale across crop widths", () => {
+    const blankRow = makeRow([[0, 4.0]]);
+    const shortLogits = new Float32Array([
+      ...blankRow,
+      ...makeRow([[2, 3.0], [0, 0.5]]), // न
+      ...blankRow,
+      ...makeRow([[3, 3.0], [0, 0.5]]), // े
+      ...blankRow,
+    ]);
+    const paddedLogits = new Float32Array([
+      ...blankRow,
+      ...blankRow,
+      ...blankRow,
+      ...makeRow([[2, 3.0], [0, 0.5]]), // न
+      ...blankRow,
+      ...makeRow([[3, 3.0], [0, 0.5]]), // े
+      ...blankRow,
+      ...blankRow,
+      ...blankRow,
+    ]);
+
+    const toProbs = (logits: Float32Array, T: number) => {
+      const lp = logSoftmax(logits, T, K);
+      const p = new Float32Array(lp.length);
+      for (let i = 0; i < lp.length; i++) p[i] = Math.exp(lp[i]);
+      return p;
+    };
+
+    const shortProbs = toProbs(shortLogits, 5);
+    const paddedProbs = toProbs(paddedLogits, 9);
+    const shortAligned = ctcAlignSummary(shortProbs, 5, K, "ने", chars);
+    const paddedAligned = ctcAlignSummary(paddedProbs, 9, K, "ने", chars);
+    const greedyRef = summarizePath(shortLogits, 5, K, new Int32Array([0, 2, 0, 3, 0]), chars);
+
+    expect(shortAligned.conf).toBeCloseTo(ctcAlignConfidence(shortProbs, 5, K, "ने", chars), 10);
+    expect(shortAligned.score).toBeCloseTo(greedyRef.score, 5);
+    // Uniform blank padding must not penalize or inflate the aligned beam score
+    expect(paddedAligned.score).toBeCloseTo(shortAligned.score, 5);
+
+    // Stronger acoustic support for the same beam hypothesis must yield a higher score
+    const weakerLogits = new Float32Array([
+      ...blankRow,
+      ...makeRow([[2, 1.0], [0, 0.5]]),
+      ...blankRow,
+      ...makeRow([[3, 1.0], [0, 0.5]]),
+      ...blankRow,
+    ]);
+    const weakerAligned = ctcAlignSummary(toProbs(weakerLogits, 5), 5, K, "ने", chars);
+    expect(shortAligned.score).toBeGreaterThan(weakerAligned.score);
+
+    // Empty or unalignable inputs return { conf: 0, score: -Infinity }
+    expect(ctcAlignSummary(shortProbs, 5, K, "", chars)).toEqual({ conf: 0, score: -Infinity });
+    expect(ctcAlignSummary(shortProbs, 5, K, "Z", chars)).toEqual({ conf: 0, score: -Infinity });
   });
 });

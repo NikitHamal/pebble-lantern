@@ -65,6 +65,7 @@ describe("buildActiveLearningBundle", () => {
       docType: "citizenship",
       blurBoost: true,
       suppressRedMarks: false,
+      suppressStamps: true,
       rawCanvas: fakeCanvas,
       fields: [
         {
@@ -147,6 +148,7 @@ describe("buildActiveLearningBundle", () => {
     expect(verifiedMeta.usedPadTta).toBe(true);
     expect(verifiedMeta.blurBoost).toBe(true);
     expect(verifiedMeta.suppressRedMarks).toBe(false);
+    expect(verifiedMeta.suppressStamps).toBe(true);
     expect(verifiedMeta.docType).toBe("citizenship");
     expect(["train", "val", "test"]).toContain(verifiedMeta.splitHint);
     expect(verifiedMeta.modelVersion).toBe(manifest.release);
@@ -173,6 +175,7 @@ describe("buildActiveLearningBundle", () => {
     expect(droppedMeta.confidence).toBeCloseTo(0.42, 5);
     expect(droppedMeta.rawConfidence).toBeCloseTo(0.35, 5);
     expect(droppedMeta.usedPadTta).toBe(true);
+    expect(droppedMeta.suppressStamps).toBe(true);
     expect(droppedMeta.modelVersion).toBe(manifest.release);
     expect(droppedMeta.train_only).toBe(true);
   });

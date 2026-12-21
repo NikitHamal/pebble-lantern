@@ -47,6 +47,10 @@ jobs:
           cp NOTICE dist/NOTICE
           cp LICENSE dist/models/LICENSE
           cp NOTICE dist/models/NOTICE
+          mkdir -p dist/licenses
+          cp node_modules/@fontsource/crimson-pro/LICENSE dist/licenses/OFL-crimson-pro.txt
+          cp node_modules/@fontsource/noto-sans-devanagari/LICENSE dist/licenses/OFL-noto-sans-devanagari.txt
+          cp node_modules/@fontsource/poppins/LICENSE dist/licenses/OFL-poppins.txt
           touch dist/.nojekyll
 
       - name: Setup Pages
