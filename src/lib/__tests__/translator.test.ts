@@ -5,6 +5,7 @@ import {
   createHttpTranslationProvider,
   defaultOfflineTranslator,
   isValidHttpUrl,
+  normalizeTableCellOffline,
   protectEntities,
   restoreEntities,
   translateTextWithProtection,
@@ -159,6 +160,90 @@ describe("Pluggable TranslationProvider with entity protection and offline fallb
     const latinRes = protectEntities("Bara and Barahi", [{ source: "Bara", replacement: "Bara District", kind: "district" }]);
     expect(latinRes.maskedText).toBe("__ENT_0__ and Barahi");
     expect(restoreEntities(latinRes.maskedText, latinRes.spans)).toBe("Bara District and Barahi");
+  });
+
+  it("masks Devanagari entities with attached Nepali case postpositions while rejecting compound words", async () => {
+    const inflected = protectEntities("राम बहादुरले काठमाडौंमा आभास बस्नेतलाई कागज बुझाए।", [
+      { source: "राम बहादुर", replacement: "Ram Bahadur", kind: "person" },
+      { source: "काठमाडौं", replacement: "Kathmandu", kind: "district" },
+      { source: "आभास बस्नेत", replacement: "Aavash Basnet", kind: "person" },
+    ]);
+    // Longest source is locked first: आभास बस्नेत (__ENT_0__), राम बहादुर (__ENT_1__), काठमाडौं (__ENT_2__).
+    expect(inflected.maskedText).toBe("__ENT_1__ले __ENT_2__मा __ENT_0__लाई कागज बुझाए।");
+    expect(restoreEntities(inflected.maskedText, inflected.spans)).toBe(
+      "Ram Bahadurले Kathmanduमा Aavash Basnetलाई कागज बुझाए।"
+    );
+
+    const compound = protectEntities("रामलेख र रामले", [{ source: "राम", replacement: "Ram", kind: "person" }]);
+    expect(compound.maskedText).toBe("रामलेख र __ENT_0__ले");
+    expect(restoreEntities(compound.maskedText, compound.spans)).toBe("रामलेख र Ramले");
+
+    const receivedInputs: string[] = [];
+    const mockProvider: TranslationProvider = {
+      id: "mock-postposition",
+      name: "Mock Postposition Translator",
+      isOffline: false,
+      translate: vi.fn(async (maskedText: string) => {
+        receivedInputs.push(maskedText);
+        return maskedText
+          .replace("__ENT_0__ले", "__ENT_0__")
+          .replace("__ENT_1__मा", "in __ENT_1__")
+          .replace("बस्छन्।", "lives.");
+      }),
+    };
+    const res = await translateTextWithProtection("राम बहादुरले काठमाडौंमा बस्छन्।", mockProvider, {
+      entities: [
+        { source: "राम बहादुर", replacement: "Ram Bahadur", kind: "person" },
+        { source: "काठमाडौं", replacement: "Kathmandu", kind: "district" },
+      ],
+    });
+    expect(receivedInputs[0]).toBe("__ENT_0__ले __ENT_1__मा बस्छन्।");
+    expect(res.text).toBe("Ram Bahadur in Kathmandu lives.");
+  });
+
+  it("converts unambiguous B.S. dates under dual B.S./A.D. labels while preserving Gregorian dates", async () => {
+    const dualBs = await translateTextWithProtection(
+      "Date of Birth (B.S./A.D.): 2058-04-15",
+      defaultOfflineTranslator
+    );
+    expect(dualBs.text).toBe("Date of Birth (B.S./A.D.): 2058-04-15 B.S. (July 30, 2001 A.D.)");
+
+    const dualAd = await translateTextWithProtection(
+      "Date of Birth (B.S./A.D.): 2001-07-30",
+      defaultOfflineTranslator
+    );
+    expect(dualAd.text).toBe("Date of Birth (B.S./A.D.): 2001-07-30");
+    expect(dualAd.text).not.toContain("B.S. (");
+
+    const dualBoth = await translateTextWithProtection(
+      "Date of Birth (B.S./A.D.): 2058-04-15 / 2001-07-30",
+      defaultOfflineTranslator
+    );
+    expect(dualBoth.text).toContain("2058-04-15 B.S. (July 30, 2001 A.D.)");
+    expect(dualBoth.text).toContain("/ 2001-07-30");
+
+    const trailingDualAd = await translateTextWithProtection(
+      "2001-07-30 (B.S./A.D.)",
+      defaultOfflineTranslator
+    );
+    expect(trailingDualAd.text).toBe("2001-07-30 (B.S./A.D.)");
+
+    // Table cells under dual-calendar headers
+    expect(normalizeTableCellOffline("2058-04-15", { header: "Date (B.S./A.D.)" })).toBe(
+      "2058-04-15 B.S. (July 30, 2001 A.D.)"
+    );
+    expect(normalizeTableCellOffline("2001-07-30", { header: "Date (B.S./A.D.)" })).toBe("2001-07-30");
+  });
+
+  it("restores entity replacements containing special '$' patterns verbatim", () => {
+    const { maskedText, spans } = protectEntities("राम र सीता", [
+      { source: "राम", replacement: "Ram $& Co.", kind: "person" },
+      { source: "सीता", replacement: "Sita $$ $' $`", kind: "person" },
+    ]);
+    expect(maskedText).toBe("__ENT_1__ र __ENT_0__");
+    const restored = restoreEntities(maskedText, spans);
+    expect(restored).toBe("Ram $& Co. र Sita $$ $' $`");
+    expect(restored).not.toContain("__ENT_");
   });
 
   it("validates http(s) endpoint URLs and skips fallback on aborted requests", async () => {
