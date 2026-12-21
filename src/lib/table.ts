@@ -876,6 +876,7 @@ export type TableCellResult = {
   text: string;
   english?: string;
   englishOverridden?: boolean;
+  translationProvenance?: string;
   cropBoxes?: Box[];
   recognitionBox?: Box;
   confidence?: number;
@@ -911,6 +912,7 @@ export function ensureTableCells(table: TableResult): TableCellResult[] {
       text: c.text ?? "",
       ...(c.english !== undefined ? { english: c.english } : {}),
       ...(c.englishOverridden ? { englishOverridden: true } : {}),
+      ...(c.translationProvenance !== undefined ? { translationProvenance: c.translationProvenance } : {}),
       ...(c.cropBoxes !== undefined ? { cropBoxes: c.cropBoxes.map(cloneBox) } : {}),
       ...(c.recognitionBox !== undefined ? { recognitionBox: cloneBox(c.recognitionBox) } : {}),
       ...(c.confidence !== undefined ? { confidence: c.confidence } : {}),
@@ -993,7 +995,13 @@ export function updateTableCell(
   table: TableResult,
   row: number,
   col: number,
-  patch: { text?: string; english?: string; englishOverridden?: boolean; userEdited?: boolean }
+  patch: {
+    text?: string;
+    english?: string;
+    englishOverridden?: boolean;
+    userEdited?: boolean;
+    translationProvenance?: string;
+  }
 ): TableResult {
   const baseCells = ensureTableCells(table);
   let matched = false;
@@ -1025,6 +1033,15 @@ export function updateTableCell(
     } else if (patch.text !== undefined) {
       delete next.englishOverridden;
     }
+    if (patch.translationProvenance !== undefined) {
+      if (patch.translationProvenance) {
+        next.translationProvenance = patch.translationProvenance;
+      } else {
+        delete next.translationProvenance;
+      }
+    } else if (patch.text !== undefined) {
+      delete next.translationProvenance;
+    }
     return next;
   });
 
@@ -1045,6 +1062,7 @@ export function updateTableCell(
       ...(patch.englishOverridden || (patch.english !== undefined && patch.text === undefined)
         ? { englishOverridden: true }
         : {}),
+      ...(patch.translationProvenance ? { translationProvenance: patch.translationProvenance } : {}),
     });
   }
 
