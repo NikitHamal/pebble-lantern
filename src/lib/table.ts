@@ -370,7 +370,18 @@ function hasVerticalBorder(dark: Uint8Array, W: number, x: number, y0: number, y
   return bestRun / span >= 0.7 && bestDark / span >= 0.65;
 }
 
-const MAX_CELL_LINE_BAND_H = 34;
+const BASE_CELL_LINE_BAND_H = 34;
+
+export interface CellLineCropOptions {
+  /** Adaptive maximum height (px) for a single cell text band before soft-valley splitting. */
+  maxLineBandHeight?: number;
+  /** Minimum height (px) required for each resulting split half. */
+  minBandHeight?: number;
+}
+
+function computeDefaultCellMaxBandH(W: number, H: number): number {
+  return Math.max(BASE_CELL_LINE_BAND_H, Math.round(Math.max(W, H) * 0.05));
+}
 
 /** Extracts 1 or more tight text-line crops inside a cell region on cleanGray. */
 export function extractCellLineCrops(
@@ -381,7 +392,8 @@ export function extractCellLineCrops(
   cx1: number,
   cy1: number,
   inkThr = 195,
-  paperLum?: number
+  paperLum?: number,
+  options?: CellLineCropOptions
 ): { cropBoxes: Box[]; cropClampedX: boolean[]; cropClampedY: boolean[] } {
   const cw = cx1 - cx0 + 1;
   const ch = cy1 - cy0 + 1;
@@ -532,37 +544,65 @@ export function extractCellLineCrops(
   }
 
   // Route any tall cell band (without a pure white gap) through the shared soft-valley splitter
-  const splitBands: [number, number][] = [];
+  let maxBandH = options?.maxLineBandHeight ?? computeDefaultCellMaxBandH(W, H);
+  if (options?.maxLineBandHeight === undefined && finalBands.length >= 2) {
+    let minObsBandH = Infinity;
+    for (const [bs, be] of finalBands) {
+      const bh = be - bs + 1;
+      if (bh < minObsBandH) minObsBandH = bh;
+    }
+    if (Number.isFinite(minObsBandH)) {
+      maxBandH = Math.min(maxBandH, Math.max(BASE_CELL_LINE_BAND_H, Math.round(minObsBandH * 1.65)));
+    }
+  }
+  const minBandH = options?.minBandHeight ?? Math.max(10, Math.round(maxBandH * 0.3));
+  const overlapPx = Math.max(2, Math.round(maxBandH * 0.06));
+
+  interface SplitBand {
+    bs: number;
+    be: number;
+    splitAbove: boolean;
+    splitBelow: boolean;
+  }
+
+  const splitBands: SplitBand[] = [];
   for (const [bs, be] of finalBands) {
     const bh = be - bs + 1;
-    if (bh > MAX_CELL_LINE_BAND_H) {
+    if (bh > maxBandH) {
       const subBoxes = splitBoxBySoftValley([cx0, cy0 + bs, cw, bh], cleanGray, W, H, {
-        maxLineHeight: MAX_CELL_LINE_BAND_H,
-        minBandHeight: 10,
+        maxLineHeight: maxBandH,
+        minBandHeight: minBandH,
         maxDepth: 5,
         valleyRatio: 0.65,
-        overlapPx: 0,
+        overlapPx,
         minWidth: 6,
         paperLum,
       });
       if (subBoxes.length > 1) {
-        for (const [, subY, , subH] of subBoxes) {
+        for (let idx = 0; idx < subBoxes.length; idx++) {
+          const [, subY, , subH] = subBoxes[idx];
+          const splitAbove = idx > 0;
+          const splitBelow = idx < subBoxes.length - 1;
           let s = Math.max(bs, Math.floor(subY - cy0));
           let e = Math.min(be, Math.ceil(subY + subH - cy0) - 1);
-          while (s <= e && rowCounts[s] === 0) s++;
-          while (e >= s && rowCounts[e] === 0) e--;
-          if (s <= e) splitBands.push([s, e]);
+          if (!splitAbove) {
+            while (s <= e && rowCounts[s] === 0) s++;
+          }
+          if (!splitBelow) {
+            while (e >= s && rowCounts[e] === 0) e--;
+          }
+          if (s <= e) splitBands.push({ bs: s, be: e, splitAbove, splitBelow });
         }
         continue;
       }
     }
-    splitBands.push([bs, be]);
+    splitBands.push({ bs, be, splitAbove: false, splitBelow: false });
   }
 
   const cropBoxes: Box[] = [];
   const cropClampedX: boolean[] = [];
   const cropClampedY: boolean[] = [];
-  for (const [bs, be] of splitBands) {
+  for (const { bs, be, splitAbove, splitBelow } of splitBands) {
     const y0 = cy0 + bs;
     const y1 = cy0 + be;
     let ix0 = cx1, ix1 = cx0;
@@ -581,10 +621,12 @@ export function extractCellLineCrops(
     const inkH = Math.max(10, y1 - y0 + 1);
     const px = Math.round(inkH * 0.45);
     const py = Math.round(inkH * 0.22);
+    const pyTop = splitAbove ? Math.max(0, py - overlapPx) : py;
+    const pyBot = splitBelow ? Math.max(0, py - overlapPx) : py;
     const rawBx0 = ix0 - px;
     const rawBx1 = ix1 + px;
-    const rawBy0 = y0 - py;
-    const rawBy1 = y1 + py;
+    const rawBy0 = y0 - pyTop;
+    const rawBy1 = y1 + pyBot;
     const bx0 = Math.max(cx0 - 1, rawBx0);
     const by0 = Math.max(cy0 - 1, rawBy0);
     const bx1 = Math.min(cx1 + 1, rawBx1);
@@ -763,6 +805,24 @@ export function detectTables<T extends Uint8Array | Float32Array>(
       }
     }
 
+    // Derive table-level cell band ceiling from 25th-percentile row height bounded by page scale
+    const rowHeights: number[] = [];
+    for (let r = 0; r < nRows; r++) {
+      rowHeights.push(rowYs[r + 1] - rowYs[r]);
+    }
+    rowHeights.sort((a, b) => a - b);
+    const baseRowH = rowHeights[Math.floor((rowHeights.length - 1) * 0.25)] ?? BASE_CELL_LINE_BAND_H;
+    const pageMaxBandH = computeDefaultCellMaxBandH(W, H);
+    const tableMaxBandH = Math.max(
+      BASE_CELL_LINE_BAND_H,
+      Math.min(pageMaxBandH, Math.round(baseRowH * 0.95))
+    );
+    const tableMinBandH = Math.max(10, Math.round(tableMaxBandH * 0.3));
+    const cellCropOptions: CellLineCropOptions = {
+      maxLineBandHeight: tableMaxBandH,
+      minBandHeight: tableMinBandH,
+    };
+
     // Merge adjacent cells lacking an internal border into proper rectangular colSpan/rowSpan cells
     const visited: boolean[][] = Array.from({ length: nRows }, () => Array(nCols).fill(false));
     const cells: TableCellBox[] = [];
@@ -816,7 +876,8 @@ export function detectTables<T extends Uint8Array | Float32Array>(
           x1Cell - 2,
           y1Cell - 2,
           Math.min(220, inkThr + 10),
-          paperLum
+          paperLum,
+          cellCropOptions
         );
 
         cells.push({ row: r, col: c, rowSpan, colSpan, cellBox, cropBoxes, cropClampedX, cropClampedY });

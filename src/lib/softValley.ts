@@ -124,54 +124,173 @@ export function splitBoxBySoftValley(
     }
 
     const minRequiredPeak = Math.max(4, 0.15 * maxSmooth);
-    let minVal = Infinity;
+    const tol = Math.max(0.5, 0.05 * mean);
+    const midTarget = bh * 0.5;
+
+    // Reject candidate cuts caused by intra-line Devanagari anatomy:
+    // (1) a narrow top-bar (shirorekha) peak with continuous vertical stems crossing the valley, or
+    // (2) asymmetric halves that do not show two distinct full-line ink bodies.
+    const isValidInterLineValley = (cut: number): boolean => {
+      if (cut < minBandH || bh - cut < minBandH) return false;
+
+      const peakAbove = prefMax[cut - 1];
+      const peakBelow = suffMax[cut + 1];
+
+      let aboveSum = 0;
+      let peakAboveRow = 0;
+      let peakAboveVal = -1;
+      for (let yy = 0; yy < cut; yy++) {
+        const v = smooth[yy];
+        aboveSum += v;
+        if (v > peakAboveVal) {
+          peakAboveVal = v;
+          peakAboveRow = yy;
+        }
+      }
+      const aboveMean = aboveSum / cut;
+      const aboveCoreThr = Math.max(4, Math.min(0.35 * peakAbove, 0.6 * aboveMean));
+      let aboveCoreRows = 0;
+      for (let yy = 0; yy < cut; yy++) {
+        if (smooth[yy] >= aboveCoreThr) aboveCoreRows++;
+      }
+
+      let belowSum = 0;
+      const belowLen = bh - cut - 1;
+      for (let yy = cut + 1; yy < bh; yy++) {
+        belowSum += smooth[yy];
+      }
+      const belowMean = belowLen > 0 ? belowSum / belowLen : 0;
+      const belowCoreThr = Math.max(4, Math.min(0.35 * peakBelow, 0.6 * belowMean));
+      let belowCoreRows = 0;
+      for (let yy = cut + 1; yy < bh; yy++) {
+        if (smooth[yy] >= belowCoreThr) belowCoreRows++;
+      }
+
+      const minCore = aboveCoreRows < belowCoreRows ? aboveCoreRows : belowCoreRows;
+      const maxCore = aboveCoreRows > belowCoreRows ? aboveCoreRows : belowCoreRows;
+      const minRequiredCore = Math.max(6, Math.round(minBandH * 0.65));
+      if (minCore < minRequiredCore || maxCore === 0 || minCore / maxCore < 0.32) {
+        return false;
+      }
+
+      // Narrow top-bar (shirorekha) guard: when the upper peak is vertically thin relative to
+      // the box and lower body, check for multiple continuous vertical stems crossing the valley.
+      const maxTopBarRows = Math.max(12, Math.round(bh * 0.22));
+      if (
+        aboveCoreRows <= maxTopBarRows &&
+        aboveCoreRows < belowCoreRows * 0.55 &&
+        peakAbove >= 0.7 * peakBelow
+      ) {
+        const stemHalfWin = Math.max(2, Math.min(5, Math.round(bh * 0.05)));
+        const sy0 = Math.max(0, cut - stemHalfWin);
+        const sy1 = Math.min(bh - 1, cut + stemHalfWin);
+        const spanRows = sy1 - sy0 + 1;
+        const minContinuousRows = Math.max(2, Math.ceil(spanRows * 0.85));
+        const stemInkCutoff = 16;
+
+        let inkedWidth = 0;
+        const peakRowOff = (y0 + peakAboveRow) * W;
+        for (let xx = x0; xx < x1; xx++) {
+          if (bgLum - gray[peakRowOff + xx] > stemInkCutoff) inkedWidth++;
+        }
+
+        let stemCols = 0;
+        let stemRuns = 0;
+        let inStem = false;
+        for (let xx = x0; xx < x1; xx++) {
+          let darkRows = 0;
+          for (let yy = sy0; yy <= sy1; yy++) {
+            if (bgLum - gray[(y0 + yy) * W + xx] > stemInkCutoff) darkRows++;
+          }
+          if (darkRows >= minContinuousRows) {
+            stemCols++;
+            if (!inStem) {
+              stemRuns++;
+              inStem = true;
+            }
+          } else {
+            inStem = false;
+          }
+        }
+
+        if (stemRuns >= 3 || (stemRuns >= 2 && inkedWidth > 0 && stemCols >= Math.max(4, inkedWidth * 0.08))) {
+          return false;
+        }
+      }
+
+      return true;
+    };
+
+    // Collect contiguous qualifying valley intervals and keep only those passing the valley guard.
+    const validCandidates: { mid: number; val: number }[] = [];
+    const evaluateInterval = (start: number, end: number) => {
+      let localMin = Infinity;
+      for (let yy = start; yy <= end; yy++) {
+        if (smooth[yy] < localMin) localMin = smooth[yy];
+      }
+      let bestMid = -1;
+      let bestDist = Infinity;
+      let subStart = -1;
+      const commitSub = (s: number, e: number) => {
+        const mid = (s + e) >> 1;
+        const dist = Math.abs(mid - midTarget);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestMid = mid;
+        }
+      };
+      for (let yy = start; yy <= end; yy++) {
+        if (smooth[yy] <= localMin + tol) {
+          if (subStart < 0) subStart = yy;
+        } else if (subStart >= 0) {
+          commitSub(subStart, yy - 1);
+          subStart = -1;
+        }
+      }
+      if (subStart >= 0) commitSub(subStart, end);
+
+      if (bestMid >= 0 && isValidInterLineValley(bestMid)) {
+        validCandidates.push({ mid: bestMid, val: localMin });
+      }
+    };
+
+    let intervalStart = -1;
     for (let yy = lo; yy <= hi; yy++) {
       const peakAbove = prefMax[yy - 1];
       const peakBelow = suffMax[yy + 1];
       const minPeak = peakAbove < peakBelow ? peakAbove : peakBelow;
-      if (minPeak < minRequiredPeak) continue;
       const v = smooth[yy];
-      if (v < valleyRatio * mean && v < valleyRatio * minPeak && v < minVal) {
-        minVal = v;
+      const qualifies = minPeak >= minRequiredPeak && v < valleyRatio * mean && v < valleyRatio * minPeak;
+      if (qualifies) {
+        if (intervalStart < 0) intervalStart = yy;
+      } else if (intervalStart >= 0) {
+        evaluateInterval(intervalStart, yy - 1);
+        intervalStart = -1;
       }
     }
+    if (intervalStart >= 0) evaluateInterval(intervalStart, hi);
 
-    if (!Number.isFinite(minVal)) {
+    if (!validCandidates.length) {
       out.push(b);
       return;
     }
 
-    // Group near-tied deepest valley rows into contiguous runs and pick the midpoint closest to bh / 2
-    const tol = Math.max(0.5, 0.05 * mean);
-    const midTarget = bh * 0.5;
+    let minVal = Infinity;
+    for (const c of validCandidates) {
+      if (c.val < minVal) minVal = c.val;
+    }
+
     let bestIdx = -1;
     let bestDist = Infinity;
-    let runStart = -1;
-
-    const commitRun = (start: number, end: number) => {
-      const mid = (start + end) >> 1;
-      const dist = Math.abs(mid - midTarget);
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestIdx = mid;
-      }
-    };
-
-    for (let yy = lo; yy <= hi; yy++) {
-      const peakAbove = prefMax[yy - 1];
-      const peakBelow = suffMax[yy + 1];
-      const minPeak = peakAbove < peakBelow ? peakAbove : peakBelow;
-      const v = smooth[yy];
-      const qualifies =
-        minPeak >= minRequiredPeak && v < valleyRatio * mean && v < valleyRatio * minPeak && v <= minVal + tol;
-      if (qualifies) {
-        if (runStart < 0) runStart = yy;
-      } else if (runStart >= 0) {
-        commitRun(runStart, yy - 1);
-        runStart = -1;
+    for (const c of validCandidates) {
+      if (c.val <= minVal + tol) {
+        const dist = Math.abs(c.mid - midTarget);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = c.mid;
+        }
       }
     }
-    if (runStart >= 0) commitRun(runStart, hi);
 
     if (bestIdx < minBandH || bh - bestIdx < minBandH) {
       out.push(b);
