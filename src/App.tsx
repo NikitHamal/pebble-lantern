@@ -88,6 +88,7 @@ interface PageCache {
   editDiffs: FieldEditDiff[];
   blurBoost: boolean;
   suppressRedMarks: boolean;
+  suppressStamps: boolean;
   snappedCount: number;
   avgConfidence: number;
   elapsedMs: number;
@@ -387,6 +388,9 @@ export default function App() {
   const [draftFieldsByType, setDraftFieldsByType] = useState<Partial<Record<DocType, ExtractedField[]>>>({});
   const [blurBoost, setBlurBoost] = useState(false);
   const [notebookMode, setNotebookMode] = useState(false);
+  const [suppressStamps, setSuppressStamps] = useState(true);
+  const suppressStampsRef = useRef(suppressStamps);
+  suppressStampsRef.current = suppressStamps;
   const [copiedCode, setCopiedCode] = useState(false);
   const [isExportingDataset, setIsExportingDataset] = useState(false);
   const [showDatasetExportDialog, setShowDatasetExportDialog] = useState(false);
@@ -871,7 +875,7 @@ export default function App() {
               : `${prefix}Recognizing text…`,
         }));
 
-        const suppressRedMarks = notebook;
+        const stamps = suppressStampsRef.current;
         const docParsersPromise = import("./lib/docParsers");
         const translatorPromise = import("./lib/translator");
         let finishedPage: PageCache | null = null;
@@ -936,6 +940,15 @@ export default function App() {
                     deskewAngle: prepared.deskewAngle,
                     deskewed: true,
                   });
+                  const prepParts: string[] = [];
+                  if (prepared.cropped) prepParts.push("Cropped sheet");
+                  if (prepared.coarseRotation) prepParts.push(`Rotated ${prepared.coarseRotation}°`);
+                  if (Math.abs(prepared.deskewAngle) >= 0.5) {
+                    prepParts.push(
+                      `Deskewed ${prepared.deskewAngle > 0 ? "-" : "+"}${Math.abs(prepared.deskewAngle).toFixed(1)}°`
+                    );
+                  }
+                  const prepSummary = prepParts.length > 0 ? `${prepParts.join(" · ")} · ` : "";
                   updateDoc(docId, (d) => ({
                     ...d,
                     ...(preserveCurrentPage && d.currentPage !== clampedPage
@@ -945,7 +958,7 @@ export default function App() {
                           liveImageSize: { w: prepared.width, h: prepared.height },
                           liveDeskewAngle: prepared.deskewAngle,
                         }),
-                    statusText: `${prefix}Deskewed ${prepared.deskewAngle > 0 ? "-" : "+"}${Math.abs(prepared.deskewAngle).toFixed(1)}° · Recognizing text…`,
+                    statusText: `${prefix}${prepSummary}Recognizing text…`,
                   }));
                 });
               },
@@ -1033,7 +1046,8 @@ export default function App() {
                       fields: parsed.fields,
                       editDiffs: [],
                       blurBoost: boost,
-                      suppressRedMarks,
+                      suppressRedMarks: notebook,
+                      suppressStamps: stamps,
                       snappedCount: parsed.snappedCount,
                       avgConfidence: parsed.avgConfidence,
                       elapsedMs: totalMs,
@@ -1060,7 +1074,12 @@ export default function App() {
                 reject(new Error(msg));
               },
             },
-            { denoise: true, suppressRed: notebook, deskew: shouldDeskew, blurBoost: boost }
+            {
+              denoise: true,
+              suppressStamps: stamps,
+              deskew: shouldDeskew,
+              blurBoost: boost,
+            }
           );
         });
 
@@ -2185,6 +2204,7 @@ export default function App() {
             docType: pg.docType,
             blurBoost: pg.blurBoost,
             suppressRedMarks: pg.suppressRedMarks,
+            suppressStamps: pg.suppressStamps,
             fields: pg.fields,
             lines: pg.lines,
             tables: pg.tables,
@@ -2200,9 +2220,10 @@ export default function App() {
               if (liveCached && Math.abs(liveCached.deskewAngle - pg.deskewAngle) < 0.01) {
                 return { canvas: liveCached.canvas, temporary: false };
               }
+              // Reserve 2 slots for the active page canvas + 1 prefetched evicted page canvas.
               evictOldestPreparedCanvases(
                 rawCanvasesRef.current,
-                MAX_CACHED_RAW_CANVASES - 1
+                Math.max(0, MAX_CACHED_RAW_CANVASES - 2)
               );
               const rendered = await renderPageCanvasOnly(
                 doc.id,
@@ -2375,6 +2396,13 @@ export default function App() {
               setNotebookMode(next);
               if (activeDoc) {
                 scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, activeRotation, next);
+              }
+            }}
+            suppressStamps={suppressStamps}
+            onToggleStamps={() => {
+              setSuppressStamps((suppressStampsRef.current = !suppressStamps));
+              if (activeDoc) {
+                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, activeRotation, notebookMode);
               }
             }}
             onRotate={handleRotatePage}

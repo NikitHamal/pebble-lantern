@@ -532,8 +532,9 @@ describe("pebble-lantern ocr.worker overlapped model loading", () => {
       | undefined;
     expect(done).toBeDefined();
     expect(done?.lines?.length).toBeGreaterThanOrEqual(1);
-    // Verify the wide line was split into >= 2 segments in recognizeBoxes
-    expect(Math.max(...seenBatches)).toBeGreaterThanOrEqual(2);
+    // Verify the wide line was split into >= 2 segments in recognizeBoxes and stayed at batch=1 under numThreads=1
+    expect(seenBatches.length).toBeGreaterThanOrEqual(4);
+    expect(seenBatches.every((b) => b === 1)).toBe(true);
 
     const wideLine = done!.lines![0];
     expect(wideLine.usedPadTta).toBe(true);
@@ -719,7 +720,7 @@ describe("DBNet grayscale input (grayToDbTensor, detectBoxes, and cleanGray work
     expect(center.c2).toBeCloseTo(40 / 255, 2);
   });
 
-  it("feeds flattened, red-suppressed cleanGray to DBNet in notebook mode while preserving crimson headers in auto mode", async () => {
+  it("feeds flattened, stamp-suppressed cleanGray to DBNet in notebook and auto modes by default while preserving crimson headers when suppressStamps is false", async () => {
     const W = 160;
     const H = 160;
     const buildPage = () => {
@@ -735,7 +736,7 @@ describe("DBNet grayscale input (grayToDbTensor, detectBoxes, and cleanGray work
           rgba[i + 3] = 255;
         }
       }
-      // Red horizontal stripe (crimson header / red notebook line) across y=30..36, x=90..150 (<18% coverage)
+      // Red horizontal stripe (crimson header / red stamp) across y=30..36, x=90..150 (~1.6% coverage)
       for (let y = 30; y <= 36; y++) {
         for (let x = 90; x < 150; x++) {
           const i = (y * W + x) * 4;
@@ -744,10 +745,22 @@ describe("DBNet grayscale input (grayToDbTensor, detectBoxes, and cleanGray work
           rgba[i + 2] = 30;
         }
       }
+      // Blue/violet stamp patch across y=90..96, x=90..150 (~1.6% coverage; total ~3.3% < 12%)
+      for (let y = 90; y <= 96; y++) {
+        for (let x = 90; x < 150; x++) {
+          const i = (y * W + x) * 4;
+          rgba[i] = 95;
+          rgba[i + 1] = 55;
+          rgba[i + 2] = 195;
+        }
+      }
       return rgba.buffer;
     };
 
-    const runAndCaptureDbTensor = async (mode: "notebook" | "auto") => {
+    const runAndCaptureDbTensor = async (
+      mode: "notebook" | "auto",
+      extraOptions: { suppressStamps?: boolean } = {}
+    ) => {
       const { cachesApi } = makeFakeCaches();
       vi.stubGlobal("caches", cachesApi);
       vi.stubGlobal(
@@ -781,7 +794,7 @@ describe("DBNet grayscale input (grayToDbTensor, detectBoxes, and cleanGray work
         width: W,
         height: H,
         mode,
-        options: { deskew: false, denoise: true },
+        options: { deskew: false, denoise: true, ...extraOptions },
       });
       return captured!;
     };
@@ -797,21 +810,34 @@ describe("DBNet grayscale input (grayToDbTensor, detectBoxes, and cleanGray work
     expect(nbShadow.c0).toBeCloseTo(nbShadow.c1, 4);
     expect(nbShadow.c0).toBeCloseTo(nbShadow.c2, 4);
 
-    // Red notebook stripe is suppressed in notebook mode (>0.70) and equal across all 3 channels
+    // Red and blue/violet stamp stripes are suppressed in notebook mode (>0.70) and equal across all 3 channels
     const nbRed = decodeChannelGray(nbTensor.data, nh, nw, sx(120), sy(33));
     expect(nbRed.c0).toBeGreaterThan(0.7);
     expect(nbRed.c0).toBeCloseTo(nbRed.c1, 4);
     expect(nbRed.c0).toBeCloseTo(nbRed.c2, 4);
 
-    // In auto mode, crimson header is preserved as dark ink (<0.45) while shadow is still flattened
-    const autoTensor = await runAndCaptureDbTensor("auto");
-    const autoShadow = decodeChannelGray(autoTensor.data, nh, nw, sx(25), sy(100));
+    const nbViolet = decodeChannelGray(nbTensor.data, nh, nw, sx(120), sy(93));
+    expect(nbViolet.c0).toBeGreaterThan(0.7);
+
+    // In default auto mode, both red and blue/violet stamps are suppressed (>0.70) while shadow is flattened
+    const autoDefaultTensor = await runAndCaptureDbTensor("auto");
+    const autoShadow = decodeChannelGray(autoDefaultTensor.data, nh, nw, sx(25), sy(100));
     expect(autoShadow.c0).toBeGreaterThan(0.85);
 
-    const autoCrimson = decodeChannelGray(autoTensor.data, nh, nw, sx(120), sy(33));
+    const autoDefaultRed = decodeChannelGray(autoDefaultTensor.data, nh, nw, sx(120), sy(33));
+    expect(autoDefaultRed.c0).toBeGreaterThan(0.7);
+    const autoDefaultViolet = decodeChannelGray(autoDefaultTensor.data, nh, nw, sx(120), sy(93));
+    expect(autoDefaultViolet.c0).toBeGreaterThan(0.7);
+
+    // When the user opts out (suppressStamps: false), crimson header and blue/violet stamp stay dark ink (<0.45)
+    const autoOptOutTensor = await runAndCaptureDbTensor("auto", { suppressStamps: false });
+    const autoCrimson = decodeChannelGray(autoOptOutTensor.data, nh, nw, sx(120), sy(33));
     expect(autoCrimson.c0).toBeLessThan(0.45);
     expect(autoCrimson.c0).toBeCloseTo(autoCrimson.c1, 4);
     expect(autoCrimson.c0).toBeCloseTo(autoCrimson.c2, 4);
+
+    const autoVioletOptOut = decodeChannelGray(autoOptOutTensor.data, nh, nw, sx(120), sy(93));
+    expect(autoVioletOptOut.c0).toBeLessThan(0.45);
   });
 
   it("feeds table-gridline-erased cleanGray to DBNet when bordered tables are detected", async () => {

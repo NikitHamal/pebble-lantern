@@ -11,6 +11,7 @@ import {
   computeSplitHint,
   countDatasetExportItems,
   createDefaultExportSelection,
+  downloadZipBytes,
   resolveExportLabel,
   validateExportSelection,
   type CropPngEncoder,
@@ -67,6 +68,7 @@ describe("buildActiveLearningBundle", () => {
       docType: "citizenship",
       blurBoost: true,
       suppressRedMarks: false,
+      suppressStamps: true,
       rawCanvas: fakeCanvas,
       fields: [
         {
@@ -149,6 +151,7 @@ describe("buildActiveLearningBundle", () => {
     expect(verifiedMeta.usedPadTta).toBe(true);
     expect(verifiedMeta.blurBoost).toBe(true);
     expect(verifiedMeta.suppressRedMarks).toBe(false);
+    expect(verifiedMeta.suppressStamps).toBe(true);
     expect(verifiedMeta.docType).toBe("citizenship");
     expect(["train", "val", "test"]).toContain(verifiedMeta.splitHint);
     expect(verifiedMeta.modelVersion).toBe(manifest.release);
@@ -175,6 +178,7 @@ describe("buildActiveLearningBundle", () => {
     expect(droppedMeta.confidence).toBeCloseTo(0.42, 5);
     expect(droppedMeta.rawConfidence).toBeCloseTo(0.35, 5);
     expect(droppedMeta.usedPadTta).toBe(true);
+    expect(droppedMeta.suppressStamps).toBe(true);
     expect(droppedMeta.modelVersion).toBe(manifest.release);
     expect(droppedMeta.train_only).toBe(true);
   });
@@ -784,7 +788,7 @@ describe("buildActiveLearningBundle", () => {
           if (liveCached) {
             return { canvas: liveCached.canvas, temporary: false };
           }
-          evictOldestPreparedCanvases(rawCanvases, MAX_CACHED - 1);
+          evictOldestPreparedCanvases(rawCanvases, MAX_CACHED - 2);
           rerenderedPages.push(p);
           return { canvas: makeCanvas(p, true), temporary: true };
         },
@@ -948,6 +952,355 @@ describe("buildActiveLearningBundle", () => {
           commercialConsentConfirmed: true,
         })
       ).toEqual({ valid: true, commercialEligible: true });
+    }
+  });
+
+  it("executes encodeCrop concurrently up to encodeConcurrency and preserves exact serial output order", async () => {
+    const fakeCanvas = { width: 1000, height: 1400 } as HTMLCanvasElement;
+    const fields = Array.from({ length: 8 }, (_, idx) => ({
+      key: `field_${idx}`,
+      label: `Field ${idx}`,
+      labelNe: `क्षेत्र ${idx}`,
+      nepali: `मान ${idx}`,
+      english: `Value ${idx}`,
+      initialRawOcr: `मन ${idx}`,
+      sourceBox: [20, 40 + idx * 40, 200, 24] as [number, number, number, number],
+      sourceRecognitionBox: [12, 34 + idx * 40, 216, 36] as [number, number, number, number],
+      sourceConfidence: 0.9,
+      userEdited: true,
+      group: "identity" as const,
+    }));
+
+    const droppedLines: LineResult[] = Array.from({ length: 4 }, (_, idx) => ({
+      box: [20, 420 + idx * 40, 180, 22] as [number, number, number, number],
+      text: `drop-${idx}`,
+      confidence: 0.4,
+      ms: 8,
+      review: true,
+    }));
+
+    const reviewLines: LineResult[] = [
+      // Duplicate of field_0 box -> must be deduplicated against Steps 1–3
+      {
+        box: [20, 40, 200, 24],
+        recognitionBox: [12, 34, 216, 36],
+        text: "dup-field-0",
+        confidence: 0.6,
+        ms: 8,
+        review: true,
+      },
+      // Two review lines sharing the same box -> second must be deduplicated deterministically
+      {
+        box: [20, 620, 200, 24],
+        text: "review-0",
+        confidence: 0.62,
+        ms: 8,
+        review: true,
+      },
+      {
+        box: [20, 620, 200, 24],
+        text: "review-0-dup",
+        confidence: 0.61,
+        ms: 8,
+        review: true,
+      },
+      ...Array.from({ length: 5 }, (_, idx) => ({
+        box: [20, 660 + idx * 40, 200, 24] as [number, number, number, number],
+        text: `review-${idx + 1}`,
+        confidence: 0.65,
+        ms: 8,
+        review: true,
+      })),
+    ];
+
+    const page: ExportPageInput = {
+      docId: "doc-conc",
+      docName: "concurrency_packet.pdf",
+      pageNumber: 1,
+      docType: "citizenship",
+      blurBoost: false,
+      suppressRedMarks: false,
+      rawCanvas: fakeCanvas,
+      fields,
+      droppedLines,
+      lines: reviewLines,
+    };
+
+    const parseZipEntryNames = (zipBytes: Uint8Array): string[] => {
+      const view = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
+      const decoder = new TextDecoder();
+      const names: string[] = [];
+      let pos = 0;
+      while (pos + 30 <= zipBytes.length && view.getUint32(pos, true) === 0x04034b50) {
+        const compSize = view.getUint32(pos + 18, true);
+        const nameLen = view.getUint16(pos + 26, true);
+        const extraLen = view.getUint16(pos + 28, true);
+        names.push(decoder.decode(zipBytes.subarray(pos + 30, pos + 30 + nameLen)));
+        pos += 30 + nameLen + extraLen + compSize;
+      }
+      return names;
+    };
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const makeDelayedEncoder = (trackConcurrency: boolean): CropPngEncoder => {
+      let callSeq = 0;
+      return async (_canvas, box) => {
+        const seq = callSeq++;
+        if (trackConcurrency) {
+          inFlight++;
+          peakInFlight = Math.max(peakInFlight, inFlight);
+        }
+        // Reverse delays so later items finish before earlier items when run concurrently
+        const delayMs = 24 - (seq % 6) * 3;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        if (trackConcurrency) {
+          inFlight--;
+        }
+        return {
+          png: new Uint8Array([0x89, 0x50, 0x4e, 0x47, Math.round(box[1]) & 0xff]),
+          width: box[2],
+          height: box[3],
+        };
+      };
+    };
+
+    const serialBundle = await buildActiveLearningBundle([page], makeDelayedEncoder(false), {
+      encodeConcurrency: 1,
+    });
+    const concurrentBundle = await buildActiveLearningBundle([page], makeDelayedEncoder(true), {
+      encodeConcurrency: 4,
+    });
+
+    // Must actually execute concurrently (> 1) and respect the cap (<= 4)
+    expect(peakInFlight).toBeGreaterThan(1);
+    expect(peakInFlight).toBeLessThanOrEqual(4);
+
+    // Exact parity for labels.csv, metadata.jsonl, counts, failedPages, and ZIP entry ordering
+    expect(concurrentBundle.verifiedCount).toBe(serialBundle.verifiedCount);
+    expect(concurrentBundle.hardCropCount).toBe(serialBundle.hardCropCount);
+    expect(concurrentBundle.failedPages).toEqual(serialBundle.failedPages);
+    expect(concurrentBundle.labelsCsv).toBe(serialBundle.labelsCsv);
+    expect(concurrentBundle.metadataJsonl).toBe(serialBundle.metadataJsonl);
+    expect(parseZipEntryNames(concurrentBundle.zipBytes)).toEqual(
+      parseZipEntryNames(serialBundle.zipBytes)
+    );
+  });
+
+  it("prefetches at most one upcoming evicted page while the current page encodes and handles loader failure gracefully", async () => {
+    const events: string[] = [];
+    const loaderStartedFor: number[] = [];
+    let releasePage1Encode!: () => void;
+    const page1EncodeGate = new Promise<void>((resolve) => {
+      releasePage1Encode = resolve;
+    });
+    let page1EncodeStarted!: () => void;
+    const page1EncodeStartedPromise = new Promise<void>((resolve) => {
+      page1EncodeStarted = resolve;
+    });
+
+    const makeEvictedPage = (pageNumber: number, shouldFail = false): ExportPageInput => ({
+      docId: "doc-prefetch",
+      docName: "prefetch_packet.pdf",
+      pageNumber,
+      docType: "citizenship",
+      blurBoost: false,
+      suppressRedMarks: false,
+      rawCanvas: null,
+      loadRawCanvas: async () => {
+        loaderStartedFor.push(pageNumber);
+        events.push(`load:start:${pageNumber}`);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        if (shouldFail) {
+          events.push(`load:fail:${pageNumber}`);
+          throw new Error(`render boom p${pageNumber}`);
+        }
+        events.push(`load:done:${pageNumber}`);
+        return {
+          canvas: { width: 1000, height: 1400 } as HTMLCanvasElement,
+          temporary: true,
+        };
+      },
+      fields: [
+        {
+          key: "fullName",
+          label: "Full Name",
+          labelNe: "नाम थर",
+          nepali: `पृष्ठ ${pageNumber}`,
+          english: `Page ${pageNumber}`,
+          sourceBox: [40, 100, 200, 28],
+          userEdited: true,
+          group: "identity",
+        },
+      ],
+      droppedLines: [],
+    });
+
+    const pages = [
+      makeEvictedPage(1),
+      makeEvictedPage(2, true), // Prefetched while page 1 encodes, then fails
+      makeEvictedPage(3),
+    ];
+
+    const gatedEncoder: CropPngEncoder = async (_canvas, box) => {
+      if (loaderStartedFor.length === 1 || events.filter((e) => e.startsWith("encode:start")).length === 0) {
+        events.push("encode:start:1");
+        page1EncodeStarted();
+        await page1EncodeGate;
+        events.push("encode:done:1");
+      }
+      return { png: FAKE_PNG, width: box[2], height: box[3] };
+    };
+
+    const bundlePromise = buildActiveLearningBundle(pages, gatedEncoder);
+
+    await page1EncodeStartedPromise;
+    // Allow microtasks/timers for prefetch of page 2 to start while page 1 is still blocked encoding
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    // Page 2 MUST have started loading before page 1 finished encoding; page 3 must NOT have started yet
+    expect(loaderStartedFor).toEqual([1, 2]);
+    expect(events).toContain("load:start:2");
+    expect(events).not.toContain("encode:done:1");
+    expect(events).not.toContain("load:start:3");
+
+    releasePage1Encode();
+    const bundle = await bundlePromise;
+
+    expect(loaderStartedFor).toEqual([1, 2, 3]);
+    expect(bundle.verifiedCount).toBe(2); // pages 1 and 3 succeeded
+    expect(bundle.failedPages).toEqual([
+      {
+        docId: "doc-prefetch",
+        docName: "prefetch_packet.pdf",
+        pageNumber: 2,
+        reason: "render boom p2",
+        skippedVerifiedCount: 1,
+        skippedHardCropCount: 0,
+      },
+    ]);
+    expect(bundle.labelsCsv).toContain("crops/prefetch_packet_p1_fullName_0001.png,पृष्ठ 1");
+    expect(bundle.labelsCsv).toContain("crops/prefetch_packet_p3_fullName_0002.png,पृष्ठ 3");
+  });
+
+  it("releases and zeroes both current and prefetched temporary canvases if encoding throws mid-export", async () => {
+    const page1Canvas = { width: 1000, height: 1400 } as HTMLCanvasElement;
+    const page2Canvas = { width: 1000, height: 1400 } as HTMLCanvasElement;
+    const releasePage1 = vi.fn();
+    const releasePage2 = vi.fn();
+
+    const makePage = (
+      pageNumber: number,
+      canvas: HTMLCanvasElement,
+      release: () => void
+    ): ExportPageInput => ({
+      docId: "doc-cleanup",
+      docName: "cleanup.pdf",
+      pageNumber,
+      docType: "citizenship",
+      blurBoost: false,
+      suppressRedMarks: false,
+      rawCanvas: null,
+      loadRawCanvas: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return { canvas, temporary: true, release };
+      },
+      fields: [
+        {
+          key: "fullName",
+          label: "Full Name",
+          labelNe: "नाम थर",
+          nepali: `पृष्ठ ${pageNumber}`,
+          english: `Page ${pageNumber}`,
+          sourceBox: [40, 100, 200, 28],
+          userEdited: true,
+          group: "identity",
+        },
+      ],
+      droppedLines: [],
+    });
+
+    const failingEncoder: CropPngEncoder = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      throw new Error("encode exploded");
+    };
+
+    await expect(
+      buildActiveLearningBundle(
+        [makePage(1, page1Canvas, releasePage1), makePage(2, page2Canvas, releasePage2)],
+        failingEncoder
+      )
+    ).rejects.toThrow("encode exploded");
+
+    expect(releasePage1).toHaveBeenCalledTimes(1);
+    expect(releasePage2).toHaveBeenCalledTimes(1);
+    expect(page1Canvas.width).toBe(0);
+    expect(page1Canvas.height).toBe(0);
+    expect(page2Canvas.width).toBe(0);
+    expect(page2Canvas.height).toBe(0);
+  });
+
+  it("downloadZipBytes passes ArrayBuffer-backed Uint8Array directly to Blob without copying and copies only SharedArrayBuffer views", () => {
+    const capturedBlobParts: unknown[][] = [];
+    const OriginalBlob = globalThis.Blob;
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+    const originalDocument = (globalThis as { document?: unknown }).document;
+
+    class SpyBlob extends OriginalBlob {
+      constructor(parts?: BlobPart[], options?: BlobPropertyBag) {
+        super(parts, options);
+        capturedBlobParts.push(parts ? [...parts] : []);
+      }
+    }
+
+    const clickSpy = vi.fn();
+    const fakeAnchor = { href: "", download: "", click: clickSpy };
+
+    vi.useFakeTimers();
+    try {
+      (globalThis as { Blob: typeof Blob }).Blob = SpyBlob as unknown as typeof Blob;
+      URL.createObjectURL = vi.fn(() => "blob:mock-zip");
+      URL.revokeObjectURL = vi.fn();
+      (globalThis as { document?: unknown }).document = {
+        createElement: vi.fn(() => fakeAnchor),
+      };
+
+      const zipBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]);
+      downloadZipBytes(zipBytes, "export.zip");
+
+      expect(capturedBlobParts).toHaveLength(1);
+      expect(capturedBlobParts[0]).toHaveLength(1);
+      // Must pass the exact same Uint8Array instance (no duplicate copy allocated)
+      expect(capturedBlobParts[0][0]).toBe(zipBytes);
+      expect((capturedBlobParts[0][0] as Uint8Array).buffer).toBe(zipBytes.buffer);
+      expect(fakeAnchor.download).toBe("export.zip");
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+
+      // SharedArrayBuffer-backed view must copy into a standard ArrayBuffer-backed Uint8Array
+      const sab = new SharedArrayBuffer(4);
+      const sabView = new Uint8Array(sab);
+      sabView.set([1, 2, 3, 4]);
+      downloadZipBytes(sabView, "shared.zip");
+
+      expect(capturedBlobParts).toHaveLength(2);
+      const sabPart = capturedBlobParts[1][0] as Uint8Array;
+      expect(sabPart).not.toBe(sabView);
+      expect(sabPart.buffer).toBeInstanceOf(ArrayBuffer);
+      expect(Array.from(sabPart)).toEqual([1, 2, 3, 4]);
+
+      vi.runAllTimers();
+      expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:mock-zip");
+    } finally {
+      vi.useRealTimers();
+      (globalThis as { Blob: typeof Blob }).Blob = OriginalBlob;
+      URL.createObjectURL = originalCreateObjectURL;
+      URL.revokeObjectURL = originalRevokeObjectURL;
+      if (originalDocument === undefined) {
+        delete (globalThis as { document?: unknown }).document;
+      } else {
+        (globalThis as { document?: unknown }).document = originalDocument;
+      }
     }
   });
 });

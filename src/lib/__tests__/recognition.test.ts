@@ -5,7 +5,10 @@ import {
   computeRetryCrop,
   computeSegmentOverlaps,
   decodeAndSummarize,
+  decodeAndSummarizeWithProbs,
   DEFAULT_BORDER_FILL,
+  DEFAULT_LM_DEVANAGARI_THRESHOLD,
+  evaluateDevanagariScriptGate,
   groupWidthBuckets,
   keepLine,
   makeGroups,
@@ -596,5 +599,89 @@ describe("Unicode NFC normalization and beam search gating", () => {
     expect(shouldUseBeamSearch(0.84)).toBe(true);
     expect(shouldUseBeamSearch(0.95, true)).toBe(true);
     expect(shouldUseBeamSearch(0.40, false)).toBe(false);
+  });
+});
+
+describe("evaluateDevanagariScriptGate", () => {
+  const chars = " नेपालरस०१२३४५६७८९ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-/:";
+  const vocab = Array.from(chars);
+  const groups = makeGroups(chars);
+  const K = vocab.length + 1;
+  const idxOf = (ch: string) => {
+    const i = vocab.indexOf(ch);
+    if (i < 0) throw new Error(`Missing char '${ch}' in test vocab`);
+    return i + 1;
+  };
+
+  function buildLowConfLogits(text: string): Float32Array {
+    const tokens = Array.from(text);
+    const T = tokens.length * 2 - 1;
+    const out = new Float32Array(T * K).fill(-6.0);
+    for (let i = 0; i < tokens.length; i++) {
+      const t = i * 2;
+      out[t * K + idxOf(tokens[i])] = 1.4;
+      out[t * K + 0] = 0.6; // low confidence (< 0.85)
+      if (t + 1 < T) {
+        out[(t + 1) * K + 0] = 2.0;
+      }
+    }
+    return out;
+  }
+
+  it("blocks low-confidence Latin, numeric, date, and code lines from Nepali CharLM", () => {
+    const nonDevanagariSamples = [
+      { text: "Kathmandu", expectedScript: "lat" },
+      { text: "9841234567", expectedScript: "num" },
+      { text: "२०८१", expectedScript: "num" },
+      { text: "2024-05-12", expectedScript: "num" },
+      { text: "२०८१-०५-१२", expectedScript: "num" },
+      { text: "NP-04-1234", expectedScript: "num" },
+      { text: "AB-12", expectedScript: "lat" },
+    ] as const;
+
+    for (const { text, expectedScript } of nonDevanagariSamples) {
+      const logits = buildLowConfLogits(text);
+      const T = logits.length / K;
+      const decoded = decodeAndSummarizeWithProbs(logits, T, K, groups, chars, false);
+      expect(decoded.conf).toBeLessThan(REVIEW_CONFIDENCE_THRESHOLD);
+      expect(decoded.text).toBe(text);
+
+      const gate = evaluateDevanagariScriptGate(
+        decoded.probs,
+        decoded.ids,
+        T,
+        K,
+        groups,
+        DEFAULT_LM_DEVANAGARI_THRESHOLD
+      );
+      expect(gate.allowLm).toBe(false);
+      expect(gate.script).toBe(expectedScript);
+      expect(gate.devanagariMass).toBeLessThan(0.1);
+    }
+  });
+
+  it("allows low-confidence Devanagari lines and respects configurable threshold", () => {
+    const logits = buildLowConfLogits("नेपार");
+    const T = logits.length / K;
+    const decoded = decodeAndSummarizeWithProbs(logits, T, K, groups, chars, false);
+    expect(decoded.conf).toBeLessThan(REVIEW_CONFIDENCE_THRESHOLD);
+
+    const defaultGate = evaluateDevanagariScriptGate(decoded.probs, decoded.ids, T, K, groups);
+    expect(defaultGate.allowLm).toBe(true);
+    expect(defaultGate.script).toBe("dev");
+    expect(defaultGate.devanagariMass).toBeGreaterThan(0.8);
+
+    const strictGate = evaluateDevanagariScriptGate(decoded.probs, decoded.ids, T, K, groups, 0.999);
+    expect(strictGate.allowLm).toBe(false);
+  });
+
+  it("blocks mixed lines when scriptDecode marks them as Latin or numeric even if threshold is lowered", () => {
+    const logits = buildLowConfLogits("ID: 1234 न");
+    const T = logits.length / K;
+    const decoded = decodeAndSummarizeWithProbs(logits, T, K, groups, chars, false);
+
+    const gate = evaluateDevanagariScriptGate(decoded.probs, decoded.ids, T, K, groups, 0.05);
+    expect(gate.script).toBe("num");
+    expect(gate.allowLm).toBe(false);
   });
 });
