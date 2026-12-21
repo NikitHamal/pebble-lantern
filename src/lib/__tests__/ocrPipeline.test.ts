@@ -95,6 +95,7 @@ describe("OcrClient.run zero-copy transfer", () => {
 
     client.run({ rgba: buf, width: 4, height: 4, blurBoost: true }, "auto", callbacks, {
       denoise: true,
+      suppressStamps: false,
       suppressRed: false,
       deskew: true,
     });
@@ -111,19 +112,26 @@ describe("OcrClient.run zero-copy transfer", () => {
       height: number;
       blurBoost: boolean;
       mode: string;
+      options?: { suppressStamps?: boolean; suppressRed?: boolean };
     };
     expect(msg.rgba).toBe(buf);
     expect(msg.width).toBe(4);
     expect(msg.height).toBe(4);
     expect(msg.blurBoost).toBe(true);
+    expect(msg.options?.suppressStamps).toBe(false);
     expect(runCall!.transfer).toEqual([buf]);
 
     const buf2 = new ArrayBuffer(4 * 4 * 4);
-    client.run({ rgba: buf2, width: 4, height: 4, blurBoost: false }, "auto", callbacks);
+    client.run({ rgba: buf2, width: 4, height: 4, blurBoost: false }, "auto", callbacks, {
+      suppressStamps: true,
+    });
     const runCalls = posted.filter(
       (entry) => (entry.message as { type?: string }).type === "run"
     );
     expect((runCalls[1].message as { blurBoost: boolean }).blurBoost).toBe(false);
+    expect(
+      (runCalls[1].message as { options?: { suppressStamps?: boolean } }).options?.suppressStamps
+    ).toBe(true);
     expect(runCalls[1].transfer).toEqual([buf2]);
   });
 });
