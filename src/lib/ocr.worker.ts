@@ -18,10 +18,10 @@ import {
   readingOrder,
   resizeRegion,
   rotateRgbaBounded,
-  shouldSuppressRed,
+  shouldSuppressStamps,
   splitTallBoxes,
   splitWideBox,
-  suppressRedMarks,
+  suppressChromaticStamps,
   type Box,
 } from "./detect";
 import { boundedSize } from "./limits";
@@ -62,6 +62,8 @@ export type { LineResult, TableCellResult, TableResult };
 export type LayoutMode = "auto" | "notebook" | "line" | "scene";
 export type RunOptions = {
   denoise?: boolean;
+  suppressStamps?: boolean;
+  /** @deprecated Legacy alias for stamp/red-margin suppression. */
   suppressRed?: boolean;
   deskew?: boolean;
   blurBoost?: boolean;
@@ -1318,7 +1320,7 @@ if (typeof self !== "undefined") {
     latestJobId = jobId;
     const rgba = new Uint8ClampedArray(msg.rgba);
     const denoise = options?.denoise ?? true;
-    const suppressRed = shouldSuppressRed(mode, options?.suppressRed);
+    const suppressStamps = shouldSuppressStamps(mode, options?.suppressStamps ?? options?.suppressRed);
     const enableDeskew = options?.deskew ?? true;
     const enableBlurBoost = options?.blurBoost ?? msg.blurBoost ?? false;
     const useLm = options?.useLm;
@@ -1374,7 +1376,7 @@ if (typeof self !== "undefined") {
         workRgba = applySoftBlurBoost(workRgba);
       }
 
-      const lum = suppressRedMarks(workRgba, workW, workH, suppressRed);
+      const lum = suppressChromaticStamps(workRgba, workW, workH, { suppress: suppressStamps });
       const { fl: rawGray } = flatten(lum, workW, workH, denoise);
       if (latestJobId !== jobId) return;
 

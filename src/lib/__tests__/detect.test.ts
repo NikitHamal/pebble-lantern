@@ -10,9 +10,11 @@ import {
   readingOrder,
   rotateGray,
   shouldSuppressRed,
+  shouldSuppressStamps,
   splitBoxBySoftValley,
   splitTallBoxes,
   splitWideBox,
+  suppressChromaticStamps,
   suppressRedMarks,
   unrotateBox,
   type Box,
@@ -84,6 +86,154 @@ describe("suppressRedMarks & mode gating", () => {
     expect(shouldSuppressRed("notebook")).toBe(true);
     expect(shouldSuppressRed("notebook", true)).toBe(true);
     expect(shouldSuppressRed("notebook", false)).toBe(false);
+  });
+});
+
+describe("suppressChromaticStamps & shouldSuppressStamps", () => {
+  it("softly lifts red, pink, blue, and violet stamps toward paper white while keeping overlapping black ink dark", () => {
+    const w = 20,
+      h = 20;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      // Off-white paper (245)
+      rgba[i * 4] = 245;
+      rgba[i * 4 + 1] = 245;
+      rgba[i * 4 + 2] = 245;
+      rgba[i * 4 + 3] = 255;
+    }
+
+    const paint = (x: number, y: number, r: number, g: number, b: number) => {
+      const p = (y * w + x) * 4;
+      rgba[p] = r;
+      rgba[p + 1] = g;
+      rgba[p + 2] = b;
+    };
+
+    // Place small stamp patches well under 12% total coverage (16 / 400 = 4%)
+    const redIdx = 2 * w + 2;
+    paint(2, 2, 190, 30, 30); // red stamp -> raw lum ~78
+    const pinkIdx = 2 * w + 6;
+    paint(6, 2, 225, 135, 155); // pink stamp -> raw lum ~164
+    const blueIdx = 2 * w + 10;
+    paint(10, 2, 40, 70, 200); // blue stamp -> raw lum ~76
+    const violetIdx = 2 * w + 14;
+    paint(14, 2, 130, 55, 185); // violet stamp -> raw lum ~92
+
+    // Dark black ink overlapped by semi-transparent blue stamp (mx = 60 <= minVal 75)
+    const overlappedBlackIdx = 6 * w + 10;
+    paint(10, 6, 22, 24, 60);
+    // Pure black printed text
+    const blackIdx = 6 * w + 6;
+    paint(6, 6, 25, 25, 25);
+
+    const plain = suppressChromaticStamps(rgba, w, h, false);
+    const suppressed = suppressChromaticStamps(rgba, w, h);
+
+    // All four chromatic stamp hues are lifted strongly toward paper white (245)
+    expect(suppressed[redIdx]).toBeGreaterThan(200);
+    expect(suppressed[redIdx]).toBeGreaterThan(plain[redIdx] + 100);
+    expect(suppressed[pinkIdx]).toBeGreaterThan(225);
+    expect(suppressed[pinkIdx]).toBeGreaterThan(plain[pinkIdx] + 50);
+    expect(suppressed[blueIdx]).toBeGreaterThan(205);
+    expect(suppressed[blueIdx]).toBeGreaterThan(plain[blueIdx] + 100);
+    expect(suppressed[violetIdx]).toBeGreaterThan(200);
+    expect(suppressed[violetIdx]).toBeGreaterThan(plain[violetIdx] + 90);
+
+    // Overlapping black ink and pure black ink remain untouched and dark
+    expect(suppressed[overlappedBlackIdx]).toBe(plain[overlappedBlackIdx]);
+    expect(suppressed[overlappedBlackIdx]).toBeLessThan(40);
+    expect(suppressed[blackIdx]).toBe(25);
+    // Paper stays unchanged
+    expect(suppressed[0]).toBe(245);
+  });
+
+  it("returns standard luminance unchanged when chromatic coverage exceeds maxFrac (0.12)", () => {
+    const w = 20,
+      h = 20;
+    const n = w * h;
+
+    // Case 1: Dense pink security background (100% > 12%)
+    const pinkPage = new Uint8ClampedArray(n * 4);
+    for (let i = 0; i < n; i++) {
+      pinkPage[i * 4] = 235;
+      pinkPage[i * 4 + 1] = 185;
+      pinkPage[i * 4 + 2] = 195;
+      pinkPage[i * 4 + 3] = 255;
+    }
+    expect(Array.from(suppressChromaticStamps(pinkPage, w, h))).toEqual(
+      Array.from(suppressChromaticStamps(pinkPage, w, h, false))
+    );
+
+    // Case 2: All-blue handwritten page (15% > 12% blue ballpoint strokes)
+    const blueHandwritten = new Uint8ClampedArray(n * 4);
+    for (let i = 0; i < n; i++) {
+      blueHandwritten[i * 4] = 248;
+      blueHandwritten[i * 4 + 1] = 248;
+      blueHandwritten[i * 4 + 2] = 248;
+      blueHandwritten[i * 4 + 3] = 255;
+    }
+    // 60 blue pixels out of 400 = 15% > 12%
+    for (let i = 0; i < 60; i++) {
+      blueHandwritten[i * 4] = 35;
+      blueHandwritten[i * 4 + 1] = 65;
+      blueHandwritten[i * 4 + 2] = 180;
+    }
+    expect(Array.from(suppressChromaticStamps(blueHandwritten, w, h))).toEqual(
+      Array.from(suppressChromaticStamps(blueHandwritten, w, h, false))
+    );
+  });
+
+  it("keeps pure grayscale inputs unchanged and applies soft chroma ramp near chromaThresh", () => {
+    const w = 10,
+      h = 10;
+    const grayRgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      const v = (i * 2) % 255;
+      grayRgba[i * 4] = v;
+      grayRgba[i * 4 + 1] = v;
+      grayRgba[i * 4 + 2] = v;
+      grayRgba[i * 4 + 3] = 255;
+    }
+    const out = suppressChromaticStamps(grayRgba, w, h);
+    for (let i = 0; i < w * h; i++) {
+      expect(out[i]).toBe((i * 2) % 255);
+    }
+
+    // Soft ramp: moderate chroma (chroma=48 => w=0.5) should lift less than high chroma (chroma=120 => w=1.0)
+    const rampRgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      rampRgba[i * 4] = 240;
+      rampRgba[i * 4 + 1] = 240;
+      rampRgba[i * 4 + 2] = 240;
+      rampRgba[i * 4 + 3] = 255;
+    }
+    // Moderate blue chroma: r=120, g=120, b=168 -> chroma=48, b-g=48 > 16.8, w=0.5
+    rampRgba[4] = 120;
+    rampRgba[5] = 120;
+    rampRgba[6] = 168;
+    // Strong blue chroma: r=48, g=48, b=168 -> chroma=120, w=1.0
+    rampRgba[8] = 48;
+    rampRgba[9] = 48;
+    rampRgba[10] = 168;
+
+    const rampOut = suppressChromaticStamps(rampRgba, w, h);
+    const rampPlain = suppressChromaticStamps(rampRgba, w, h, false);
+    expect(rampOut[1]).toBeGreaterThan(rampPlain[1]);
+    expect(rampOut[1]).toBeLessThan(rampOut[2]);
+    expect(rampOut[2]).toBeGreaterThan(200);
+  });
+
+  it("enables stamp suppression by default in auto and notebook modes, honors opt-out, and disables in line/scene modes", () => {
+    expect(shouldSuppressStamps("auto")).toBe(true);
+    expect(shouldSuppressStamps("auto", true)).toBe(true);
+    expect(shouldSuppressStamps("auto", false)).toBe(false);
+    expect(shouldSuppressStamps("notebook")).toBe(true);
+    expect(shouldSuppressStamps("notebook", true)).toBe(true);
+    expect(shouldSuppressStamps("notebook", false)).toBe(false);
+    expect(shouldSuppressStamps("line")).toBe(false);
+    expect(shouldSuppressStamps("line", true)).toBe(false);
+    expect(shouldSuppressStamps("scene")).toBe(false);
+    expect(shouldSuppressStamps("scene", true)).toBe(false);
   });
 });
 
