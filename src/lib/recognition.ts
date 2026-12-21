@@ -28,16 +28,74 @@ export type Groups = {
 };
 
 export const REVIEW_CONFIDENCE_THRESHOLD = 0.85;
+export const DEFAULT_LM_DEVANAGARI_THRESHOLD = 0.5;
 export const DEFAULT_BORDER_FILL = 250;
 export const PAD_PIXEL_VALUE = 250 / 255;
 export const BATCH_MAX_SIZE = 8;
 export const BATCH_MAX_WIDTH_RATIO = 1.25;
 export const MODEL_STRIDE_W = 4;
+export const SINGLE_THREAD_MAX_BATCH_WIDTH = 160;
+export const SINGLE_THREAD_MAX_WIDTH_RATIO = 1.05;
 
 export type WidthBucket<T extends { outW: number }> = {
   width: number;
   items: T[];
 };
+
+export type BatchPolicy = {
+  maxBatchSize: number;
+  maxWidthRatio: number;
+  narrowMaxBatchSize: number;
+  narrowMaxWidth: number;
+  narrowMaxWidthRatio: number;
+};
+
+export type BatchRuntimeContext = {
+  numThreads?: number;
+  executionProvider?: string;
+};
+
+/** Resolves the width-bucketing batch policy from model capabilities and active ORT thread/provider state.
+ *  Multi-threaded WASM (`numThreads > 1`) and WebGPU enable full width-bucketed batching (`<= 8`, ratio `1.25`).
+ *  Single-threaded WASM disables variable-width batching on wide crops (`maxBatchSize = 1`) and allows
+ *  tight-ratio batching (`<= 1.05`) only on narrow crops (`outW <= 160`). */
+export function resolveBatchPolicy(
+  session: { inputNames: readonly string[] },
+  ort?: { env?: { wasm?: { numThreads?: number } } },
+  runtime?: BatchRuntimeContext
+): BatchPolicy {
+  if (!session.inputNames.includes("widths")) {
+    return {
+      maxBatchSize: 1,
+      maxWidthRatio: 1,
+      narrowMaxBatchSize: 1,
+      narrowMaxWidth: 0,
+      narrowMaxWidthRatio: 1,
+    };
+  }
+  const isWebGpu = runtime?.executionProvider?.toLowerCase() === "webgpu";
+  const rawThreads = runtime?.numThreads ?? ort?.env?.wasm?.numThreads;
+  const numThreads =
+    typeof rawThreads === "number" && Number.isFinite(rawThreads) && rawThreads > 0 ? rawThreads : 1;
+
+  if (isWebGpu || numThreads > 1) {
+    return {
+      maxBatchSize: BATCH_MAX_SIZE,
+      maxWidthRatio: BATCH_MAX_WIDTH_RATIO,
+      narrowMaxBatchSize: BATCH_MAX_SIZE,
+      narrowMaxWidth: Infinity,
+      narrowMaxWidthRatio: BATCH_MAX_WIDTH_RATIO,
+    };
+  }
+
+  return {
+    maxBatchSize: 1,
+    maxWidthRatio: 1,
+    narrowMaxBatchSize: BATCH_MAX_SIZE,
+    narrowMaxWidth: SINGLE_THREAD_MAX_BATCH_WIDTH,
+    narrowMaxWidthRatio: SINGLE_THREAD_MAX_WIDTH_RATIO,
+  };
+}
 
 /** Groups crops into tight width buckets (each item within `maxWidthRatio` of bucket width)
  *  of up to `maxBatchSize` items. Wide outliers naturally form single-item (`batch=1`) buckets. */
@@ -66,6 +124,29 @@ export function groupWidthBuckets<T extends { outW: number }>(
   }
   buckets.push({ width: cur[cur.length - 1].outW, items: cur });
   return buckets;
+}
+
+/** Groups crops according to a runtime `BatchPolicy`, keeping wide crops at `batch=1` on single-threaded WASM. */
+export function groupWidthBucketsWithPolicy<T extends { outW: number }>(
+  items: readonly T[],
+  policy: BatchPolicy
+): WidthBucket<T>[] {
+  if (items.length === 0) return [];
+  if (policy.maxBatchSize > 1) {
+    return groupWidthBuckets(items, policy.maxBatchSize, policy.maxWidthRatio);
+  }
+  if (policy.narrowMaxBatchSize > 1 && policy.narrowMaxWidth > 0) {
+    const narrow: T[] = [];
+    const wide: T[] = [];
+    for (const item of items) {
+      if (item.outW <= policy.narrowMaxWidth) narrow.push(item);
+      else wide.push(item);
+    }
+    const narrowBuckets = groupWidthBuckets(narrow, policy.narrowMaxBatchSize, policy.narrowMaxWidthRatio);
+    const wideBuckets: WidthBucket<T>[] = wide.map((item) => ({ width: item.outW, items: [item] }));
+    return [...narrowBuckets, ...wideBuckets];
+  }
+  return items.map((item) => ({ width: item.outW, items: [item] }));
 }
 
 /** Computes the valid output timestep count for a crop of width `outW` inside a padded batch. */
@@ -445,17 +526,113 @@ export function scriptDecode(
   return decodeWithProbs(d, T, K, g, relaxOrtho).ids;
 }
 
-/** Single-pass CTC decode and path scoring reusing softmax probabilities from `scriptDecode`.
- *  Separates non-blank and blank mean log-probabilities so extra blank padding frames do not
- *  penalize short tokens during pad-TTA retry selection. */
-export function decodeAndSummarize(
+export type DecodedSummary = {
+  text: string;
+  conf: number;
+  score: number;
+};
+
+export type DecodedSummaryWithProbs = DecodedSummary & {
+  ids: Int32Array;
+  probs: Float32Array;
+  logNorm: Float64Array;
+};
+
+export type DevanagariScriptGateResult = {
+  allowLm: boolean;
+  devanagariMass: number;
+  script: "dev" | "lat" | "num" | "other";
+};
+
+/** Evaluates whether a decoded line should be routed to the Nepali Devanagari CharLM.
+ *  Reuses softmax probabilities and `scriptDecode` token IDs to avoid extra allocations.
+ *  Skips CharLM when `scriptDecode` marks the line as Latin or numeric, or when the
+ *  Devanagari probability mass ratio across active frames falls below `threshold`. */
+export function evaluateDevanagariScriptGate(
+  probs: Float32Array,
+  ids: Int32Array,
+  T: number,
+  K: number,
+  g: Groups,
+  threshold = DEFAULT_LM_DEVANAGARI_THRESHOLD
+): DevanagariScriptGateResult {
+  if (T <= 0 || K <= 1 || g.dev.size === 0) {
+    return { allowLm: false, devanagariMass: 0, script: "other" };
+  }
+
+  let prev = 0;
+  let devChars = 0;
+  let latChars = 0;
+  let numChars = 0;
+  for (let t = 0; t < T; t++) {
+    const id = ids[t];
+    if (id !== 0 && id !== prev && id !== g.space) {
+      if (g.dev.has(id)) devChars++;
+      else if (g.lat.has(id)) latChars++;
+      else if (g.adig.has(id) || g.ddig.has(id)) numChars++;
+    }
+    prev = id;
+  }
+
+  let script: "dev" | "lat" | "num" | "other";
+  if (devChars === 0) {
+    if (latChars > 0 && latChars >= numChars) script = "lat";
+    else if (numChars > 0) script = "num";
+    else script = "other";
+  } else if (latChars > devChars || latChars + numChars > devChars) {
+    script = latChars >= numChars ? "lat" : "num";
+  } else {
+    script = "dev";
+  }
+
+  let devMassSum = 0;
+  let totalMassSum = 0;
+  let activeFrames = 0;
+  for (let t = 0; t < T; t++) {
+    const id = ids[t];
+    if (id === 0 || id === g.space) continue;
+    activeFrames++;
+    const base = t * K;
+    let frameDev = 0;
+    for (const k of g.dev) {
+      if (k < K) frameDev += probs[base + k];
+    }
+    const blankAndSpace = probs[base] + (g.space > 0 && g.space < K ? probs[base + g.space] : 0);
+    const frameNonBlank = Math.max(0, 1 - blankAndSpace);
+    devMassSum += frameDev;
+    totalMassSum += frameNonBlank;
+  }
+
+  if (activeFrames === 0) {
+    for (let t = 0; t < T; t++) {
+      const base = t * K;
+      let frameDev = 0;
+      for (const k of g.dev) {
+        if (k < K) frameDev += probs[base + k];
+      }
+      const blankAndSpace = probs[base] + (g.space > 0 && g.space < K ? probs[base + g.space] : 0);
+      const frameNonBlank = Math.max(0, 1 - blankAndSpace);
+      devMassSum += frameDev;
+      totalMassSum += frameNonBlank;
+    }
+  }
+
+  const devanagariMass = totalMassSum > 0 ? Math.min(1, devMassSum / totalMassSum) : 0;
+  const allowLm =
+    (script === "dev" || (script === "other" && activeFrames === 0)) && devanagariMass >= threshold;
+  return { allowLm, devanagariMass, script };
+}
+
+/** Single-pass CTC decode and path scoring returning the reusable softmax probabilities,
+ *  log-normalization constants, and script-decoded token IDs from `decodeWithProbs`. */
+export function decodeAndSummarizeWithProbs(
   d: Float32Array,
   T: number,
   K: number,
   g: Groups,
   chars: string,
   relaxOrtho = false
-): { text: string; conf: number; score: number } {
+): DecodedSummaryWithProbs {
   const { ids, P, logNorm } = decodeWithProbs(d, T, K, g, relaxOrtho);
   const vocabulary = Array.from(chars);
   let prev = 0,
@@ -487,7 +664,22 @@ export function decodeAndSummarize(
   const score = nonBlank
     ? nonBlankLogp / nonBlank + (blank ? blankLogp / blank : 0)
     : -Infinity;
-  return { text: text.normalize("NFC"), conf: n ? conf / n : 0, score };
+  return { text: text.normalize("NFC"), conf: n ? conf / n : 0, score, ids, probs: P, logNorm };
+}
+
+/** Single-pass CTC decode and path scoring reusing softmax probabilities from `scriptDecode`.
+ *  Separates non-blank and blank mean log-probabilities so extra blank padding frames do not
+ *  penalize short tokens during pad-TTA retry selection. */
+export function decodeAndSummarize(
+  d: Float32Array,
+  T: number,
+  K: number,
+  g: Groups,
+  chars: string,
+  relaxOrtho = false
+): DecodedSummary {
+  const { text, conf, score } = decodeAndSummarizeWithProbs(d, T, K, g, chars, relaxOrtho);
+  return { text, conf, score };
 }
 
 /** Score the selected CTC path using separate mean log-probabilities for non-blank and blank
