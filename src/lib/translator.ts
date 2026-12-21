@@ -15,7 +15,12 @@ import {
   parseBsDate,
 } from "./nepaliGazetteer";
 import { translateLegalPhrase } from "./nepaliLegalGlossary";
-import { ensureTableCells, rebuildTableDerived, type TableResult } from "./table";
+import {
+  ensureTableCells,
+  rebuildTableDerived,
+  resolveColumnHeaderContext,
+  type TableResult,
+} from "./table";
 
 export type ProtectedEntityKind = "district" | "local_level" | "person" | "date" | "amount" | "other";
 
@@ -403,15 +408,6 @@ export async function translateTable(
   options?: TableTranslationOptions
 ): Promise<TableTranslationResult> {
   const cells = ensureTableCells(table);
-  const headerByCol = new Map<number, string>();
-  for (const cell of cells) {
-    if (cell.row === 0 && cell.text.trim()) {
-      const span = Math.max(1, cell.colSpan || 1);
-      for (let c = cell.col; c < cell.col + span; c++) {
-        headerByCol.set(c, cell.text.trim());
-      }
-    }
-  }
 
   const nextCells = cells.map((cell) => ({ ...cell }));
   const pendingIndices: number[] = [];
@@ -425,7 +421,7 @@ export async function translateTable(
       cell.english = "";
       continue;
     }
-    const header = cell.row > 0 ? headerByCol.get(cell.col) : undefined;
+    const header = resolveColumnHeaderContext(cells, cell.row, cell.col);
     const deterministic = tryNormalizeDeterministicCell(trimmed, {
       district: options?.district,
       header,
@@ -475,7 +471,11 @@ export async function translateTable(
         error = error || "External translator altered batched cell delimiters.";
         for (let k = 0; k < pendingIndices.length; k++) {
           const idx = pendingIndices[k];
-          const header = nextCells[idx].row > 0 ? headerByCol.get(nextCells[idx].col) : undefined;
+          const header = resolveColumnHeaderContext(
+            cells,
+            nextCells[idx].row,
+            nextCells[idx].col
+          );
           nextCells[idx].english = normalizeTableCellOffline(pendingTexts[k], {
             district: options?.district,
             header,

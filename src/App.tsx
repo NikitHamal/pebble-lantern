@@ -45,6 +45,7 @@ import { nextPageRotation, rotateCanvas90, type PageRotation } from "./lib/pageR
 import {
   ensureTableCells,
   rebuildTableDerived,
+  resolveColumnHeaderContext,
   stripMarkdownTables,
   updateTableCell,
 } from "./lib/table";
@@ -160,18 +161,9 @@ function hydrateTablesOffline(
 
   return tables.map((tbl) => {
     const cells = ensureTableCells(tbl);
-    const headerByCol = new Map<number, string>();
-    for (const cell of cells) {
-      if (cell.row === 0 && cell.text.trim()) {
-        const span = Math.max(1, cell.colSpan || 1);
-        for (let c = cell.col; c < cell.col + span; c++) {
-          headerByCol.set(c, cell.text.trim());
-        }
-      }
-    }
     const hydratedCells = cells.map((cell) => {
       if (cell.englishOverridden && cell.english !== undefined) return cell;
-      const header = cell.row > 0 ? headerByCol.get(cell.col) : undefined;
+      const header = resolveColumnHeaderContext(cells, cell.row, cell.col);
       return {
         ...cell,
         english: normalizeCell(cell.text, { district, header, entities }),
@@ -1196,12 +1188,7 @@ export default function App() {
         const nextText = patch.text;
         const targetTable = activePageCache.tables[tableIndex];
         const cells = targetTable ? ensureTableCells(targetTable) : [];
-        const headerCell =
-          row > 0
-            ? cells.find(
-                (c) => c.row === 0 && col >= c.col && col < c.col + Math.max(1, c.colSpan || 1)
-              )
-            : undefined;
+        const header = resolveColumnHeaderContext(cells, row, col);
         const distField = activePageCache.fields.find((f) => f.key === "district");
         const district = distField?.english?.trim() || distField?.nepali?.trim() || undefined;
         const entities = collectEntitiesFromFields(activePageCache.fields);
@@ -1230,7 +1217,7 @@ export default function App() {
           if (!mountedRef.current) return;
           const offlineEnglish = normalizeTableCellOffline(nextText, {
             district,
-            header: headerCell?.text,
+            header,
             entities,
           });
           updateDoc(targetDocId, (d) => {

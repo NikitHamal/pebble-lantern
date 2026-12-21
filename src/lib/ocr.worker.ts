@@ -52,8 +52,8 @@ import {
 } from "./recognition";
 import {
   boxInsideTables,
+  buildTableDerivedFromCells,
   detectTables,
-  toMarkdownTable,
   type TableCellResult,
   type TableResult,
 } from "./table";
@@ -1497,7 +1497,6 @@ if (typeof self !== "undefined") {
         for (let ti = 0; ti < detectedTables.length; ti++) {
           if (latestJobId !== jobId) return;
           const tbl = detectedTables[ti];
-          const grid: string[][] = Array.from({ length: tbl.rows }, () => Array(tbl.cols).fill(""));
           const cellResults: TableCellResult[] = [];
           const cellCropInputs: BatchBoxInput[] = [];
           const cellCropRanges: [number, number][] = [];
@@ -1579,9 +1578,6 @@ if (typeof self !== "undefined") {
               }
             }
             const text = parts.join(" ").trim();
-            if (cell.row >= 0 && cell.row < tbl.rows && cell.col >= 0 && cell.col < tbl.cols) {
-              grid[cell.row][cell.col] = text;
-            }
             const linesForMeta = keptCellLines.length > 0 ? keptCellLines : mappedCellLines;
             const cropBoxes = cell.cropBoxes.map(mapBox);
             let recognitionBox: Box = mapBox(cell.cellBox);
@@ -1634,19 +1630,12 @@ if (typeof self !== "undefined") {
             post({ type: "lines", jobId, lines: tableBatchLines });
           }
 
-          const markdown = toMarkdownTable(grid);
-          for (const cell of cellResults) {
-            if (!cell.text) continue;
-            const rStart = Math.max(0, cell.row);
-            const cStart = Math.max(0, cell.col);
-            const rEnd = Math.min(tbl.rows, cell.row + Math.max(1, cell.rowSpan));
-            const cEnd = Math.min(tbl.cols, cell.col + Math.max(1, cell.colSpan));
-            for (let r = rStart; r < rEnd; r++) {
-              for (let c = cStart; c < cEnd; c++) {
-                if (!grid[r][c]) grid[r][c] = cell.text;
-              }
-            }
-          }
+          const { grid, markdown } = buildTableDerivedFromCells(
+            cellResults,
+            tbl.rows,
+            tbl.cols,
+            false
+          );
           const tRes: TableResult = {
             box: mapBox(tbl.box),
             rows: tbl.rows,
