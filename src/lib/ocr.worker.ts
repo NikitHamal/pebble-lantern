@@ -538,9 +538,9 @@ async function getDetector(baseUrl: string, jobId: number): Promise<ort.Inferenc
   return detectorPromise;
 }
 
-/** Lazily loads, SHA-256 verifies, caches, and decompresses the optional character LM inside the worker.
- *  Returns null silently if the asset is absent, fails integrity checks, or cannot be parsed so callers
- *  fall back cleanly to greedy decoding + 4-pass Devanagari orthographic repair.
+/** Lazily loads, SHA-256 verifies, caches, and decompresses the optional character LM (GLM1 binary or
+ *  legacy JSON) inside the worker. Returns null silently if the asset is absent, fails integrity checks,
+ *  or cannot be parsed so callers fall back cleanly to greedy decoding + 4-pass Devanagari orthographic repair.
  *  On transient failure, clears `lmPromise` and applies exponential backoff so later pages can recover
  *  without repeating failed fetches for every line in the same batch. */
 export async function getLanguageModel(baseUrl: string): Promise<CharLM | null> {
