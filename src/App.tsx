@@ -52,6 +52,7 @@ import { nextPageRotation, rotateCanvas90, type PageRotation } from "./lib/pageR
 import {
   ensureTableCells,
   rebuildTableDerived,
+  resolveColumnHeaderContext,
   updateTableCell,
 } from "./lib/table";
 import { ScanCanvas } from "./components/ScanCanvas";
@@ -196,10 +197,9 @@ function hydrateTablesOffline(
 
   return tables.map((tbl) => {
     const cells = ensureTableCells(tbl);
-    const headerByCol = buildTableHeaderMap(cells);
     const hydratedCells = cells.map((cell) => {
       if (cell.englishOverridden && cell.english !== undefined) return cell;
-      const header = cell.row > 0 ? headerByCol.get(cell.col) : undefined;
+      const header = resolveColumnHeaderContext(cells, cell.row, cell.col);
       return {
         ...cell,
         english: normalizeCell(cell.text, { district, header, entities }),
@@ -1429,13 +1429,7 @@ export default function App() {
               targetTable.cells && targetTable.cells.length > 0
                 ? targetTable.cells
                 : ensureTableCells(targetTable);
-            const headerCell =
-              row > 0
-                ? cells.find(
-                    (c) => c.row === 0 && col >= c.col && col < c.col + Math.max(1, c.colSpan || 1)
-                  )
-                : undefined;
-            const headerText = headerCell?.text.trim() || undefined;
+            const headerText = resolveColumnHeaderContext(cells, row, col);
             offlineEnglish = translatorMod.normalizeTableCellOffline(nextText, {
               district: activeDistrictContext,
               header: headerText,
@@ -1446,7 +1440,7 @@ export default function App() {
                 providerKey: activeProviderKey,
                 district: activeDistrictContext,
                 entitySignature,
-                header: row > 0 ? headerText : undefined,
+                header: headerText,
                 text: nextText,
               });
             }

@@ -1,7 +1,11 @@
 import React, { useState } from "react";
 import { Check, Copy, Table2 } from "lucide-react";
 import type { TableResult } from "../lib/ocrClient";
-import { ensureTableCells, toMarkdownTable } from "../lib/table";
+import {
+  ensureTableCells,
+  getPreferredEnglishTableMarkdown,
+  toMarkdownTable,
+} from "../lib/table";
 
 export type TableViewMode = "bilingual" | "english" | "nepali";
 
@@ -49,10 +53,7 @@ export const TablePreview: React.FC<TablePreviewProps> = ({
     const md =
       viewMode === "nepali"
         ? tbl.markdown?.trim() || toMarkdownTable(tbl.grid)
-        : tbl.englishMarkdown?.trim() ||
-          (tbl.englishGrid ? toMarkdownTable(tbl.englishGrid) : "") ||
-          tbl.markdown?.trim() ||
-          toMarkdownTable(tbl.grid);
+        : getPreferredEnglishTableMarkdown(tbl);
     await navigator.clipboard.writeText(md);
     setCopiedIdx(idx);
     setTimeout(() => setCopiedIdx((cur) => (cur === idx ? null : cur)), 1400);

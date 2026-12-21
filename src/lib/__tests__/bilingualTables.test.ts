@@ -7,7 +7,15 @@ import { parseDocument } from "../docParsers";
 import { buildExportPayload, buildMarkdown } from "../export";
 import type { LineResult, TableResult } from "../ocrClient";
 import { finalizeDocumentOrder, type DocBlock } from "../ocr.worker";
-import { stripMarkdownTables, toMarkdownTable, updateTableCell } from "../table";
+import {
+  buildTableDerivedFromCells,
+  getPreferredEnglishTableMarkdown,
+  rebuildTableDerived,
+  resolveColumnHeaderContext,
+  stripMarkdownTables,
+  toMarkdownTable,
+  updateTableCell,
+} from "../table";
 import {
   collectEntitiesFromFields,
   defaultOfflineTranslator,
@@ -312,5 +320,240 @@ describe("Unified editable bilingual table model", () => {
     expect(html).toContain('colspan="2"');
     expect(html).not.toContain("<script>");
     expect(html).toContain("Parcel &lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;Plot&quot;");
+  });
+
+  it("preserves untranslated cell text on partial edits across englishGrid, englishMarkdown, buildMarkdown, and buildExportPayload", async () => {
+    const untranslated: TableResult = {
+      box: [10, 100, 420, 120],
+      rows: 2,
+      cols: 3,
+      grid: [
+        ["कित्ता नं.", "क्षेत्रफल", "किसिम"],
+        ["४८२", "०-४-२-०", "अब्बल"],
+      ],
+      cells: [
+        { row: 0, col: 0, rowSpan: 1, colSpan: 1, text: "कित्ता नं." },
+        { row: 0, col: 1, rowSpan: 1, colSpan: 1, text: "क्षेत्रफल" },
+        { row: 0, col: 2, rowSpan: 1, colSpan: 1, text: "किसिम" },
+        { row: 1, col: 0, rowSpan: 1, colSpan: 1, text: "४८२" },
+        { row: 1, col: 1, rowSpan: 1, colSpan: 1, text: "०-४-२-०" },
+        { row: 1, col: 2, rowSpan: 1, colSpan: 1, text: "अब्बल" },
+      ],
+      markdown: toMarkdownTable([
+        ["कित्ता नं.", "क्षेत्रफल", "किसिम"],
+        ["४८२", "०-४-२-०", "अब्बल"],
+      ]),
+    };
+
+    // Simulate single-cell offline edit before full table translation finishes
+    const afterEdit = updateTableCell(untranslated, 1, 0, {
+      text: "४८९",
+      english: normalizeTableCellOffline("४८९"),
+      englishOverridden: false,
+    });
+
+    // All 5 untouched cells fall back to cell.text in englishGrid and englishMarkdown
+    expect(afterEdit.englishGrid).toEqual([
+      ["कित्ता नं.", "क्षेत्रफल", "किसिम"],
+      ["489", "०-४-२-०", "अब्बल"],
+    ]);
+    expect(afterEdit.englishMarkdown).toContain("| कित्ता नं. | क्षेत्रफल | किसिम |");
+    expect(afterEdit.englishMarkdown).toContain("| 489 | ०-४-२-० | अब्बल |");
+
+    // Untouched cells keep cell.english undefined so full translation still translates them later
+    expect(afterEdit.cells.find((c) => c.row === 0 && c.col === 0)?.english).toBeUndefined();
+    expect(afterEdit.cells.find((c) => c.row === 1 && c.col === 2)?.english).toBeUndefined();
+    expect(afterEdit.cells.find((c) => c.row === 1 && c.col === 0)?.english).toBe("489");
+
+    // Markdown export and JSON export both preserve all 5 untouched cells
+    const md = buildMarkdown("lalpurja.png", 1, "lalpurja", [], [], [afterEdit]);
+    expect(md).toContain("| कित्ता नं. | क्षेत्रफल | किसिम |");
+    expect(md).toContain("| 489 | ०-४-२-० | अब्बल |");
+
+    const payload = buildExportPayload({
+      file: "lalpurja.png",
+      page: 1,
+      pageCount: 1,
+      documentType: "lalpurja",
+      fields: [],
+      tables: [afterEdit],
+      lines: [],
+    });
+    expect(payload.tables[0].englishGrid).toEqual([
+      ["कित्ता नं.", "क्षेत्रफल", "किसिम"],
+      ["489", "०-४-२-०", "अब्बल"],
+    ]);
+    expect(payload.tables[0].englishMarkdown).toContain("| 489 | ०-४-२-० | अब्बल |");
+
+    // Even if a stale/blanked englishMarkdown is passed on a partially translated table,
+    // getPreferredEnglishTableMarkdown and buildMarkdown still emit the non-blanked fallback
+    const stalePartial: TableResult = {
+      ...afterEdit,
+      englishMarkdown: "|  |  |  |\n| --- | --- | --- |\n| 489 |  |  |",
+    };
+    const preferredMd = getPreferredEnglishTableMarkdown(stalePartial);
+    expect(preferredMd).toContain("| कित्ता नं. | क्षेत्रफल | किसिम |");
+    expect(preferredMd).toContain("| 489 | ०-४-२-० | अब्बल |");
+
+    // Subsequent full table translation still translates all untouched cells
+    const fullyTranslated = (await translateTable(afterEdit, defaultOfflineTranslator)).table;
+    expect(fullyTranslated.englishGrid?.[0][0]).toContain("Plot (Kitta) No.");
+    expect(fullyTranslated.englishGrid?.[1][0]).toBe("489");
+    expect(fullyTranslated.englishGrid?.[1][2]).toContain("Abal");
+  });
+
+  it("preserves manual empty English overrides (englishOverridden: true) across rebuildTableDerived, translateTable, and exports", async () => {
+    const base: TableResult = {
+      box: [10, 100, 320, 90],
+      rows: 2,
+      cols: 2,
+      grid: [
+        ["कित्ता नं.", "किसिम"],
+        ["४८२", "अब्बल"],
+      ],
+      cells: [
+        { row: 0, col: 0, rowSpan: 1, colSpan: 1, text: "कित्ता नं." },
+        { row: 0, col: 1, rowSpan: 1, colSpan: 1, text: "किसिम" },
+        { row: 1, col: 0, rowSpan: 1, colSpan: 1, text: "४८२" },
+        { row: 1, col: 1, rowSpan: 1, colSpan: 1, text: "अब्बल" },
+      ],
+      markdown: "",
+    };
+
+    // User intentionally clears English text of cell (1,1) to empty string
+    const cleared = updateTableCell(base, 1, 1, { english: "" });
+    const overriddenCell = cleared.cells.find((c) => c.row === 1 && c.col === 1);
+    expect(overriddenCell?.englishOverridden).toBe(true);
+    expect(overriddenCell?.english).toBe("");
+
+    // Overridden cell stays empty (does NOT fall back to "अब्बल"), while untouched cells fall back to Nepali text
+    expect(cleared.englishGrid).toEqual([
+      ["कित्ता नं.", "किसिम"],
+      ["४८२", ""],
+    ]);
+    expect(cleared.englishMarkdown).toContain("| ४८२ |  |");
+
+    // Re-running rebuildTableDerived and translateTable keeps the intentional empty override
+    const rebuilt = rebuildTableDerived(cleared);
+    expect(rebuilt.englishGrid?.[1][1]).toBe("");
+
+    const translated = (await translateTable(cleared, defaultOfflineTranslator)).table;
+    expect(translated.cells.find((c) => c.row === 1 && c.col === 1)?.englishOverridden).toBe(true);
+    expect(translated.cells.find((c) => c.row === 1 && c.col === 1)?.english).toBe("");
+    expect(translated.englishGrid?.[1][0]).toBe("482");
+    expect(translated.englishGrid?.[1][1]).toBe("");
+    expect(translated.englishMarkdown).toContain("| 482 |  |");
+
+    const md = buildMarkdown("lalpurja.png", 1, "lalpurja", [], [], [translated]);
+    expect(md).toContain("| 482 |  |");
+  });
+
+  it("resolves multi-row headers beneath a spanned banner for Terai area and pre-2036 B.S. dates in both translateTable and single-cell edits", async () => {
+    const multiRowLalpurja: TableResult = {
+      box: [10, 100, 480, 150],
+      rows: 3,
+      cols: 3,
+      grid: [
+        ["जग्गाको विवरण", "जग्गाको विवरण", "जग्गाको विवरण"],
+        ["कित्ता नं.", "क्षेत्रफल", "मिति (वि.सं.)"],
+        ["४८२", "०-५-१०", "2035-04-12"],
+      ],
+      cells: [
+        { row: 0, col: 0, rowSpan: 1, colSpan: 3, text: "जग्गाको विवरण" },
+        { row: 1, col: 0, rowSpan: 1, colSpan: 1, text: "कित्ता नं." },
+        { row: 1, col: 1, rowSpan: 1, colSpan: 1, text: "क्षेत्रफल" },
+        { row: 1, col: 2, rowSpan: 1, colSpan: 1, text: "मिति (वि.सं.)" },
+        { row: 2, col: 0, rowSpan: 1, colSpan: 1, text: "४८२" },
+        { row: 2, col: 1, rowSpan: 1, colSpan: 1, text: "०-५-१०" },
+        { row: 2, col: 2, rowSpan: 1, colSpan: 1, text: "2035-04-12" },
+      ],
+      markdown: "",
+    };
+
+    // 1. translateTable converts Terai 3-part area (0-5-10 Bigha-Kattha-Dhur = 1862.45 sq. m) and pre-2036 B.S. date
+    const translated = (
+      await translateTable(multiRowLalpurja, defaultOfflineTranslator, { district: "Jhapa" })
+    ).table;
+
+    const areaEnglish = translated.englishGrid?.[2][1] ?? "";
+    const dateEnglish = translated.englishGrid?.[2][2] ?? "";
+    expect(areaEnglish).toContain("0-5-10");
+    expect(areaEnglish).toContain("1862.45 sq. m");
+    expect(dateEnglish).toContain("2035-04-12 B.S.");
+    expect(dateEnglish).toContain("A.D.");
+
+    // 2. Single-cell edit path (handleChangeTableCell) uses resolveColumnHeaderContext + normalizeTableCellOffline
+    // and produces identical area and B.S. date conversions
+    const areaHeader = resolveColumnHeaderContext(multiRowLalpurja.cells, 2, 1);
+    const dateHeader = resolveColumnHeaderContext(multiRowLalpurja.cells, 2, 2);
+    expect(areaHeader).toContain("क्षेत्रफल");
+    expect(dateHeader).toContain("मिति (वि.सं.)");
+
+    const editedArea = normalizeTableCellOffline("०-५-१०", {
+      district: "Jhapa",
+      header: areaHeader,
+    });
+    const editedDate = normalizeTableCellOffline("2035-04-12", {
+      district: "Jhapa",
+      header: dateHeader,
+    });
+    expect(editedArea).toBe(areaEnglish);
+    expect(editedDate).toBe(dateEnglish);
+
+    // 3. Devanagari data rows below row 0 headers are never mistaken for column headers
+    const devanagariDataCells = [
+      { row: 0, col: 0, rowSpan: 1, colSpan: 1, text: "नाम" },
+      { row: 0, col: 1, rowSpan: 1, colSpan: 1, text: "ठेगाना" },
+      { row: 1, col: 0, rowSpan: 1, colSpan: 1, text: "राम बहादुर थापा" },
+      { row: 1, col: 1, rowSpan: 1, colSpan: 1, text: "अब्बल जग्गा" },
+      { row: 2, col: 0, rowSpan: 1, colSpan: 1, text: "सीता देवी" },
+      { row: 2, col: 1, rowSpan: 1, colSpan: 1, text: "दोयम जग्गा" },
+    ];
+    expect(resolveColumnHeaderContext(devanagariDataCells, 2, 0)).toBe("नाम");
+    expect(resolveColumnHeaderContext(devanagariDataCells, 2, 1)).toBe("ठेगाना");
+  });
+
+  it("preserves expanded rowSpan and colSpan slots in grid and englishGrid while keeping Markdown anchor-only", async () => {
+    const cells = [
+      { row: 0, col: 0, rowSpan: 1, colSpan: 3, text: "जग्गाको विवरण" },
+      { row: 1, col: 0, rowSpan: 2, colSpan: 1, text: "वडा ०३" },
+      { row: 1, col: 1, rowSpan: 1, colSpan: 1, text: "४८२" },
+      { row: 1, col: 2, rowSpan: 1, colSpan: 1, text: "अब्बल" },
+      { row: 2, col: 1, rowSpan: 1, colSpan: 1, text: "४८३" },
+      { row: 2, col: 2, rowSpan: 1, colSpan: 1, text: "दोयम" },
+    ];
+
+    // OCR worker shared builder expands spans in grid, keeps anchor-only in markdown
+    const workerDerived = buildTableDerivedFromCells(cells, 3, 3, false);
+    expect(workerDerived.grid[0]).toEqual(["जग्गाको विवरण", "जग्गाको विवरण", "जग्गाको विवरण"]);
+    expect(workerDerived.grid[1][0]).toBe("वडा ०३");
+    expect(workerDerived.grid[2][0]).toBe("वडा ०३");
+    expect(workerDerived.markdown.split("\n")[0]).toBe("| जग्गाको विवरण |  |  |");
+
+    const workerTable: TableResult = {
+      box: [10, 80, 420, 140],
+      rows: 3,
+      cols: 3,
+      grid: workerDerived.grid,
+      cells,
+      markdown: workerDerived.markdown,
+    };
+
+    // rebuildTableDerived preserves all expanded rowSpan and colSpan slots
+    const rebuilt = rebuildTableDerived(workerTable);
+    expect(rebuilt.grid).toEqual(workerDerived.grid);
+    expect(rebuilt.markdown).toBe(workerDerived.markdown);
+
+    // translateTable preserves expanded spans in both grid and englishGrid, and anchor-only in englishMarkdown
+    const translated = (await translateTable(workerTable, defaultOfflineTranslator)).table;
+    expect(translated.grid[0]).toEqual(["जग्गाको विवरण", "जग्गाको विवरण", "जग्गाको विवरण"]);
+    expect(translated.grid[2][0]).toBe("वडा ०३");
+
+    const bannerEn = translated.cells.find((c) => c.row === 0 && c.col === 0)!.english!;
+    const wardEn = translated.cells.find((c) => c.row === 1 && c.col === 0)!.english!;
+    expect(translated.englishGrid?.[0]).toEqual([bannerEn, bannerEn, bannerEn]);
+    expect(translated.englishGrid?.[1][0]).toBe(wardEn);
+    expect(translated.englishGrid?.[2][0]).toBe(wardEn);
+    expect(translated.englishMarkdown?.split("\n")[0]).toBe(`| ${bannerEn} |  |  |`);
   });
 });
