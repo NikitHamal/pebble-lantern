@@ -24,6 +24,7 @@ const ABBREVIATION_RULES: ReadonlyArray<readonly [RegExp, string]> = [
   [/(?<![\u0900-\u0963\u0966-\u097F])आ\.?\s*[बव]\.?(?![\u0900-\u0963\u0966-\u097F])/g, "Fiscal Year"],
   [/(?<![\u0900-\u0963\u0966-\u097F])प\.?\s*सं\.?(?![\u0900-\u0963\u0966-\u097F])/g, "Dispatch No."],
   [/(?<![\u0900-\u0963\u0966-\u097F])च\.?\s*नं\.?(?![\u0900-\u0963\u0966-\u097F])/g, "Ref. No."],
+  [/(?<![\u0900-\u0963\u0966-\u097F])(?:सि\.?\s*नं|क्र\.?\s*सं)\.?(?![\u0900-\u0963\u0966-\u097F])/g, "S.N."],
 ];
 
 /** Comprehensive deterministic Nepali -> English legal, tax, land, and administrative glossary. */
@@ -124,6 +125,7 @@ export const NEPALI_LEGAL_GLOSSARY: Readonly<Record<string, string>> = {
   "स्थायी ठेगाना": "Permanent Address",
   "अस्थायी ठेगाना": "Temporary Address",
   "जन्म स्थान": "Birth Place",
+  "ठेगाना": "Address",
   "वडा नम्बर": "Ward No.",
   "जिल्ला": "District",
   "प्रदेश": "Province",
@@ -180,6 +182,11 @@ export const NEPALI_LEGAL_GLOSSARY: Readonly<Record<string, string>> = {
   "जारी मिति": "Issue Date",
   "जन्म मिति": "Date of Birth",
   "प्रिन्ट मिति": "Print Date",
+  "दर्ता मिति": "Registration Date",
+  "भुक्तानी मिति": "Payment Date",
+  "कैफियत": "Remarks",
+  "जरिवाना": "Fine",
+  "बक्यौता": "Arrears",
   "मिति": "Date",
   "औंठाको छाप": "Thumb Impression",
   "दस्तखत": "Signature",
@@ -191,6 +198,9 @@ export const NEPALI_LEGAL_GLOSSARY: Readonly<Record<string, string>> = {
   "आमाको नाम": "Mother's Name",
   "पतिको नाम": "Husband's Name",
   "पत्नीको नाम": "Wife's Name",
+  "बाबुको नाम थर": "Father's Full Name",
+  "आमाको नाम थर": "Mother's Full Name",
+  "पति/पत्नीको नाम थर": "Spouse's Full Name",
   "नाम थर": "Full Name",
   "लिङ्ग": "Sex",
   "वंशज": "Descent",

@@ -14,6 +14,7 @@ import {
   parseAdDate,
   snapDistrict,
 } from "./nepaliGazetteer";
+import { repairCardLabels } from "./cardLabels";
 import { normalizeFieldValue } from "./fieldNormalizer";
 
 import {
@@ -31,6 +32,8 @@ export interface MatchedValue {
   prefixStripped?: boolean;
   suffixStripped?: boolean;
 }
+
+const ENGLISH_SIDE_RE = /Govern?i?ment\s+of\s+Nepal|Citizens?\s*hip\s+Certificate\s+No/i;
 
 const EMPTY_MATCH: MatchedValue = { value: "", line: null };
 
@@ -135,8 +138,13 @@ function stripAfter(text: string, regex: RegExp): string {
   return cleanVal(text.slice(m.index + m[0].length));
 }
 
+// `\b` never matches after Devanagari, so the end of a Nepali label is checked with a lookahead.
 const OTHER_FIELD_LABEL_RE =
-  /^(?:लि[ङ्गङग]+|[बव]डा\s*नं?\.?|ना\.?\s*प्र\.?|ना\.?\s*कि\.?|जन्म\s*(?:स्थान|मिति)|स्थायी|जिल्ला|उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?|कित्ता\s*नं|सिट\s*नं|क्षेत्रफल|किसिम|मिति|रसिद\s*नं|आर्थिक\s*[बव]र्ष|दर्?ज[ाो]|Sex|Ward\s*No|District|Date|Full\s*Name)\b/i;
+  /^(?:लि[ङ्गङग]+|[बव]डा\s*नं?\.?|ना\.?\s*प्र\.?|ना\.?\s*कि\.?|जन्म\s*(?:स्थान|मिति)|स्थायी|जिल्ला|उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?|कित्ता\s*नं|सिट\s*नं|क्षेत्रफल|किसिम|मिति|रसिद\s*नं|आर्थिक\s*[बव]र्ष|दर्?ज[ाो]|(?:Sex|Ward\s*No|District|Date|Full\s*Name)\b)(?![\u0900-\u0963])/i;
+
+/** A local-level type printed after its place name ("गोदावरी" + "गा.वि.स.") is part of the value. */
+const LOCAL_LEVEL_SUFFIX_RE =
+  /^(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|(?:उ\.?\s*)?(?:म\.?\s*)?न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)$/;
 
 function mergeLineResults(lines: LineResult[], joinedValue: string): LineResult {
   if (lines.length === 1) return lines[0];
@@ -179,21 +187,80 @@ function mergeLineResults(lines: LineResult[], joinedValue: string): LineResult 
   };
 }
 
+const centerY = (l: LineResult): number => l.box[1] + l.box[3] / 2;
+
+/** Orders boxes by printed row, then left to right, so a value one pixel higher than its label
+ *  does not end up before it. */
+function sortByRow(lines: LineResult[]): LineResult[] {
+  const rows: LineResult[][] = [];
+  for (const line of [...lines].sort((a, b) => centerY(a) - centerY(b))) {
+    const row = rows[rows.length - 1];
+    const first = row?.[0];
+    if (first && centerY(line) - centerY(first) <= 0.35 * Math.min(line.box[3], first.box[3])) row.push(line);
+    else rows.push([line]);
+  }
+  return rows.flatMap((row) => row.sort((a, b) => a.box[0] - b.box[0]));
+}
+
+/** Keeps the boxes on the anchor's own row. Padded boxes overlap the rows above and below, so a box
+ *  that lines up better with another label left of it belongs to that label. */
+function sameRow(anchor: LineResult, nearby: LineResult[], all: LineResult[]): LineResult[] {
+  const acy = centerY(anchor);
+  const labels = all.filter(
+    (l) =>
+      l !== anchor &&
+      Math.abs(l.box[0] - anchor.box[0]) <= Math.max(60, anchor.box[3] * 2) &&
+      Math.abs(centerY(l) - acy) > 0.4 * Math.min(l.box[3], anchor.box[3])
+  );
+  const own = nearby.filter((o) => {
+    const dy = Math.abs(centerY(o) - acy);
+    return !labels.some((l) => Math.abs(centerY(o) - centerY(l)) < dy);
+  });
+  if (own.length < 2) return own;
+  const closest = own.reduce((a, b) => (Math.abs(centerY(b) - acy) < Math.abs(centerY(a) - acy) ? b : a));
+  return own.filter(
+    (o) => Math.abs(centerY(o) - centerY(closest)) <= 0.5 * Math.min(o.box[3], closest.box[3])
+  );
+}
+
+/** Keeps "गा.वि.स." with the place when that is the only level printed in its label. Without it a former
+ *  V.D.C. would be translated as the municipality that later took its name. */
+function withVdc(match: MatchedValue): string {
+  const label = match.value ? (match.line?.text.split(match.value)[0] ?? "") : "";
+  const isVdc = /गा\.?\s*[बव]ि\.?\s*स/.test(label) && !/न\.?\s*पा|पालिका/.test(label);
+  return isVdc && !/गा\.?\s*[बव]ि|पालिका/.test(match.value) ? `${match.value} गा.वि.स.` : match.value;
+}
+
+/** Several people's certificates are often scanned on one page. Fields describe the first one only,
+ *  so a value missing there is never filled in from someone else's card. */
+function firstCertificate(lines: LineResult[]): LineResult[] {
+  const nextCard = (from: number, to: number, start: RegExp): number => {
+    let seen = 0;
+    for (let i = from; i < to; i++) if (start.test(lines[i].text.trim()) && ++seen === 2) return i;
+    return to;
+  };
+  const back = lines.findIndex((l) => ENGLISH_SIDE_RE.test(l.text));
+  const frontEnd = back >= 0 ? back : lines.length;
+  return [
+    ...lines.slice(0, nextCard(0, frontEnd, /^नेपाल[ीिा]?\s*नागरिकताको\s*प्रमाण\S*$/)),
+    ...lines.slice(frontEnd, nextCard(frontEnd, lines.length, /^Citizens?\s*hip\s+Certificate\s+No/i)),
+  ];
+}
+
 function findRightValue(anchor: LineResult, all: LineResult[]): MatchedValue {
   const [ax, ay, aw, ah] = anchor.box;
   if (!aw && !ah) return EMPTY_MATCH;
   const acy = ay + ah / 2;
   const axEnd = ax + aw;
-  const cands = all
-    .filter((o) => {
-      if (o === anchor) return false;
-      const [ox, oy, ow, oh] = o.box;
-      if (!ow && !oh) return false;
-      const ocy = oy + oh / 2;
-      const maxH = Math.max(ah, oh, 12);
-      return Math.abs(ocy - acy) <= maxH * 0.95 && ox >= axEnd - 24 && ox - axEnd <= Math.max(480, ah * 22);
-    })
-    .sort((a, b) => a.box[0] - b.box[0]);
+  const nearby = all.filter((o) => {
+    if (o === anchor) return false;
+    const [ox, oy, ow, oh] = o.box;
+    if (!ow && !oh) return false;
+    const ocy = oy + oh / 2;
+    const maxH = Math.max(ah, oh, 12);
+    return Math.abs(ocy - acy) <= maxH * 0.95 && ox >= axEnd - 24 && ox - axEnd <= Math.max(480, ah * 22);
+  });
+  const cands = sameRow(anchor, nearby, all).sort((a, b) => a.box[0] - b.box[0]);
 
   const collected: string[] = [];
   const collectedLines: LineResult[] = [];
@@ -208,7 +275,8 @@ function findRightValue(anchor: LineResult, all: LineResult[]): MatchedValue {
       prevEnd = Math.max(prevEnd, cand.box[0] + cand.box[2]);
       continue;
     }
-    const isLabel = OTHER_FIELD_LABEL_RE.test(text) || /[:：]\s*$/.test(text);
+    const isPlaceSuffix = collected.length > 0 && LOCAL_LEVEL_SUFFIX_RE.test(text);
+    const isLabel = !isPlaceSuffix && (OTHER_FIELD_LABEL_RE.test(text) || /[:：]\s*$/.test(text));
     if (isLabel) break;
 
     const [ox, , ow, oh] = cand.box;
@@ -229,7 +297,12 @@ function findRightValue(anchor: LineResult, all: LineResult[]): MatchedValue {
   return value ? { value, line: mergeLineResults(collectedLines, value) } : EMPTY_MATCH;
 }
 
-function matchVal(lines: LineResult[], regex: RegExp, cutRegex?: RegExp): MatchedValue {
+function matchVal(
+  lines: LineResult[],
+  regex: RegExp,
+  cutRegex?: RegExp,
+  accept?: (value: string) => boolean
+): MatchedValue {
   for (const l of lines) {
     if (regex.test(l.text)) {
       let v = stripAfter(l.text, regex);
@@ -247,7 +320,7 @@ function matchVal(lines: LineResult[], regex: RegExp, cutRegex?: RegExp): Matche
         v = cleanVal(v.replace(cutRegex, ""));
         if (v !== beforeCut) suffixStripped = true;
       }
-      if (v) {
+      if (v && (!accept || accept(v))) {
         return {
           value: v,
           line: srcLine ?? l,
@@ -495,7 +568,8 @@ export function parseDocument(
   forcedType?: DocType,
   tables: TableResult[] = []
 ): ParsedDocument {
-  const sorted = [...lines].sort((a, b) => a.box[1] - b.box[1] || a.box[0] - b.box[0]);
+  const allLines = sortByRow(lines);
+  const sorted = allLines;
   const autoType = detectDocType(sorted);
   const docType = forcedType || autoType;
   const avgConfidence = sorted.length
@@ -505,26 +579,40 @@ export function parseDocument(
   let fields: ExtractedField[] = [];
 
   if (docType === "citizenship") {
+    const sorted = firstCertificate(allLines);
     const joined = sorted.map((l) => l.text).join(" ");
 
     // Locate Nepali front vs English back vs Officer block
-    const backIdx = sorted.findIndex((l) => /Govern?i?ment\s+of\s+Nepal|Citizens?\s*hip\s+Certificate\s+No/i.test(l.text));
-    const frontLines = backIdx >= 0 ? sorted.slice(0, backIdx) : sorted;
+    const backIdx = sorted.findIndex((l) => ENGLISH_SIDE_RE.test(l.text));
+    const frontLines = repairCardLabels(
+      // Abbreviation dots are printed as small rings on newer cards.
+      (backIdx >= 0 ? sorted.slice(0, backIdx) : sorted).map((l) =>
+        /[°॰]/.test(l.text) ? { ...l, text: l.text.replace(/[°॰]/g, ".") } : l
+      )
+    );
     const backLines = backIdx >= 0 ? sorted.slice(backIdx) : [];
     const officerIdx = sorted.findIndex((l) => /जारी\s*ग[र्र]?ने\s*अधिकार|अधिकारिको|प्रशासकीय\s*अधिकृत/.test(l.text));
     const officerLines = officerIdx >= 0 ? sorted.slice(Math.max(0, officerIdx - 1)) : [];
 
     // Citizenship No. (Nepali front or English back)
+    // The holder's number is printed above the father's row, which has its own number.
+    const hasDigit = (v: string) => /[०-९0-9]/.test(v);
+    const firstFatherIdx = frontLines.findIndex((l) => /[बव]ा[बव][ु्]?को\s*नाम/.test(l.text));
+    const fatherTop = firstFatherIdx >= 0 ? frontLines[firstFatherIdx] : null;
+    const holderLines = fatherTop
+      ? frontLines.filter((l) => centerY(l) < centerY(fatherTop) - 0.5 * fatherTop.box[3])
+      : frontLines;
     const noMatch = firstMatch(
-      matchVal(frontLines, /ना\.?\s*प्र\.?\s*नं?\.?\s*[:：\-/]?/),
+      matchVal(holderLines, /ना\.?\s*प्र\.?\s*नं?\.?\s*[:：\-/]?/, undefined, hasDigit),
       matchVal(backLines, /Citizens?\s*hip\s*Certificate\s*No\.?\s*[:：\-]?/i),
-      matchRegexInLines(sorted, joined, /[०-९0-9]{1,3}[-/][०-९0-9]{1,3}[-/][०-९0-9]{2,4}[-/][०-९0-9]{2,6}/)
+      matchRegexInLines(sorted, joined, /[०-९0-9]{1,3}[-/][०-९0-9]{1,3}[-/][०-९0-9]{2,4}[-/][०-९0-9]{2,6}/),
+      matchRegexInLines(holderLines, "", /(?<![०-९0-9/-])[०-९0-9]{2,6}\/[०-९0-9]{2,6}(?![०-९0-9/-])/)
     );
     const rawNo = noMatch.value;
 
     // Holder Full Name (Nepali front + English back exact spelling)
     const nameNeMatch = matchVal(
-      frontLines.filter((l) => !/([बव]ा[बव]ु?को|आमाको|पतिको|पत्नी|अधिकार)/.test(l.text)),
+      frontLines.filter((l) => !/([बव]ा[बव]ु?को|आमाको|पतिको|पत्नी|अधिकार(?!ी(?!को)))/.test(l.text)),
       /नाम\s*,?\s*थर\s*[:：\-;.]?/,
       /लि[ङ्गङग]+.*$/
     );
@@ -653,10 +741,10 @@ export function parseDocument(
     const birthDistNorm = normalizeFieldValue("birthDistrict", rawBirthDist).patch;
     const distSource = rawDist || rawOffice.replace(/जिल्ला\s*प्रशासन\s*का(?:र्?या?|या?र्?)लय/, "");
     const distNorm = normalizeFieldValue("district", distSource).patch;
-    const birthMunNorm = normalizeFieldValue("birthMunicipality", rawBirthMun, {
+    const birthMunNorm = normalizeFieldValue("birthMunicipality", withVdc(birthMunMatch), {
       district: birthDistNorm.english || distNorm.english,
     }).patch;
-    const munNorm = normalizeFieldValue("municipality", rawMun, {
+    const munNorm = normalizeFieldValue("municipality", withVdc(munMatch), {
       district: distNorm.english,
     }).patch;
 

@@ -712,7 +712,8 @@ export function snapDistrict(raw: string, options?: SnapDistrictOptions): SnapRe
 
   // Pass 3: Bounded edit-distance fallback across all 77 pre-normalized districts
   const cleanNorm = normalizeDeva(clean);
-  const threshold = clean.length <= 4 ? 1 : 2;
+  // Long names such as काभ्रेपलाञ्चोक lose several joiners in a poor scan and still have no near neighbour.
+  const threshold = clean.length <= 4 ? 1 : clean.length >= 10 ? 3 : 2;
   let best: DistrictEntry | null = null;
   let bestD = threshold + 1;
   for (const d of indexedDistricts) {
@@ -988,6 +989,13 @@ export function snapPersonName(raw: string): SnapResult {
     if (COMMON_FIRST_NAMES[part]) {
       neOut.push(part);
       enOut.push(COMMON_FIRST_NAMES[part]);
+      return;
+    }
+    // By far the commonest middle name; nothing else is one letter away from it.
+    if (idx > 0 && !isLast && part.length >= 5 && devaDistance(normalizeDeva(part), normalizeDeva("बहादुर"), 1) <= 1) {
+      snapped = true;
+      neOut.push("बहादुर");
+      enOut.push(COMMON_FIRST_NAMES["बहादुर"] ?? "Bahadur");
       return;
     }
     if (isLast && part.length >= 3) {

@@ -15,6 +15,7 @@ import {
   neDigitsToAscii,
   parseBsDate,
 } from "./nepaliGazetteer";
+import { translateTableTerm } from "./tableTerms";
 import { translateLegalPhrase } from "./nepaliLegalGlossary";
 import {
   ensureTableCells,
@@ -456,6 +457,8 @@ export function normalizeTableCellOffline(
   if (!trimmed) return "";
   const deterministic = tryNormalizeDeterministicCell(trimmed, context);
   if (deterministic !== null) return deterministic;
+  const term = translateTableTerm(trimmed);
+  if (term !== null) return term;
   const { maskedText, spans } = protectEntities(trimmed, context?.entities);
   return restoreEntities(translateLegalPhrase(maskedText), spans);
 }
@@ -536,13 +539,20 @@ export async function translateTable(
   let usedFallback = false;
   let error: string | undefined;
 
+  const translateCellsOffline = () => {
+    for (let k = 0; k < pendingIndices.length; k++) {
+      const cell = nextCells[pendingIndices[k]];
+      cell.english = normalizeTableCellOffline(pendingTexts[k], {
+        district: options?.district,
+        header: resolveColumnHeaderContext(cells, cell.row, cell.col),
+        entities: options?.entities,
+      });
+    }
+  };
+
   if (pendingTexts.length > 0) {
     if (provider.isOffline) {
-      for (let k = 0; k < pendingIndices.length; k++) {
-        const idx = pendingIndices[k];
-        const res = await translateTextWithProtection(pendingTexts[k], provider, options);
-        nextCells[idx].english = res.text;
-      }
+      translateCellsOffline();
     } else {
       const batchedInput = pendingTexts.join(TABLE_CELL_BATCH_DELIMITER);
       const res = await translateTextWithProtection(batchedInput, provider, options);
@@ -558,7 +568,9 @@ export async function translateTable(
       usedFallback = res.usedFallback;
       error = res.error;
       const parts = res.text.split(TABLE_CELL_BATCH_SPLIT_RE);
-      if (parts.length === pendingIndices.length) {
+      if (res.usedFallback) {
+        translateCellsOffline();
+      } else if (parts.length === pendingIndices.length) {
         for (let k = 0; k < pendingIndices.length; k++) {
           nextCells[pendingIndices[k]].english = parts[k].trim();
         }
@@ -567,19 +579,7 @@ export async function translateTable(
         usedFallback = true;
         providerId = defaultOfflineTranslator.id;
         error = error || "External translator altered batched cell delimiters.";
-        for (let k = 0; k < pendingIndices.length; k++) {
-          const idx = pendingIndices[k];
-          const header = resolveColumnHeaderContext(
-            cells,
-            nextCells[idx].row,
-            nextCells[idx].col
-          );
-          nextCells[idx].english = normalizeTableCellOffline(pendingTexts[k], {
-            district: options?.district,
-            header,
-            entities: options?.entities,
-          });
-        }
+        translateCellsOffline();
       }
     }
   }

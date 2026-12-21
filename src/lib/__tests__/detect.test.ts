@@ -16,6 +16,7 @@ import {
   splitTallBoxes,
   splitWideBox,
   suppressChromaticStamps,
+  whitenYellowPrint,
   suppressRedMarks,
   unrotateBox,
   type Box,
@@ -87,6 +88,37 @@ describe("suppressRedMarks & mode gating", () => {
     expect(shouldSuppressRed("notebook")).toBe(true);
     expect(shouldSuppressRed("notebook", true)).toBe(true);
     expect(shouldSuppressRed("notebook", false)).toBe(false);
+  });
+});
+
+describe("whitenYellowPrint", () => {
+  const image = (colors: number[][]) => {
+    const rgba = new Uint8ClampedArray(colors.flatMap((c) => [...c, 255]));
+    const gray = suppressChromaticStamps(rgba, colors.length, 1, false);
+    return { rgba, gray, plain: Array.from(gray) };
+  };
+  const repeat = (n: number, c: number[]) => Array.from({ length: n }, () => c);
+
+  it("whitens yellow print between white paper and keeps ink printed over it", () => {
+    const { rgba, gray } = image([
+      ...repeat(50, [253, 253, 248]),
+      ...repeat(40, [240, 220, 60]),
+      ...repeat(10, [70, 66, 30]),
+    ]);
+    whitenYellowPrint(rgba, gray);
+    expect(gray[60]).toBeGreaterThanOrEqual(240);
+    expect(gray[95]).toBeLessThan(80);
+  });
+
+  it("leaves cream paper and pages without yellow print unchanged", () => {
+    for (const colors of [
+      [...repeat(90, [235, 215, 170]), ...repeat(10, [60, 50, 40])],
+      [...repeat(90, [253, 253, 253]), ...repeat(10, [40, 40, 160])],
+      [...repeat(50, [253, 253, 253]), ...repeat(50, [250, 190, 200])],
+    ]) {
+      const { rgba, gray, plain } = image(colors);
+      expect(Array.from(whitenYellowPrint(rgba, gray))).toEqual(plain);
+    }
   });
 });
 

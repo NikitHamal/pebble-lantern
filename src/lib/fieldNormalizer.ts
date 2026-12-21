@@ -247,10 +247,10 @@ export function normalizeFieldValue(
   }
 
   if (fieldKey === "sex") {
-    if (/महिला|female/i.test(val)) {
+    if (/महिला|हिला|female/i.test(val)) {
       patch.nepali = "महिला";
       patch.english = "Female";
-    } else if (/पुरुष|पुरूष|पष|male/i.test(val)) {
+    } else if (/^प[ुू]|पुरुष|पुरूष|पष|male/i.test(val)) {
       patch.nepali = "पुरुष";
       patch.english = "Male";
     } else {
@@ -260,7 +260,7 @@ export function normalizeFieldValue(
   }
 
   if (fieldKey === "citizenshipType") {
-    patch.english = /[बव]ं?शज|तशज/.test(val)
+    patch.english = /[बव]ं?श[जअ]|तशज/.test(val)
       ? "Descent"
       : /अंगीकृत/.test(val)
       ? "Naturalized"

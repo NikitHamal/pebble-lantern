@@ -302,82 +302,8 @@ function hydrateTablesOffline(
   });
 }
 
-async function renderPageCanvasOnly(
-  docId: string,
-  file: File,
-  pdfCache: PdfDocumentCache,
-  pageNumber = 1,
-  rotation: PageRotation = 0
-): Promise<{
-  canvas: HTMLCanvasElement;
-  w: number;
-  h: number;
-  pageCount: number;
-  rotation: PageRotation;
-}> {
-  validateFile(file);
-
-  let sourceCanvas: HTMLCanvasElement;
-  let ctx: CanvasRenderingContext2D | null;
-  let pageCount = 1;
-
-  if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
-    const pdf = await pdfCache.getDocument(docId, file);
-    pageCount = pdf.numPages;
-    if (pageCount > LIMITS.pages) {
-      throw new Error(`This PDF exceeds ${LIMITS.pages} pages. Split it into smaller documents.`);
-    }
-    const clampedPage = Math.max(1, Math.min(pageNumber, pageCount));
-    let page: PDFPageProxy | null = null;
-    try {
-      page = await pdf.getPage(clampedPage);
-      const base = page.getViewport({ scale: 1 });
-      const desired = boundedSize(base.width * 2.2, base.height * 2.2);
-      const vp = page.getViewport({
-        scale: Math.min(desired.width / base.width, desired.height / base.height),
-      });
-      sourceCanvas = document.createElement("canvas");
-      sourceCanvas.width = Math.max(1, Math.min(desired.width, Math.floor(vp.width)));
-      sourceCanvas.height = Math.max(1, Math.min(desired.height, Math.floor(vp.height)));
-      ctx = sourceCanvas.getContext("2d", { willReadFrequently: true });
-      if (!ctx) throw new Error("Unable to render this PDF page.");
-      await page.render({ canvasContext: ctx, viewport: vp }).promise;
-    } finally {
-      page?.cleanup();
-    }
-  } else {
-    const bmp = await createImageBitmap(file).catch(() => {
-      throw new Error("This image could not be opened. Save it as JPG or PNG and open it again.");
-    });
-    try {
-      if (bmp.width * bmp.height > LIMITS.sourcePixels) {
-        throw new Error("This image exceeds 50 megapixels. Resize it before importing.");
-      }
-      const target = boundedSize(bmp.width, bmp.height);
-      sourceCanvas = document.createElement("canvas");
-      sourceCanvas.width = target.width;
-      sourceCanvas.height = target.height;
-      ctx = sourceCanvas.getContext("2d", { willReadFrequently: true });
-      if (!ctx) throw new Error("Unable to render this image.");
-      ctx.drawImage(bmp, 0, 0, sourceCanvas.width, sourceCanvas.height);
-    } finally {
-      bmp.close();
-    }
-  }
-
-  const rotatedCanvas = rotateCanvas90(sourceCanvas, rotation);
-  if (rotatedCanvas !== sourceCanvas) {
-    sourceCanvas.width = 0;
-    sourceCanvas.height = 0;
-  }
-  return {
-    canvas: rotatedCanvas,
-    w: rotatedCanvas.width,
-    h: rotatedCanvas.height,
-    pageCount,
-    rotation,
-  };
-}
+const renderPageCanvasOnly: typeof import("./lib/pageRender").renderPage = async (...args) =>
+  (await import("./lib/pageRender")).renderPage(...args);
 
 async function renderPageToCanvas(
   docId: string,

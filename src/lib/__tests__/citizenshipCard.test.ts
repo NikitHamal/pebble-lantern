@@ -1,0 +1,116 @@
+import { describe, expect, it } from "vitest";
+import { parseDocument } from "../docParsers";
+import type { LineResult } from "../ocrClient";
+
+/** Printed citizenship card (invented person): labels, values and side fields sit in separate boxes,
+ *  and padded line boxes are taller than the row pitch. */
+const at = (x: number, y: number, w: number, text: string, h = 34): LineResult => ({
+  box: [x, y, w, h],
+  text,
+  confidence: 0.9,
+  ms: 1,
+});
+
+const card = (): LineResult[] => [
+  at(500, 130, 420, "नेपाली नागरिकताको प्रमाणपत्र"),
+  at(25, 200, 330, "ना.प्र.नं. : २१५७/४८३६"),
+  at(350, 253, 90, "नाम थर:"),
+  at(630, 251, 280, "गोपाल प्रसाद अधिकारी"),
+  at(1090, 250, 170, "लिङ्ग : पुरुष"),
+  at(350, 287, 130, "जन्म स्थान:"),
+  at(628, 284, 310, "जिल्ला : काभ्रेपलाञ्चोक"),
+  at(630, 318, 200, "गा.वि.स. : खोपासी"),
+  at(1115, 318, 120, "वडा नं. : ४"),
+  at(350, 353, 190, "स्थायी बासस्थान:"),
+  at(630, 350, 310, "जिल्ला : काभ्रेपलाञ्चोक"),
+  at(630, 384, 170, "न.पा. : पनौती"),
+  at(1115, 384, 120, "वडा नं. : ७"),
+  at(350, 418, 120, "जन्म मिति:"),
+  at(630, 416, 380, "साल: २०२५ महिना: ०८ गते: १४"),
+  at(350, 451, 170, "बाबुको नाम थर:"),
+  at(630, 449, 230, "हरि प्रसाद अधिकारी"),
+  at(950, 449, 110, "ना.प्र.नं.:"),
+  at(350, 484, 90, "ठेगाना:"),
+  at(630, 482, 420, "पनौती गा.वि.स.-४ काभ्रेपलाञ्चोक"),
+  at(1110, 482, 190, "ना. कि : वंशज"),
+  at(350, 517, 170, "आमाको नाम थर:"),
+  at(630, 515, 60, "XXX"),
+  at(950, 515, 110, "ना.प्र.नं.:"),
+];
+
+const parse = (lines: LineResult[]) => {
+  const fields = parseDocument(lines, "citizenship").fields;
+  return (key: string) => fields.find((f) => f.key === key)!;
+};
+
+describe("printed citizenship card with separate label and value boxes", () => {
+  it("takes each value from its own row", () => {
+    const f = parse(card());
+    expect(f("citizenshipNo").english).toBe("2157/4836");
+    expect(f("fullName").nepali).toBe("गोपाल प्रसाद अधिकारी");
+    expect(f("fullName").english).toBe("Gopal Prasad Adhikari");
+    expect(f("dateOfBirth").nepali).toBe("साल: २०२५ महिना: ०८ गते: १४");
+    expect(f("fatherName").nepali).toBe("हरि प्रसाद अधिकारी");
+    expect(f("motherName").nepali).toBe("XXX");
+    expect(f("birthWardNo").english).toBe("4");
+    expect(f("wardNo").english).toBe("7");
+    expect(f("municipality").english).toBe("Panauti Municipality");
+  });
+
+  it("does not turn a V.D.C. into the municipality that later took its name", () => {
+    const f = parse(card().map((l) => (l.text.includes("खोपासी") ? { ...l, text: "गा.वि.स. : पनौती" } : l)));
+    expect(f("birthMunicipality").english).toBe("Panauti VDC");
+    expect(f("municipality").english).toBe("Panauti Municipality");
+  });
+
+  it("reads abbreviations whose dots are printed as rings", () => {
+    const f = parse(card().map((l) => (l.text === "न.पा. : पनौती" ? { ...l, text: "न°पा° : पनौती" } : l)));
+    expect(f("municipality").english).toBe("Panauti Municipality");
+  });
+
+  it("leaves a name empty rather than filling it from the row below", () => {
+    const f = parse(card().filter((l) => l.text !== "गोपाल प्रसाद अधिकारी"));
+    expect(f("fullName").nepali).toBe("");
+  });
+
+  it("never uses the father's row or a value without digits as the certificate number", () => {
+    const noNumber = card().filter((l) => !l.text.includes("२१५७"));
+    expect(parse(noNumber)("citizenshipNo").nepali).toBe("");
+    const fatherNumber = noNumber.map((l) =>
+      l.text === "ना.प्र.नं.:" && l.box[1] === 449 ? { ...l, text: "ना.प्र.नं.: ३३३/४४४" } : l
+    );
+    expect(parse(fatherNumber)("citizenshipNo").nepali).toBe("");
+    expect(parse(fatherNumber)("fatherCitizenshipNo").english).toBe("333/444");
+  });
+
+  it("finds a certificate number whose label was misread", () => {
+    const lines = card().map((l) => (l.text.includes("२१५७") ? { ...l, text: "लाप्रान : २१५७/४८३६" } : l));
+    expect(parse(lines)("citizenshipNo").english).toBe("2157/4836");
+  });
+
+  it("recognises common misreadings of sex and citizenship type", () => {
+    const lines = card().map((l) =>
+      l.text.includes("पुरुष")
+        ? { ...l, text: "लिङ्ग : पुल्य" }
+        : l.text.includes("वंशज")
+          ? { ...l, text: "ना. कि : वशअ" }
+          : l
+    );
+    const f = parse(lines);
+    expect(f("sex").english).toBe("Male");
+    expect(f("citizenshipType").english).toBe("Descent");
+  });
+
+  it("never fills a gap from another person's card on the same page", () => {
+    const second = card().map((l) => ({
+      ...l,
+      box: [l.box[0], l.box[1] + 700, l.box[2], l.box[3]] as LineResult["box"],
+      text: l.text.replace("गोपाल प्रसाद", "मोहन कुमार").replace("हरि प्रसाद", "राम कुमार"),
+    }));
+    const first = card().filter((l) => !/गोपाल|हरि प्रसाद/.test(l.text));
+    const f = parse([...first, ...second]);
+    expect(f("fullName").nepali).toBe("");
+    expect(f("fatherName").nepali).toBe("");
+    expect(f("wardNo").english).toBe("7");
+  });
+});

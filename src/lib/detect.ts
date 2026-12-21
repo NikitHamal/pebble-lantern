@@ -211,6 +211,31 @@ export function suppressChromaticStamps(
   return gray;
 }
 
+/** Whitens the yellow security print behind the text of citizenship cards, in place on `gray`.
+ *  Yellow ink only absorbs blue, so the brighter of red and green sees plain paper there while black
+ *  strokes stay dark, even thin or washed-out ones. Runs only when the page also shows neutral white
+ *  between the print, so cream paper and photos taken in warm light keep their shading. */
+export function whitenYellowPrint(rgba: Uint8ClampedArray, gray: Uint8Array): Uint8Array {
+  const n = gray.length;
+  let neutral = 0;
+  let yellow = 0;
+  for (let p = 0; p < n * 4; p += 4) {
+    const lo = Math.min(rgba[p], rgba[p + 1]);
+    const hi = Math.max(rgba[p], rgba[p + 1]);
+    const b = rgba[p + 2];
+    if (hi - b > 28 && lo - b > 0.5 * (hi - b) && lo > 130) yellow++;
+    else if (Math.min(lo, b) > 200) neutral++;
+  }
+  if (yellow < 0.05 * n || neutral < 0.15 * n) return gray;
+
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    const r = rgba[p];
+    const g = rgba[p + 1];
+    if (Math.min(r, g) > rgba[p + 2]) gray[i] = Math.max(gray[i], r, g);
+  }
+  return gray;
+}
+
 /** Precomputed smooth, strictly monotonic S-curve LUT (k=0.36, max midtone gain 1.18x,
  *  endpoint slope 0.64) for opt-in low-contrast blurry scans without clipping faint strokes. */
 const SOFT_BOOST_LUT = (() => {
