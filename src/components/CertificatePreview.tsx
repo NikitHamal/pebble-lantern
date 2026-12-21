@@ -8,6 +8,7 @@ import {
   resolveDocumentType,
   type CertificatePageInput,
 } from "../lib/fieldMerge";
+import { findDoubts } from "../lib/fieldDoubts";
 import { BS_UNAMBIGUOUS_YEAR_MIN } from "../lib/nepaliGazetteer";
 
 export { mergePageFields, resolveDocumentType, type CertificatePageInput };
@@ -19,6 +20,8 @@ interface CertificatePreviewProps {
   pages?: CertificatePageInput[];
   pageCount?: number;
   exportScope?: ExportScope;
+  /** Opens a doubtful field, on the page that has it when that is known. */
+  onOpenField?: (key: string, page?: number) => void;
 }
 
 export function escapeHtml(value: string): string {
@@ -226,7 +229,7 @@ export function buildCertificateDocHtml(
                     <tr><td colspan="2">Address: ${escapeHtml(permAddr)}</td><td>Citizenship Type: ${escapeHtml(getVal("citizenshipType", "Descent"))}</td></tr>
                     <tr><td>Mother&apos;s Name, Surname:</td><td>${escapeHtml(getVal("motherName"))}</td><td>C.C. No.:</td></tr>
                     <tr><td colspan="2">Address: ${escapeHtml(permAddr)}</td><td>Citizenship Type: ${escapeHtml(getVal("citizenshipType", "Descent"))}</td></tr>
-                    <tr><td>Spouse&apos;s Name, Surname:</td><td>${escapeHtml(getVal("spouseName", "XXX"))}</td><td>C.C. No.:</td></tr>
+                    <tr><td>Spouse&apos;s Name, Surname:</td><td>${escapeHtml(getVal("spouseName"))}</td><td>C.C. No.:</td></tr>
                     <tr><td colspan="2">Address:</td><td>Citizenship Type:</td></tr>
                   </table>
                 </td>
@@ -543,6 +546,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
   pages,
   pageCount = 1,
   exportScope = "all",
+  onOpenField,
 }) => {
   const { ref: paneRef, zoom } = useFitZoom();
   const sortedPages = useMemo(
@@ -589,6 +593,37 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
     .filter(Boolean)
     .join(", ");
 
+  const doubts = useMemo(
+    () => findDoubts(effectiveFields, sortedPages, sortedPages.length >= pageCount),
+    [effectiveFields, sortedPages, pageCount]
+  );
+
+  /** Marks a doubtful value on screen. Print and Word show the plain value. */
+  const mark = (keys: string | string[], text: React.ReactNode, isBlank = false, from = doubts) => {
+    const key = [keys].flat().find((k) => from.has(k));
+    const doubt = key && from.get(key);
+    if (!key || !doubt) return text;
+    const unread = isBlank && doubt.kind === "unread";
+    return (
+      <button
+        type="button"
+        title={doubt.others.map((o) => `Page ${o.page}: ${o.english}`).join("\n") || undefined}
+        onClick={() => onOpenField?.(key, doubt.page)}
+        className="inline text-left font-[inherit] text-review underline print:text-inherit print:no-underline"
+      >
+        {unread ? (
+          <>
+            <span className="print:hidden">Not read</span>
+            <span className="hidden print:inline">{text}</span>
+          </>
+        ) : (
+          text
+        )}
+      </button>
+    );
+  };
+  const show = (key: string, fallback = "—") => mark(key, getVal(key, fallback), !getVal(key));
+
   return (
     <div ref={paneRef} className="print-flow min-h-full bg-desk p-4">
       <div className="print-flow" style={{ zoom }}>
@@ -607,7 +642,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
                 <div className="font-bold text-[15px]">Government of Nepal</div>
                 <div className="font-bold text-[14px]">Ministry of Home Affairs</div>
                 <div className="font-bold text-[14px]">
-                  {getVal("issuingOffice", "District Administration Office")}
+                  {show("issuingOffice", "District Administration Office")}
                 </div>
                 <div className="italic text-[12px]">(Office seal)</div>
                 <div className="font-bold text-[15px] underline underline-offset-2 mt-1">
@@ -617,7 +652,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
             </div>
 
             {/* C.C. No. */}
-            <div className="font-bold mb-2">C.C. No.: {getVal("citizenshipNo", "—")}</div>
+            <div className="font-bold mb-2">C.C. No.: {show("citizenshipNo")}</div>
 
             {/* Front Section: Photograph Box + Borderless Details */}
             <div className="flex gap-4 items-center mb-4">
@@ -628,54 +663,60 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
               <div className="flex-1 space-y-0.5 text-[12.5px]">
                 <div className="grid grid-cols-12">
                   <span className="col-span-4">Name, Surname:</span>
-                  <span className="col-span-5">{getVal("fullName", "—")}</span>
-                  <span className="col-span-3">Sex: {getVal("sex", "—")}</span>
+                  <span className="col-span-5">{show("fullName")}</span>
+                  <span className="col-span-3">Sex: {show("sex")}</span>
                 </div>
                 <div className="grid grid-cols-12">
                   <span className="col-span-4">Birthplace:</span>
-                  <span className="col-span-8">District: {getVal("birthDistrict", "—")}</span>
+                  <span className="col-span-8">District: {show("birthDistrict")}</span>
                 </div>
                 <div className="grid grid-cols-12">
                   <span className="col-span-4" />
-                  <span className="col-span-5">V.D.C./Mun.: {getVal("birthMunicipality", "—")}</span>
-                  <span className="col-span-3">Ward No.: {getVal("birthWardNo", "—")}</span>
+                  <span className="col-span-5">V.D.C./Mun.: {show("birthMunicipality")}</span>
+                  <span className="col-span-3">Ward No.: {show("birthWardNo")}</span>
                 </div>
                 <div className="grid grid-cols-12">
                   <span className="col-span-4">Permanent Residence:</span>
-                  <span className="col-span-8">District: {getVal("district", "—")}</span>
+                  <span className="col-span-8">District: {show("district")}</span>
                 </div>
                 <div className="grid grid-cols-12">
                   <span className="col-span-4" />
-                  <span className="col-span-5">Mun./Sub-Met.: {getVal("municipality", "—")}</span>
-                  <span className="col-span-3">Ward No.: {getVal("wardNo", "—")}</span>
+                  <span className="col-span-5">Mun./Sub-Met.: {show("municipality")}</span>
+                  <span className="col-span-3">Ward No.: {show("wardNo")}</span>
                 </div>
                 <div className="grid grid-cols-12">
                   <span className="col-span-4">Date of Birth:</span>
                   <span className="col-span-8">
-                    Year: {dobBsParts.year} &nbsp;&nbsp; Month: {dobBsParts.month} &nbsp;&nbsp; Day: {dobBsParts.day}
+                    {mark(
+                      "dateOfBirth",
+                      <>
+                        Year: {dobBsParts.year} &nbsp;&nbsp; Month: {dobBsParts.month} &nbsp;&nbsp; Day: {dobBsParts.day}
+                      </>,
+                      !getVal("dateOfBirth")
+                    )}
                   </span>
                 </div>
                 <div className="grid grid-cols-12">
                   <span className="col-span-4">Father&apos;s Name, Surname:</span>
-                  <span className="col-span-5">{getVal("fatherName", "—")}</span>
-                  <span className="col-span-3">C.C. No.: {getVal("fatherCitizenshipNo")}</span>
+                  <span className="col-span-5">{show("fatherName")}</span>
+                  <span className="col-span-3">C.C. No.: {show("fatherCitizenshipNo", "")}</span>
                 </div>
                 <div className="grid grid-cols-12">
-                  <span className="col-span-8">Address: {permAddr || "—"}</span>
-                  <span className="col-span-4">Citizenship Type: {getVal("citizenshipType", "Descent")}</span>
+                  <span className="col-span-8">Address: {mark(["municipality", "wardNo", "district"], permAddr || "—", !permAddr)}</span>
+                  <span className="col-span-4">Citizenship Type: {show("citizenshipType", "Descent")}</span>
                 </div>
                 <div className="grid grid-cols-12">
                   <span className="col-span-4">Mother&apos;s Name, Surname:</span>
-                  <span className="col-span-5">{getVal("motherName", "—")}</span>
+                  <span className="col-span-5">{show("motherName")}</span>
                   <span className="col-span-3">C.C. No.:</span>
                 </div>
                 <div className="grid grid-cols-12">
-                  <span className="col-span-8">Address: {permAddr || "—"}</span>
-                  <span className="col-span-4">Citizenship Type: {getVal("citizenshipType", "Descent")}</span>
+                  <span className="col-span-8">Address: {mark(["municipality", "wardNo", "district"], permAddr || "—", !permAddr)}</span>
+                  <span className="col-span-4">Citizenship Type: {show("citizenshipType", "Descent")}</span>
                 </div>
                 <div className="grid grid-cols-12">
                   <span className="col-span-4">Spouse&apos;s Name, Surname:</span>
-                  <span className="col-span-5">{getVal("spouseName", "XXX")}</span>
+                  <span className="col-span-5">{show("spouseName")}</span>
                   <span className="col-span-3">C.C. No.:</span>
                 </div>
                 <div className="grid grid-cols-12">
@@ -692,50 +733,56 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
               </div>
               <div className="grid grid-cols-12">
                 <span className="col-span-4 font-bold">Citizenship Certificate No.:</span>
-                <span className="col-span-5">{getVal("citizenshipNo", "—")}</span>
+                <span className="col-span-5">{show("citizenshipNo")}</span>
                 <span className="col-span-3">
-                  <strong>Sex:</strong> {getVal("sex", "—")}
+                  <strong>Sex:</strong> {show("sex")}
                 </span>
               </div>
               <div className="grid grid-cols-12">
                 <span className="col-span-4 font-bold">Full Name:</span>
-                <span className="col-span-8">{getVal("fullName", "—").toUpperCase()}</span>
+                <span className="col-span-8">{mark("fullName", getVal("fullName", "—").toUpperCase(), !getVal("fullName"))}</span>
               </div>
               <div className="grid grid-cols-12">
                 <span className="col-span-4 font-bold">Date of Birth (AD):</span>
                 <span className="col-span-8">
-                  <strong>Year:</strong> {dobAdParts.year} &nbsp;&nbsp; <strong>Month:</strong> {dobAdParts.month} &nbsp;&nbsp;{" "}
-                  <strong>Day:</strong> {dobAdParts.day}
+                  {mark(
+                    "dateOfBirth",
+                    <>
+                      <strong>Year:</strong> {dobAdParts.year} &nbsp;&nbsp; <strong>Month:</strong> {dobAdParts.month}{" "}
+                      &nbsp;&nbsp; <strong>Day:</strong> {dobAdParts.day}
+                    </>,
+                    !getVal("dateOfBirth")
+                  )}
                 </span>
               </div>
               <div className="grid grid-cols-12">
                 <span className="col-span-4 font-bold">Birth Place:</span>
                 <span className="col-span-8">
-                  <strong>District:</strong> {getVal("birthDistrict", "—")}
+                  <strong>District:</strong> {show("birthDistrict")}
                 </span>
               </div>
               <div className="grid grid-cols-12">
                 <span className="col-span-4" />
                 <span className="col-span-5">
-                  <strong>V.D.C./Mun.:</strong> {getVal("birthMunicipality", "—")}
+                  <strong>V.D.C./Mun.:</strong> {show("birthMunicipality")}
                 </span>
                 <span className="col-span-3">
-                  <strong>Ward No.:</strong> {getVal("birthWardNo", "—")}
+                  <strong>Ward No.:</strong> {show("birthWardNo")}
                 </span>
               </div>
               <div className="grid grid-cols-12">
                 <span className="col-span-4 font-bold">Permanent Address:</span>
                 <span className="col-span-8">
-                  <strong>District:</strong> {getVal("district", "—")}
+                  <strong>District:</strong> {show("district")}
                 </span>
               </div>
               <div className="grid grid-cols-12">
                 <span className="col-span-4" />
                 <span className="col-span-5">
-                  <strong>Mun./Sub-Met.:</strong> {getVal("municipality", "—")}
+                  <strong>Mun./Sub-Met.:</strong> {show("municipality")}
                 </span>
                 <span className="col-span-3">
-                  <strong>Ward No.:</strong> {getVal("wardNo", "—")}
+                  <strong>Ward No.:</strong> {show("wardNo")}
                 </span>
               </div>
             </div>
@@ -744,7 +791,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
             <div className="mb-4 text-[12.5px]">
               <div>This certificate of citizenship has been issued pursuant to Nepali Citizenship Act, 2006.</div>
               <div>
-                Type of citizenship: <strong>{getVal("citizenshipType", "Descent")}</strong>
+                Type of citizenship: <strong>{show("citizenshipType", "Descent")}</strong>
               </div>
               <div>Signature of certificate holder: Sd.</div>
             </div>
@@ -773,9 +820,9 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
               <div className="col-span-7 space-y-0.5">
                 <div className="font-bold">Certificate Issuing Officer&apos;s</div>
                 <div>Signature: Sd.</div>
-                <div>Name Surname: {getVal("issuingOfficer", "—")}</div>
-                <div>Designation: {getVal("issuingDesignation", "—")}</div>
-                <div>Issued Date: {getVal("issueDate", "—")}</div>
+                <div>Name Surname: {show("issuingOfficer")}</div>
+                <div>Designation: {show("issuingDesignation")}</div>
+                <div>Issued Date: {show("issueDate")}</div>
                 <div className="italic">(Seal of certificate issuing officer)</div>
               </div>
             </div>
@@ -790,6 +837,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
           <div className="print-flow space-y-4">
             {sortedPages.map((pg, idx) => {
               const pageMeta = DOC_META[pg.docType];
+              const pageDoubts = findDoubts(pg.fields, [pg], true);
               return (
                 <div
                   key={pg.page}
@@ -817,7 +865,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
                             <td className="py-1.5 px-2.5 border border-black font-bold w-[40%] align-top">
                               {f.label}
                             </td>
-                            <td className="py-1.5 px-2.5 border border-black align-top">{f.english || "—"}</td>
+                            <td className="py-1.5 px-2.5 border border-black align-top">{mark(f.key, f.english || "—", false, pageDoubts)}</td>
                           </tr>
                         ))}
                     </tbody>
@@ -846,7 +894,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
                       <td className="py-1.5 px-2.5 border border-black font-bold w-[40%] align-top">
                         {f.label}
                       </td>
-                      <td className="py-1.5 px-2.5 border border-black align-top">{f.english || "—"}</td>
+                      <td className="py-1.5 px-2.5 border border-black align-top">{mark(f.key, f.english || "—")}</td>
                     </tr>
                   ))}
               </tbody>

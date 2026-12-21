@@ -25,6 +25,8 @@ export interface ExtractedField {
   sourceSuffixStripped?: boolean;
   userEdited?: boolean;
   englishUserEdited?: boolean;
+  /** The person chose this page's reading, or agreed that the field is blank. */
+  confirmed?: boolean;
   badge?: string;
   group: "identity" | "address" | "family" | "property" | "financial" | "office";
 }

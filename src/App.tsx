@@ -183,6 +183,7 @@ function buildDocCertificatePages(pages: Record<number, PageCache>): Certificate
       docType: pg.docType,
       fields: pg.fields,
       tables: pg.tables,
+      lines: pg.lines,
     }))
     .sort((a, b) => a.page - b.page);
 }
@@ -1507,6 +1508,23 @@ export default function App() {
     });
   };
 
+  /** Takes one page's reading of a field for the whole document. No page means none is chosen any more. */
+  const withConfirmed = (d: PacketDoc, key: string, page?: number): PacketDoc => ({
+    ...d,
+    pages: Object.fromEntries(
+      Object.entries(d.pages).map(([n, pg]) => [
+        n,
+        // Only the pages of a card repeat each other, so other papers keep their own choices.
+        +n === page || pg.docType === "citizenship"
+          ? { ...pg, fields: pg.fields.map((f) => (f.key === key ? { ...f, confirmed: +n === page } : f)) }
+          : pg,
+      ])
+    ),
+  });
+  const confirmField = (key: string, page: number) => {
+    if (activeDoc) updateDoc(activeDoc.id, (d) => withConfirmed(d, key, page));
+  };
+
   const handleChangeField = (key: string, patch: Partial<ExtractedField>) => {
     if (!activeDoc || !activePageCache) {
       setDraftFieldsByType((prev) => {
@@ -1554,7 +1572,7 @@ export default function App() {
           ]
         : pg.editDiffs;
 
-      return {
+      const next = {
         ...d,
         pages: {
           ...d.pages,
@@ -1565,6 +1583,7 @@ export default function App() {
           },
         },
       };
+      return isNepaliChanged || isEnglishChanged ? withConfirmed(next, key) : next;
     });
   };
 
@@ -2382,14 +2401,8 @@ export default function App() {
     }
   };
 
-  const reviewKeys = useMemo(() => {
-    const uncertain = new Set(activeLines.filter((l) => l.review).map((l) => l.box.join()));
-    return new Set(
-      activeFields
-        .filter((f) => f.sourceBox && !f.userEdited && uncertain.has(f.sourceBox.join()))
-        .map((f) => f.key)
-    );
-  }, [activeFields, activeLines]);
+  /** The field the list goes to when it next opens. */
+  const openFieldRef = useRef<string | null>(null);
   const focusedField = activeFields.find((f) => f.key === focusedFieldKey) ?? null;
   useEffect(() => setFocusedFieldKey(null), [activePageKey]);
 
@@ -2713,9 +2726,13 @@ export default function App() {
                     <FieldEditor
                       key={activePageKey}
                       fields={activeFields}
-                      reviewKeys={reviewKeys}
+                      page={activePageNum}
+                      pages={activeCertificatePages}
+                      pageCount={activeDoc?.pageCount ?? 1}
+                      startKeyRef={openFieldRef}
                       onChangeField={handleChangeField}
                       onFocusField={setFocusedFieldKey}
+                      onConfirmField={confirmField}
                     />
                   )}
                   {tab === "tables" && (
@@ -2739,6 +2756,11 @@ export default function App() {
                       pages={activeCertificatePages}
                       pageCount={activeDoc?.pageCount ?? 1}
                       exportScope={effectiveScope}
+                      onOpenField={(key, page) => {
+                        openFieldRef.current = key;
+                        if (page) handlePageChange(page);
+                        setTab("fields");
+                      }}
                     />
                   )}
                 </Suspense>

@@ -1,12 +1,21 @@
 import type { DocType, ExtractedField } from "./docParsers";
 import { BS_UNAMBIGUOUS_YEAR_MIN } from "./nepaliGazetteer";
-import type { TableResult } from "./ocrClient";
+import type { LineResult, TableResult } from "./ocrClient";
 
 export interface CertificatePageInput {
   page: number;
   docType: DocType;
   fields: ExtractedField[];
   tables?: TableResult[];
+  /** The lines as read, which say how clear each one was. */
+  lines?: readonly LineResult[];
+}
+
+/** A value the parser filled in without reading it: the usual type and office, or the home district as birthplace. */
+export function isAssumed(field: ExtractedField): boolean {
+  if (field.userEdited || field.englishUserEdited || field.confirmed) return false;
+  if (field.key === "citizenshipType" || field.key === "issuingOffice") return !field.sourceBox;
+  return field.key === "birthDistrict" && field.rawOcr === "";
 }
 
 interface RankedFieldCandidate {
@@ -27,9 +36,14 @@ function compareCandidates(
   b: RankedFieldCandidate,
   checkUserEdited: (field: ExtractedField) => boolean
 ): number {
+  if (Boolean(a.field.confirmed) !== Boolean(b.field.confirmed)) return a.field.confirmed ? -1 : 1;
+
   const aEdited = checkUserEdited(a.field) ? 1 : 0;
   const bEdited = checkUserEdited(b.field) ? 1 : 0;
   if (aEdited !== bEdited) return bEdited - aEdited;
+
+  const aAssumed = isAssumed(a.field);
+  if (aAssumed !== isAssumed(b.field)) return aAssumed ? 1 : -1;
 
   // The back prints the holder's name in English. That beats a spelling worked out from the Nepali.
   if (a.field.key === "fullName") {
@@ -68,7 +82,7 @@ function classifyDateValue(raw: string): "both" | "bs" | "ad" | "unknown" {
 function combineDualDateOfBirth(candidates: readonly RankedFieldCandidate[]): string | null {
   if (candidates.length < 2) return null;
   // If any user-edited candidate exists, respect user edits directly without auto-combining.
-  if (candidates.some((c) => isUserEditedForEnglish(c.field))) return null;
+  if (candidates.some((c) => c.field.confirmed || isUserEditedForEnglish(c.field))) return null;
 
   const hasDual = candidates.find((c) => classifyDateValue(c.field.english) === "both");
   if (hasDual) return null;
@@ -87,8 +101,8 @@ function combineDualDateOfBirth(candidates: readonly RankedFieldCandidate[]): st
  * of a two-sided Nepali citizenship certificate).
  *
  * Precedence per field value:
- * 1. User-edited values first (`userEdited` / `englishUserEdited`), including explicitly cleared values.
- * 2. Higher `sourceConfidence` non-empty values next.
+ * 1. The reading the person confirmed, then user-edited values (`userEdited` / `englishUserEdited`), including explicitly cleared values.
+ * 2. Read values before assumed ones, then higher `sourceConfidence` non-empty values next.
  * 3. Gazetteer-snapped values (`snapped: true`) as tie-breaker, then earliest page number.
  */
 export function mergePageFields(pages: readonly CertificatePageInput[]): ExtractedField[] {

@@ -15,7 +15,7 @@ Browser app that reads scanned Nepali documents and produces an English translat
 - `src/components/ui.tsx`: Button, IconButton, Segmented, Checkbox, Dialog. Use these before writing a new control.
 - `src/components/`: `FileList` (open files), `ScanCanvas` (scan and text outlines), `OutputTabs`, `FieldEditor`, `TablePreview`, `CertificatePreview` (the English document), two dialogs.
 - `src/index.css`: colour and type tokens, the `.workspace` grid, print rules.
-- `src/lib/`: OCR, parsing, translation and export logic. No UI here. `pageRender` draws and enlarges a page, `splitCards` gives each person in a file of cards their own document (`cardSides` tells front from back), `docParsers` and `cardLabels` fill fields, `nepaliLegalGlossary` holds phrases used anywhere, `tableTerms` holds words translated only as whole table cells.
+- `src/lib/`: OCR, parsing, translation and export logic. No UI here. `pageRender` draws and enlarges a page, `splitCards` gives each person in a file of cards their own document (`cardSides` tells front from back), `docParsers` and `cardLabels` fill fields, `fieldMerge` joins the pages of a card, `fieldDoubts` finds the fields to check, `nepaliLegalGlossary` holds phrases used anywhere, `tableTerms` holds words translated only as whole table cells.
 
 ## Interface rules
 

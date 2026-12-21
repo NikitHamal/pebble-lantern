@@ -477,3 +477,30 @@ describe("CertificatePreview multi-page table rendering", () => {
     expect(markup).toContain("Back Table Row");
   });
 });
+
+describe("doubtful fields in the document", () => {
+  const card = (page: number, ward: string): CertificatePageInput => ({
+    page,
+    docType: "citizenship",
+    fields: [
+      makeField({ key: "wardNo", label: "Ward", english: ward }),
+      makeField({ key: "spouseName", label: "Spouse", english: "" }),
+    ],
+  });
+  const pages = [card(1, "9"), card(2, "3")];
+
+  it("marks them on screen", () => {
+    const markup = renderToStaticMarkup(
+      React.createElement(CertificatePreview, { docType: "citizenship", fields: pages[0].fields, pages, pageCount: 2 })
+    );
+    expect(markup).toContain('title="Page 2: 3"');
+    expect(markup).toContain("Not read");
+    expect(markup).not.toContain("XXX");
+  });
+
+  it("leaves an unread spouse blank in Word", () => {
+    const html = buildMultiPageCertificateDocHtml(pages, "citizenship", pages[0].fields);
+    expect(html).not.toContain("XXX");
+    expect(html).not.toContain("Not read");
+  });
+});

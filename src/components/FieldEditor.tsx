@@ -1,6 +1,9 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { RotateCcw } from "lucide-react";
 import type { ExtractedField } from "../lib/docMeta";
+import { findDoubts } from "../lib/fieldDoubts";
+import type { CertificatePageInput } from "../lib/fieldMerge";
+import { Button } from "./ui";
 import type { DistrictEntry } from "../lib/nepalDistricts";
 import type { FieldUpdateEntry, NepaliEditMode } from "../lib/fieldNormalizer";
 export type { FieldUpdateEntry, NepaliEditMode } from "../lib/fieldNormalizer";
@@ -23,13 +26,22 @@ function loadFieldNormalizer(): Promise<FieldNormalizerModule> {
 
 interface FieldEditorProps {
   fields: ExtractedField[];
-  /** Fields read from low-confidence text. */
-  reviewKeys: ReadonlySet<string>;
+  /** The page these fields are from, and every page of the document read so far. */
+  page: number;
+  pages: readonly CertificatePageInput[];
+  pageCount: number;
+  /** A field to go to when the list opens. Cleared once used. */
+  startKeyRef: React.RefObject<string | null>;
   onChangeField: (key: string, patch: Partial<ExtractedField>) => void;
   onFocusField: (key: string) => void;
+  /** Uses one page's reading of a field for the whole document. */
+  onConfirmField: (key: string, page: number) => void;
 }
 
 const ROW_GRID = "grid grid-cols-2 gap-x-2 @xl:grid-cols-[minmax(0,11rem)_minmax(0,1fr)_minmax(0,1fr)]";
+
+/** Names and offices can be longer than a button. */
+const CHOICE = "h-auto! min-h-9 max-w-full shrink! py-1 text-left whitespace-normal!";
 
 const GROUP_LABELS: Record<ExtractedField["group"], string> = {
   identity: "Identity",
@@ -42,10 +54,24 @@ const GROUP_LABELS: Record<ExtractedField["group"], string> = {
 
 export const FieldEditor: React.FC<FieldEditorProps> = ({
   fields,
-  reviewKeys,
+  page,
+  pages,
+  pageCount,
+  startKeyRef,
   onChangeField,
   onFocusField,
+  onConfirmField,
 }) => {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const doubts = useMemo(
+    () => findDoubts(fields, pages, pages.length >= pageCount),
+    [fields, pages, pageCount]
+  );
+  useEffect(() => {
+    const key = startKeyRef.current;
+    startKeyRef.current = null;
+    if (key) rootRef.current?.querySelector<HTMLElement>(`[data-field="${key}"] :is(input, textarea)`)?.focus();
+  }, [startKeyRef]);
   const groups = Array.from(new Set(fields.map((f) => f.group)));
   const editSeqRef = useRef<Map<string, number>>(new Map());
   const dirtyFieldsRef = useRef<Set<string>>(new Set());
@@ -128,7 +154,7 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({
   };
 
   return (
-    <div className="@container">
+    <div ref={rootRef} className="@container">
       <datalist id="nepal-districts-list">
         {districts.map((d) => (
           <option key={d.ne} value={d.ne}>
@@ -151,12 +177,12 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({
               .filter((f) => f.group === group)
               .map((f) => {
                 const isDistrict = f.key === "district" || f.key === "birthDistrict";
-                const needsReview = reviewKeys.has(f.key);
+                const doubt = doubts.get(f.key);
                 return (
-                  <div key={f.key} className={`${ROW_GRID} gap-y-0.5`} onFocus={() => onFocusField(f.key)}>
+                  <div key={f.key} data-field={f.key} className={`${ROW_GRID} scroll-mt-12 gap-y-0.5`} onFocus={() => onFocusField(f.key)}>
                     <div className="col-span-2 flex min-w-0 items-center gap-1.5 @xl:col-span-1 @xl:min-h-9">
                       <span className="min-w-0 leading-tight">{f.label}</span>
-                      {needsReview && <span className="shrink-0 font-medium text-review">Check</span>}
+                      {doubt && <span className="shrink-0 font-medium text-review">Check</span>}
                       {f.badge && /mismatch/i.test(f.badge) && (
                         <span
                           title="The converted B.S. date differs from the printed A.D. date"
@@ -194,7 +220,7 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({
                             handleNepaliCommit(f);
                           }
                         }}
-                        className={`control-input ${needsReview ? "border-review" : ""}`}
+                        className={`control-input ${doubt ? "border-review" : ""}`}
                       />
                     )}
 
@@ -211,6 +237,23 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({
                         f.key === "amountWords" ? "col-span-2" : ""
                       }`}
                     />
+
+                    {doubt && (
+                      <div className="col-span-2 mt-1 flex flex-wrap gap-2 @xl:col-start-2">
+                        <Button className={CHOICE} onClick={() => onConfirmField(f.key, page)}>
+                          {!f.english.trim() ? "Leave blank" : doubt.kind === "conflict" ? `Keep ${f.english}` : "Keep"}
+                        </Button>
+                        {doubt.others.map((other) => (
+                          <Button
+                            key={other.page}
+                            className={CHOICE}
+                            onClick={() => onConfirmField(f.key, other.page)}
+                          >
+                            {`Use ${other.english} from page ${other.page}`}
+                          </Button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 );
               })}

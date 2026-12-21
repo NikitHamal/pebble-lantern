@@ -748,6 +748,12 @@ export function parseDocument(
       /^(?!.*(?:जिल्ला|इलाका)\s*प्रशासन).*प्रतिलिपि.*?(?=प्रशासन)/,
       "जिल्ला "
     );
+    // The office name is printed in red and often lost, but its district is typed in black above the title.
+    const titleIdx = frontLines.findIndex((l) => /नागरिकता/.test(l.text));
+    const officeDistrict = frontLines
+      .slice(0, Math.max(0, titleIdx))
+      .map((line) => ({ line, ne: snapDistrict(line.text).nepali }))
+      .find(({ line, ne }) => ne && line.text.trim() === ne);
     const officerMatch = matchVal(officerLines, /नाम\s*,?\s*थर\s*[:：;.\-/]?/);
     const rawOfficer = officerMatch.value;
     const desigFallbackLine = officerLines.find((l) => /प्रशासकीय\s*अधिकृत/.test(l.text)) ?? null;
@@ -807,7 +813,8 @@ export function parseDocument(
     const sexNorm = normalizeFieldValue("sex", rawSex).patch;
     const ctzTypeNorm = normalizeFieldValue("citizenshipType", rawType || "वंशज").patch;
     const desigNorm = normalizeFieldValue("issuingDesignation", rawDesig).patch;
-    const officeSource = rawOffice || (distNorm.nepali ? `जिल्ला प्रशासन कार्यालय, ${distNorm.nepali}` : "");
+    const officeDistrictNe = officeDistrict?.ne ?? distNorm.nepali;
+    const officeSource = rawOffice || (officeDistrictNe ? `जिल्ला प्रशासन कार्यालय, ${officeDistrictNe}` : "");
     const officeNorm = normalizeFieldValue("issuingOffice", officeSource, { district: distNorm.english }).patch;
     const ctzNoNorm = normalizeFieldValue("citizenshipNo", rawNo).patch;
     const birthWardNorm = normalizeFieldValue("birthWardNo", rawBirthWard).patch;
@@ -831,7 +838,7 @@ export function parseDocument(
       { key: "fatherCitizenshipNo", label: "Father's C.C. No.", labelNe: "बाबुको ना.प्र.नं.", nepali: fatherNoNorm.nepali, english: fatherNoNorm.english, ...provenanceFrom(fatherNoMatch.line, rawFatherNo, fatherNoMatch), group: "family" },
       { key: "motherName", label: "Mother's Full Name", labelNe: "आमाको नाम थर", nepali: motherNorm.nepali, english: motherNorm.english, snapped: motherNorm.snapped, rawOcr: rawMother, ...provenanceFrom(motherMatch.line, rawMother, motherMatch), group: "family" },
       { key: "spouseName", label: "Spouse's Name", labelNe: "पति / पत्नीको नाम", nepali: spouseNorm.nepali, english: spouseNorm.english, snapped: spouseNorm.snapped, rawOcr: rawSpouse, ...provenanceFrom(spouseMatch.line, rawSpouse, spouseMatch), group: "family" },
-      { key: "issuingOffice", label: "Issuing Authority", labelNe: "जारी गर्ने कार्यालय", nepali: officeNorm.nepali, english: officeNorm.english || "District Administration Office", snapped: officeNorm.snapped, ...provenanceFrom(officeLineObj, rawOffice), group: "office" },
+      { key: "issuingOffice", label: "Issuing Authority", labelNe: "जारी गर्ने कार्यालय", nepali: officeNorm.nepali, english: officeNorm.english || "District Administration Office", snapped: officeNorm.snapped, ...provenanceFrom(officeLineObj ?? officeDistrict?.line, rawOffice), group: "office" },
       { key: "issuingOfficer", label: "Issuing Officer", labelNe: "जारी गर्ने अधिकारी", nepali: officerNorm.nepali, english: officerNorm.english, snapped: officerNorm.snapped, rawOcr: rawOfficer, ...provenanceFrom(officerMatch.line, rawOfficer, officerMatch), group: "office" },
       { key: "issuingDesignation", label: "Officer Designation", labelNe: "दर्जा", nepali: desigNorm.nepali, english: desigNorm.english, ...provenanceFrom(desigMatch.line, rawDesig, desigMatch), group: "office" },
       { key: "issueDate", label: "Issued Date", labelNe: "जारी मिति", nepali: issueNorm.nepali, english: issueNorm.english, ...provenanceFrom(issueMatch.line, rawIssue, issueMatch), badge: issueNorm.badge, group: "office" },

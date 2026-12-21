@@ -118,4 +118,12 @@ describe("printed citizenship card with separate label and value boxes", () => {
     expect(f("fatherName").nepali).toBe("");
     expect(f("wardNo").english).toBe("7");
   });
+
+  it("takes the office's district from above the title, not from the home address", () => {
+    const f = parse([at(560, 95, 160, "मोरङ"), ...card()]);
+    expect(f("issuingOffice").english).toBe("District Administration Office, Morang");
+    expect(f("issuingOffice").sourceBox).toEqual([560, 95, 160, 34]);
+    expect(f("district").english).toBe("Kavrepalanchok");
+    expect(parse(card())("issuingOffice").sourceBox).toBeUndefined();
+  });
 });
