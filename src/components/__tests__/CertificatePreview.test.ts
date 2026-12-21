@@ -1,5 +1,8 @@
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
+  CertificatePreview,
   buildCertificateDocHtml,
   buildCertificatePlainText,
   buildMultiPageCertificateDocHtml,
@@ -7,6 +10,7 @@ import {
   type CertificatePageInput,
 } from "../CertificatePreview";
 import type { ExtractedField } from "../../lib/docParsers";
+import type { TableResult } from "../../lib/ocrClient";
 
 function makeField(overrides: Partial<ExtractedField> & Pick<ExtractedField, "key" | "label" | "english">): ExtractedField {
   return {
@@ -14,6 +18,29 @@ function makeField(overrides: Partial<ExtractedField> & Pick<ExtractedField, "ke
     nepali: "",
     group: "identity",
     ...overrides,
+  };
+}
+
+function makeTable(grid: string[][]): TableResult {
+  const rows = grid.length;
+  const cols = grid[0]?.length ?? 0;
+  const cells = grid.flatMap((row, r) =>
+    row.map((text, c) => ({
+      row: r,
+      col: c,
+      rowSpan: 1,
+      colSpan: 1,
+      text,
+      english: text,
+    }))
+  );
+  return {
+    box: [0, 0, 200, 80],
+    rows,
+    cols,
+    grid,
+    cells,
+    markdown: "",
   };
 }
 
@@ -194,5 +221,261 @@ describe("buildMultiPageCertificateDocHtml and buildCertificatePlainText", () =>
     expect(html).toContain("999");
     expect(html).not.toContain("482");
     expect(html).not.toContain("page-break-before:always");
+  });
+
+  it("exports only page 2 fields and tables when scope is current with the full multi-page array", () => {
+    const page1Table = makeTable([
+      ["Plot No.", "Area"],
+      ["P1-101", "0-4-0-0"],
+    ]);
+    const page2Table = makeTable([
+      ["Plot No.", "Area"],
+      ["P2-202", "0-8-2-0"],
+    ]);
+    const pages: CertificatePageInput[] = [
+      {
+        page: 1,
+        docType: "lalpurja",
+        fields: [makeField({ key: "kittaNo", label: "Kitta No.", english: "482" })],
+        tables: [page1Table],
+      },
+      {
+        page: 2,
+        docType: "lalpurja",
+        fields: [makeField({ key: "kittaNo", label: "Kitta No.", english: "999" })],
+        tables: [page2Table],
+      },
+    ];
+
+    // With explicit currentPage = 2
+    const htmlWithPage = buildMultiPageCertificateDocHtml(
+      pages,
+      "lalpurja",
+      pages[1].fields,
+      "current",
+      [page2Table],
+      2
+    );
+    expect(htmlWithPage).toContain("999");
+    expect(htmlWithPage).toContain("P2-202");
+    expect(htmlWithPage).not.toContain("482");
+    expect(htmlWithPage).not.toContain("P1-101");
+    expect(htmlWithPage).not.toContain("page-break-before:always");
+
+    const plainWithPage = buildCertificatePlainText(
+      "lalpurja",
+      pages[1].fields,
+      pages,
+      "current",
+      [page2Table],
+      2
+    );
+    expect(plainWithPage).toContain("Kitta No.: 999");
+    expect(plainWithPage).toContain("P2-202 | 0-8-2-0");
+    expect(plainWithPage).not.toContain("482");
+    expect(plainWithPage).not.toContain("P1-101");
+
+    // Without currentPage (falls back to active-page fallback props rather than pages[0])
+    const htmlFallback = buildMultiPageCertificateDocHtml(
+      pages,
+      "lalpurja",
+      pages[1].fields,
+      "current",
+      [page2Table]
+    );
+    expect(htmlFallback).toContain("999");
+    expect(htmlFallback).toContain("P2-202");
+    expect(htmlFallback).not.toContain("482");
+    expect(htmlFallback).not.toContain("P1-101");
+
+    const plainFallback = buildCertificatePlainText(
+      "lalpurja",
+      pages[1].fields,
+      pages,
+      "current",
+      [page2Table]
+    );
+    expect(plainFallback).toContain("Kitta No.: 999");
+    expect(plainFallback).toContain("P2-202 | 0-8-2-0");
+    expect(plainFallback).not.toContain("482");
+    expect(plainFallback).not.toContain("P1-101");
+  });
+
+  it("includes per-page non-empty tables on their owning pages for multi-page generic exports", () => {
+    const emptyTable = makeTable([["", ""]]);
+    const page1Table = makeTable([
+      ["Fiscal Year", "Tax Paid"],
+      ["2079/80", `15,000 <verified>`],
+    ]);
+    const page2Table = makeTable([
+      ["Fiscal Year", "Tax Paid"],
+      ["2080/81", `25,500 & cleared`],
+    ]);
+    const pages: CertificatePageInput[] = [
+      {
+        page: 1,
+        docType: "tax_clearance",
+        fields: [makeField({ key: "panNo", label: "PAN", english: "609821453" })],
+        tables: [emptyTable, page1Table],
+      },
+      {
+        page: 2,
+        docType: "tax_clearance",
+        fields: [makeField({ key: "issuingOfficer", label: "Issuing Officer", english: "Hari Sharma" })],
+        tables: [page2Table],
+      },
+    ];
+
+    const html = buildMultiPageCertificateDocHtml(pages, "tax_clearance", pages[0].fields, "all");
+    const p1Idx = html.indexOf("Page 1 of 2");
+    const p1TableIdx = html.indexOf("15,000 &lt;verified&gt;");
+    const p2Idx = html.indexOf("Page 2 of 2");
+    const p2TableIdx = html.indexOf("25,500 &amp; cleared");
+    expect(p1Idx).toBeGreaterThan(-1);
+    expect(p1TableIdx).toBeGreaterThan(p1Idx);
+    expect(p2Idx).toBeGreaterThan(p1TableIdx);
+    expect(p2TableIdx).toBeGreaterThan(p2Idx);
+    expect(html).toContain("Tax Assessment Schedule");
+
+    const plain = buildCertificatePlainText("tax_clearance", pages[0].fields, pages, "all");
+    expect(plain.indexOf("2079/80 | 15,000 <verified>")).toBeGreaterThan(plain.indexOf("--- Page 1 of 2 ---"));
+    expect(plain.indexOf("--- Page 2 of 2 ---")).toBeGreaterThan(plain.indexOf("2079/80 | 15,000 <verified>"));
+    expect(plain.indexOf("2080/81 | 25,500 & cleared")).toBeGreaterThan(plain.indexOf("--- Page 2 of 2 ---"));
+  });
+
+  it("collects non-empty tables from every scanned page in multi-page citizenship merges", () => {
+    const frontTable = makeTable([
+      ["Column", "Value"],
+      ["FrontNote", `Front <1>`],
+    ]);
+    const backTable = makeTable([
+      ["Column", "Value"],
+      ["BackNote", `Back & 2`],
+    ]);
+    const pages: CertificatePageInput[] = [
+      {
+        page: 1,
+        docType: "citizenship",
+        fields: [makeField({ key: "fullName", label: "Full Name", english: "Abhas Basnet" })],
+        tables: [frontTable],
+      },
+      {
+        page: 2,
+        docType: "citizenship",
+        fields: [makeField({ key: "issuingOfficer", label: "Issuing Officer", english: "CDO Officer" })],
+        tables: [backTable],
+      },
+    ];
+
+    const html = buildMultiPageCertificateDocHtml(pages, "citizenship", pages[0].fields, "all", [frontTable]);
+    expect(html).toContain("Detected Schedule (1)");
+    expect(html).toContain("Detected Schedule (2)");
+    expect(html).toContain("Front &lt;1&gt;");
+    expect(html).toContain("Back &amp; 2");
+
+    const plain = buildCertificatePlainText("citizenship", pages[0].fields, pages, "all", [frontTable]);
+    expect(plain).toContain("Detected Schedule (1)");
+    expect(plain).toContain("Detected Schedule (2)");
+    expect(plain).toContain("FrontNote | Front <1>");
+    expect(plain).toContain("BackNote | Back & 2");
+  });
+});
+
+describe("CertificatePreview multi-page table rendering", () => {
+  it("renders per-page non-empty tables with schedule headings in multi-page generic preview", () => {
+    const emptyTable = makeTable([["", ""]]);
+    const page1Table = makeTable([
+      ["Parcel", "Area"],
+      ["Kitta-11", "0-5-0-0"],
+    ]);
+    const page2TableA = makeTable([
+      ["Parcel", "Area"],
+      ["Kitta-22", "0-3-1-0"],
+    ]);
+    const page2TableB = makeTable([
+      ["Remarks", "Owner"],
+      ["Verified", "Sita Devi"],
+    ]);
+
+    const pages: CertificatePageInput[] = [
+      {
+        page: 1,
+        docType: "lalpurja",
+        fields: [makeField({ key: "kittaNo", label: "Kitta No.", english: "11" })],
+        tables: [emptyTable, page1Table],
+      },
+      {
+        page: 2,
+        docType: "lalpurja",
+        fields: [makeField({ key: "kittaNo", label: "Kitta No.", english: "22" })],
+        tables: [page2TableA, page2TableB],
+      },
+    ];
+
+    const markup = renderToStaticMarkup(
+      React.createElement(CertificatePreview, {
+        docType: "lalpurja",
+        fields: pages[0].fields,
+        tables: pages[0].tables,
+        pages,
+        pageCount: 2,
+        currentPage: 1,
+        exportScope: "all",
+      })
+    );
+
+    expect(markup).toContain("print-only-sheet");
+    expect(markup).toContain("print-page-break");
+    expect(markup).toContain("Land Ownership Schedule");
+    expect(markup).toContain("Kitta-11");
+    expect(markup).toContain("Land Ownership Schedule (1)");
+    expect(markup).toContain("Land Ownership Schedule (2)");
+    expect(markup).toContain("Kitta-22");
+    expect(markup).toContain("Sita Devi");
+    expect(markup.indexOf("Kitta-11")).toBeLessThan(markup.indexOf("Page 2 of 2"));
+    expect(markup.indexOf("Page 2 of 2")).toBeLessThan(markup.indexOf("Kitta-22"));
+  });
+
+  it("renders merged tables from all scanned pages in multi-page citizenship preview", () => {
+    const frontTable = makeTable([
+      ["Item", "Detail"],
+      ["Side", "Front Table Row"],
+    ]);
+    const backTable = makeTable([
+      ["Item", "Detail"],
+      ["Side", "Back Table Row"],
+    ]);
+
+    const pages: CertificatePageInput[] = [
+      {
+        page: 1,
+        docType: "citizenship",
+        fields: [makeField({ key: "fullName", label: "Full Name", english: "Abhas Basnet" })],
+        tables: [frontTable],
+      },
+      {
+        page: 2,
+        docType: "citizenship",
+        fields: [makeField({ key: "issuingOfficer", label: "Issuing Officer", english: "CDO Officer" })],
+        tables: [backTable],
+      },
+    ];
+
+    const markup = renderToStaticMarkup(
+      React.createElement(CertificatePreview, {
+        docType: "citizenship",
+        fields: pages[0].fields,
+        tables: [frontTable],
+        pages,
+        pageCount: 2,
+        currentPage: 1,
+        exportScope: "all",
+      })
+    );
+
+    expect(markup).toContain("Detected Schedule (1)");
+    expect(markup).toContain("Detected Schedule (2)");
+    expect(markup).toContain("Front Table Row");
+    expect(markup).toContain("Back Table Row");
   });
 });

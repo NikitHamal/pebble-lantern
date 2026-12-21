@@ -8,8 +8,9 @@
 import type { ExtractedField } from "./docParsers";
 import {
   bsToAd,
-  convertNepalArea,
   formatBsDateWithAd,
+  formatNepalAreaEnglish,
+  formatNprAmount,
   isLikelyBsDate,
   neDigitsToAscii,
   parseBsDate,
@@ -60,10 +61,14 @@ const DEVA_CHAR_START = /^[\u0900-\u0963\u0966-\u097F]/;
 const DEVA_CHAR_END = /[\u0900-\u0963\u0966-\u097F]$/;
 const ASCII_WORD_START = /^[A-Za-z0-9_]/;
 const ASCII_WORD_END = /[A-Za-z0-9_]$/;
+const NEPALI_CASE_POSTPOSITIONS = ["द्वारा", "सम्म", "बाट", "लाई", "को", "का", "की", "मा", "ले"] as const;
+const DATE_CLAUSE_BREAK_RE = /[,;|]|\s+\/\s+/g;
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
+
+const NEPALI_POSTPOSITION_PATTERN = NEPALI_CASE_POSTPOSITIONS.map(escapeRegExp).join("|");
 
 function buildEntityBoundaryRegex(src: string): RegExp {
   const prefix = DEVA_CHAR_START.test(src)
@@ -72,7 +77,7 @@ function buildEntityBoundaryRegex(src: string): RegExp {
     ? "(?<![A-Za-z0-9_])"
     : "";
   const suffix = DEVA_CHAR_END.test(src)
-    ? "(?![\\u0900-\\u0963\\u0966-\\u097F])"
+    ? `(?=(?:${NEPALI_POSTPOSITION_PATTERN})?(?![\\u0900-\\u0963\\u0966-\\u097F]))`
     : ASCII_WORD_END.test(src)
     ? "(?![A-Za-z0-9_])"
     : "";
@@ -86,16 +91,16 @@ function getDateLocalContext(text: string, matchIndex: number, matchLength: numb
   const lineEnd = rawLineEnd === -1 ? text.length : rawLineEnd;
 
   const before = text.slice(lineStart, matchIndex);
-  const lastClauseBreak = Math.max(
-    before.lastIndexOf(","),
-    before.lastIndexOf(";"),
-    before.lastIndexOf("/"),
-    before.lastIndexOf("|")
-  );
-  const prefix = lastClauseBreak >= 0 ? before.slice(lastClauseBreak + 1) : before.slice(-40);
+  let lastClauseBreakEnd = -1;
+  DATE_CLAUSE_BREAK_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = DATE_CLAUSE_BREAK_RE.exec(before)) !== null) {
+    lastClauseBreakEnd = match.index + match[0].length;
+  }
+  const prefix = lastClauseBreakEnd >= 0 ? before.slice(lastClauseBreakEnd) : before.slice(-40);
 
   const after = text.slice(matchIndex + matchLength, lineEnd);
-  const nextClauseBreak = after.search(/[,;/|]/);
+  const nextClauseBreak = after.search(/[,;|]|\s+\/\s+/);
   const suffix = (nextClauseBreak >= 0 ? after.slice(0, nextClauseBreak) : after).slice(0, 20);
 
   return `${prefix} ${suffix}`.trim();
@@ -173,7 +178,7 @@ export function restoreEntities(translatedText: string, spans: readonly LockedSp
     const { replacement } = spans[i];
     // Tolerate case or spacing alterations introduced by neural translators (e.g. "__ent_0__" or "__ ENT_0 __").
     const flexiblePattern = new RegExp(`__\\s*ENT_\\s*${i}\\s*__`, "gi");
-    out = out.replace(flexiblePattern, replacement);
+    out = out.replace(flexiblePattern, () => replacement);
   }
   return out;
 }
@@ -331,7 +336,7 @@ const FOUR_PART_AREA_CELL_RE =
 const THREE_PART_AREA_CELL_RE =
   /^[०-९0-9]+\s*[-/.]\s*[०-९0-9]+\s*[-/.]\s*[०-९0-9]+$/;
 const NPR_AMOUNT_CELL_RE =
-  /^(?:रु\.?|रू\.?|NPR|Rs\.?)\s*[०-९0-9][०-९0-9,]*(?:\.[०-९0-9]{1,2})?(?:\/-)?$/i;
+  /^(?:रुपैयाँ|रुपैया|रु\.?|रू\.?|NRs\.?|Rs\.?|NPR\.?)\s*[०-९0-9][०-९0-9,]*(?:\.[०-९0-9]{1,2})?(?:\/-)?$/i;
 const DEVANAGARI_LETTER_RE = /[\u0900-\u0963\u0970-\u097F]/;
 
 function tryNormalizeDeterministicCell(
@@ -354,19 +359,18 @@ function tryNormalizeDeterministicCell(
     FOUR_PART_AREA_CELL_RE.test(trimmed) ||
     (isAreaHeader && THREE_PART_AREA_CELL_RE.test(trimmed))
   ) {
-    const conv = convertNepalArea(trimmed, context?.district ? { district: context.district } : undefined);
-    if (conv) {
-      return `${neDigitsToAscii(trimmed)} (${conv})`;
+    const formatted = formatNepalAreaEnglish(trimmed, context?.district ? { district: context.district } : undefined);
+    if (formatted) {
+      return formatted;
     }
   }
 
   // 3. Explicit NPR amount
   if (NPR_AMOUNT_CELL_RE.test(trimmed)) {
-    const numPart = neDigitsToAscii(trimmed)
-      .replace(/^(?:रु\.?|रू\.?|NPR|Rs\.?)\s*/i, "")
-      .replace(/\/-$/, "")
-      .trim();
-    return `NPR ${numPart}`;
+    const formatted = formatNprAmount(trimmed);
+    if (formatted) {
+      return formatted;
+    }
   }
 
   // 4. Pure numeric / code / punctuation cell without Devanagari letters (e.g. plot no, sheet no, fiscal year, amount)
