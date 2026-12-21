@@ -8,6 +8,7 @@ import {
   mergeBoxes,
   mergeRows,
   readingOrder,
+  resizeRegion,
   rotateGray,
   shouldSuppressRed,
   splitBoxBySoftValley,
@@ -785,5 +786,225 @@ describe("dbBoxes scale-aware kernel filtering", () => {
     // Ensure none of the y=500 speckle row components survived
     const speckleRowY = Math.round((500 / nh) * H);
     expect(boxes.some(([, y, , h]) => y <= speckleRowY && y + h >= speckleRowY)).toBe(false);
+  });
+});
+
+describe("resizeRegion bicubic upscaling and area-averaging downscaling", () => {
+  it("upscales 24px and 32px vertical gradients to 64px smoothly without nearest-neighbor staircasing", () => {
+    for (const bh of [24, 32]) {
+      const sw = 48;
+      const sh = bh + 8;
+      const src = new Uint8Array(sw * sh);
+      // Smooth vertical ramp across the full image so interior taps see a clean linear gradient
+      for (let y = 0; y < sh; y++) {
+        const val = Math.round(20 + (210 * y) / (sh - 1));
+        for (let x = 0; x < sw; x++) {
+          src[y * sw + x] = val;
+        }
+      }
+
+      const W = 96;
+      const H = 64;
+      const out = resizeRegion(src, sw, sh, 4, 4, sw - 8, bh, W, H, 250);
+      expect(out.length).toBe(W * H);
+
+      const midX = W >> 1;
+      let zeroStepRuns = 0;
+      let maxStep = 0;
+      for (let v = 6; v < H - 6; v++) {
+        const prev = out[(v - 1) * W + midX];
+        const curr = out[v * W + midX];
+        expect(curr).toBeGreaterThanOrEqual(0);
+        expect(curr).toBeLessThanOrEqual(1);
+        const diff = curr - prev;
+        // Interior of monotonic ramp must stay strictly increasing (nearest-neighbor would produce diff === 0 plateaus)
+        expect(diff).toBeGreaterThan(0);
+        if (Math.abs(diff) < 1e-6) zeroStepRuns++;
+        if (diff > maxStep) maxStep = diff;
+      }
+      expect(zeroStepRuns).toBe(0);
+      // Smooth per-row step (avoiding nearest-neighbor jumps of > 2x average step)
+      expect(maxStep).toBeLessThan(0.05);
+    }
+  });
+
+  it("upscales 24px and 32px thin high-contrast strokes to 64px smoothly and clamps cubic ringing to [0, 1]", () => {
+    for (const bh of [24, 32]) {
+      const sw = 40;
+      const sh = bh;
+      // Maximum contrast: pure white (255) paper with a 1px pure black (0) horizontal & vertical stroke
+      const src = new Uint8Array(sw * sh).fill(255);
+      const strokeY = bh >> 1;
+      const strokeX = sw >> 1;
+      for (let x = 4; x < sw - 4; x++) src[strokeY * sw + x] = 0;
+      for (let y = 2; y < sh - 2; y++) src[y * sw + strokeX] = 0;
+
+      const W = Math.round((sw * 64) / bh);
+      const H = 64;
+      const out = resizeRegion(src, sw, sh, 0, 0, sw, bh, W, H, 255);
+
+      let minVal = Infinity;
+      let maxVal = -Infinity;
+      for (let i = 0; i < out.length; i++) {
+        const val = out[i];
+        expect(Number.isFinite(val)).toBe(true);
+        if (val < minVal) minVal = val;
+        if (val > maxVal) maxVal = val;
+      }
+      // Cubic overshoot/undershoot must be clamped strictly into [0, 1]
+      expect(minVal).toBeGreaterThanOrEqual(0);
+      expect(maxVal).toBeLessThanOrEqual(1);
+      // Stroke remains dark and background remains white
+      expect(minVal).toBeLessThan(0.1);
+      expect(maxVal).toBe(1);
+
+      // Verify smooth anti-aliased transition across the horizontal stroke (intermediate gray values exist)
+      const probeCol = Math.floor(W * 0.25);
+      let intermediateCount = 0;
+      for (let v = 0; v < H; v++) {
+        const val = out[v * W + probeCol];
+        if (val > 0.05 && val < 0.95) intermediateCount++;
+      }
+      expect(intermediateCount).toBeGreaterThanOrEqual(2);
+    }
+  });
+
+  it("preserves exact box-averaging parity when downscaling (bw >= W && bh >= H)", () => {
+    const sw = 120;
+    const sh = 96;
+    const src = new Uint8Array(sw * sh);
+    for (let y = 0; y < sh; y++) {
+      for (let x = 0; x < sw; x++) {
+        src[y * sw + x] = (x * 7 + y * 13) % 256;
+      }
+    }
+
+    const referenceBoxAvg = (
+      bx: number,
+      by: number,
+      bw: number,
+      bh: number,
+      W: number,
+      H: number,
+      fill: number,
+      clip?: Box
+    ) => {
+      const out = new Float32Array(W * H);
+      const sx = bw / W;
+      const sy = bh / H;
+      const clipX0 = clip ? Math.max(0, clip[0]) : 0;
+      const clipY0 = clip ? Math.max(0, clip[1]) : 0;
+      const clipX1 = clip ? Math.min(sw, clip[0] + clip[2]) : sw;
+      const clipY1 = clip ? Math.min(sh, clip[1] + clip[3]) : sh;
+      for (let v = 0; v < H; v++) {
+        const ya = by + v * sy;
+        const yb = ya + sy;
+        const iy0 = Math.floor(ya);
+        const iy1 = Math.max(iy0 + 1, Math.ceil(yb));
+        for (let u = 0; u < W; u++) {
+          const xa = bx + u * sx;
+          const xb = xa + sx;
+          const ix0 = Math.floor(xa);
+          const ix1 = Math.max(ix0 + 1, Math.ceil(xb));
+          let s = 0;
+          let wsum = 0;
+          for (let y = iy0; y < iy1; y++) {
+            const wy = Math.min(yb, y + 1) - Math.max(ya, y);
+            if (wy <= 0) continue;
+            for (let x = ix0; x < ix1; x++) {
+              const wx = Math.min(xb, x + 1) - Math.max(xa, x);
+              if (wx <= 0) continue;
+              const val = x >= clipX0 && y >= clipY0 && x < clipX1 && y < clipY1 ? src[y * sw + x] : fill;
+              s += val * wx * wy;
+              wsum += wx * wy;
+            }
+          }
+          out[v * W + u] = (wsum ? s / wsum : fill) / 255;
+        }
+      }
+      return out;
+    };
+
+    // Strict downscale with clip
+    const down = resizeRegion(src, sw, sh, 8, 6, 100, 80, 50, 64, 240, [10, 8, 95, 76]);
+    const refDown = referenceBoxAvg(8, 6, 100, 80, 50, 64, 240, [10, 8, 95, 76]);
+    expect(down).toEqual(refDown);
+
+    // 1:1 identity scale
+    const same = resizeRegion(src, sw, sh, 10, 10, 64, 64, 64, 64, 250);
+    const refSame = referenceBoxAvg(10, 10, 64, 64, 64, 64, 250);
+    expect(same).toEqual(refSame);
+  });
+
+  it("isolates clip bounds during bicubic upscaling so dark neighbors outside clip never bleed in", () => {
+    const sw = 80;
+    const sh = 60;
+    // Entire page outside clip is pitch-black (0) to catch any out-of-clip tap
+    const src = new Uint8Array(sw * sh).fill(0);
+    const clip: Box = [20, 18, 36, 24];
+    const fill = 210;
+    for (let y = clip[1]; y < clip[1] + clip[3]; y++) {
+      for (let x = clip[0]; x < clip[0] + clip[2]; x++) {
+        src[y * sw + x] = fill;
+      }
+    }
+
+    // Request a padded region around clip, upscaled to 64px height
+    const W = 128;
+    const H = 64;
+    const out = resizeRegion(src, sw, sh, 14, 12, 48, 36, W, H, fill, clip);
+
+    // Because inside clip === fill and outside clip must return fill, every single pixel must equal fill/255
+    for (let i = 0; i < out.length; i++) {
+      expect(out[i]).toBeCloseTo(fill / 255, 5);
+    }
+  });
+
+  it("handles mixed-axis crops (bh < H with bw > W, and bw < W with bh > H) with separable per-axis scaling", () => {
+    const sw = 240;
+    const sh = 120;
+    const src = new Uint8Array(sw * sh).fill(255);
+    // Horizontal bar and vertical gradient
+    for (let y = 0; y < sh; y++) {
+      for (let x = 0; x < sw; x++) {
+        src[y * sw + x] = y >= 10 && y <= 14 ? 0 : Math.round((255 * x) / (sw - 1));
+      }
+    }
+
+    // Mixed axis 1: bw=200 > W=120 (downscale X), bh=24 < H=64 (upscale Y)
+    const wideShort = resizeRegion(src, sw, sh, 10, 0, 200, 24, 120, 64, 250);
+    expect(wideShort.length).toBe(120 * 64);
+    for (let i = 0; i < wideShort.length; i++) {
+      expect(wideShort[i]).toBeGreaterThanOrEqual(0);
+      expect(wideShort[i]).toBeLessThanOrEqual(1);
+    }
+    // Dark bar around y=10..14 maps near v=27..37 in 64px output
+    expect(wideShort[32 * 120 + 60]).toBeLessThan(0.1);
+
+    // Mixed axis 2: bw=24 < W=64 (upscale X), bh=100 > H=64 (downscale Y)
+    const narrowTall = resizeRegion(src, sw, sh, 20, 10, 24, 100, 64, 64, 250);
+    expect(narrowTall.length).toBe(64 * 64);
+    for (let i = 0; i < narrowTall.length; i++) {
+      expect(narrowTall[i]).toBeGreaterThanOrEqual(0);
+      expect(narrowTall[i]).toBeLessThanOrEqual(1);
+    }
+  });
+
+  it("returns fill / 255 for degenerate zero-size source regions and empty array for zero-size targets", () => {
+    const src = new Uint8Array(16 * 16).fill(40);
+    const zeroW = resizeRegion(src, 16, 16, 4, 4, 0, 10, 12, 8, 220);
+    expect(zeroW.length).toBe(12 * 8);
+    for (let i = 0; i < zeroW.length; i++) {
+      expect(zeroW[i]).toBeCloseTo(220 / 255, 6);
+    }
+
+    const zeroH = resizeRegion(src, 16, 16, 4, 4, 10, 0, 12, 8, 220);
+    expect(zeroH.length).toBe(12 * 8);
+    for (let i = 0; i < zeroH.length; i++) {
+      expect(zeroH[i]).toBeCloseTo(220 / 255, 6);
+    }
+
+    expect(resizeRegion(src, 16, 16, 0, 0, 10, 10, 0, 8, 250).length).toBe(0);
+    expect(resizeRegion(src, 16, 16, 0, 0, 10, 10, 8, 0, 250).length).toBe(0);
   });
 });

@@ -820,40 +820,181 @@ export function unrotateBox(box: Box, w: number, h: number, appliedAngleDeg: num
   return [x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0)];
 }
 
-/** Area-averaging resize of a region of a grayscale image to W x H (values 0..1). */
+/**
+ * Resize a region of a grayscale image to W x H (values 0..1).
+ * Uses area-averaging when downscaling on both axes (`bw >= W && bh >= H`)
+ * and separable 4-tap Keys bicubic interpolation (`a = -0.75`, matching OpenCV
+ * `cv2.INTER_CUBIC`) on any upscaled axis, with area-averaging on any
+ * downscaled axis for mixed-axis crops.
+ */
 export function resizeRegion(
   src: ArrayLike<number>, sw: number, sh: number,
   bx: number, by: number, bw: number, bh: number,
   W: number, H: number, fill = 250,
   clip?: Box
 ): Float32Array {
+  if (W <= 0 || H <= 0) return new Float32Array(0);
   const out = new Float32Array(W * H);
+  if (bw <= 0 || bh <= 0) {
+    out.fill((fill <= 0 ? 0 : fill >= 255 ? 255 : fill) / 255);
+    return out;
+  }
   const sx = bw / W, sy = bh / H;
   const clipX0 = clip ? Math.max(0, clip[0]) : 0;
   const clipY0 = clip ? Math.max(0, clip[1]) : 0;
   const clipX1 = clip ? Math.min(sw, clip[0] + clip[2]) : sw;
   const clipY1 = clip ? Math.min(sh, clip[1] + clip[3]) : sh;
-  for (let v = 0; v < H; v++) {
-    const ya = by + v * sy, yb = ya + sy;
-    const iy0 = Math.floor(ya), iy1 = Math.max(iy0 + 1, Math.ceil(yb));
+
+  if (bw >= W && bh >= H) {
+    for (let v = 0; v < H; v++) {
+      const ya = by + v * sy, yb = ya + sy;
+      const iy0 = Math.floor(ya), iy1 = Math.max(iy0 + 1, Math.ceil(yb));
+      for (let u = 0; u < W; u++) {
+        const xa = bx + u * sx, xb = xa + sx;
+        const ix0 = Math.floor(xa), ix1 = Math.max(ix0 + 1, Math.ceil(xb));
+        let s = 0, wsum = 0;
+        for (let y = iy0; y < iy1; y++) {
+          const wy = Math.min(yb, y + 1) - Math.max(ya, y);
+          if (wy <= 0) continue;
+          for (let x = ix0; x < ix1; x++) {
+            const wx = Math.min(xb, x + 1) - Math.max(xa, x);
+            if (wx <= 0) continue;
+            const val = x >= clipX0 && y >= clipY0 && x < clipX1 && y < clipY1 ? src[y * sw + x] : fill;
+            s += val * wx * wy;
+            wsum += wx * wy;
+          }
+        }
+        out[v * W + u] = (wsum ? s / wsum : fill) / 255;
+      }
+    }
+    return out;
+  }
+
+  const upscaleX = bw < W;
+  const upscaleY = bh < H;
+
+  let yMin: number;
+  let yMax: number;
+  if (upscaleY) {
+    yMin = Math.floor(by + 0.5 * sy - 0.5) - 1;
+    yMax = Math.floor(by + (H - 0.5) * sy - 0.5) + 2;
+  } else {
+    yMin = Math.floor(by);
+    const lastYa = by + (H - 1) * sy;
+    const lastYb = lastYa + sy;
+    yMax = Math.max(Math.floor(lastYa) + 1, Math.ceil(lastYb)) - 1;
+  }
+  const rowCount = yMax - yMin + 1;
+  const tmp = new Float32Array(rowCount * W);
+
+  // Precompute horizontal cubic taps and Keys (a = -0.75) weights when upscaling X
+  let xIdx: Int32Array | null = null;
+  let xW: Float32Array | null = null;
+  if (upscaleX) {
+    xIdx = new Int32Array(W);
+    xW = new Float32Array(W * 4);
     for (let u = 0; u < W; u++) {
-      const xa = bx + u * sx, xb = xa + sx;
-      const ix0 = Math.floor(xa), ix1 = Math.max(ix0 + 1, Math.ceil(xb));
-      let s = 0, wsum = 0;
-      for (let y = iy0; y < iy1; y++) {
-        const wy = Math.min(yb, y + 1) - Math.max(ya, y);
-        if (wy <= 0) continue;
+      const fx = bx + (u + 0.5) * sx - 0.5;
+      const ix = Math.floor(fx);
+      const t = fx - ix;
+      const t2 = t * t;
+      const t3 = t2 * t;
+      const mt = 1 - t;
+      const mt2 = mt * mt;
+      const mt3 = mt2 * mt;
+      xIdx[u] = ix;
+      const base = u * 4;
+      xW[base] = -0.75 * t * mt2;
+      xW[base + 1] = 1.25 * t3 - 2.25 * t2 + 1;
+      xW[base + 2] = 1.25 * mt3 - 2.25 * mt2 + 1;
+      xW[base + 3] = -0.75 * mt * t2;
+    }
+  }
+
+  // Pass 1: horizontal resize for each needed source row
+  for (let r = 0; r < rowCount; r++) {
+    const y = yMin + r;
+    const rowOff = r * W;
+    if (y < clipY0 || y >= clipY1) {
+      tmp.fill(fill, rowOff, rowOff + W);
+      continue;
+    }
+    const srcRow = y * sw;
+    if (upscaleX) {
+      for (let u = 0; u < W; u++) {
+        const ix = xIdx![u];
+        const base = u * 4;
+        const x0 = ix - 1;
+        const x1 = ix;
+        const x2 = ix + 1;
+        const x3 = ix + 2;
+        const s0 = x0 >= clipX0 && x0 < clipX1 ? src[srcRow + x0] : fill;
+        const s1 = x1 >= clipX0 && x1 < clipX1 ? src[srcRow + x1] : fill;
+        const s2 = x2 >= clipX0 && x2 < clipX1 ? src[srcRow + x2] : fill;
+        const s3 = x3 >= clipX0 && x3 < clipX1 ? src[srcRow + x3] : fill;
+        tmp[rowOff + u] = s0 * xW![base] + s1 * xW![base + 1] + s2 * xW![base + 2] + s3 * xW![base + 3];
+      }
+    } else {
+      for (let u = 0; u < W; u++) {
+        const xa = bx + u * sx, xb = xa + sx;
+        const ix0 = Math.floor(xa), ix1 = Math.max(ix0 + 1, Math.ceil(xb));
+        let s = 0, wsum = 0;
         for (let x = ix0; x < ix1; x++) {
           const wx = Math.min(xb, x + 1) - Math.max(xa, x);
           if (wx <= 0) continue;
-          const val = x >= clipX0 && y >= clipY0 && x < clipX1 && y < clipY1 ? src[y * sw + x] : fill;
-          s += val * wx * wy;
-          wsum += wx * wy;
+          const val = x >= clipX0 && x < clipX1 ? src[srcRow + x] : fill;
+          s += val * wx;
+          wsum += wx;
         }
+        tmp[rowOff + u] = wsum ? s / wsum : fill;
       }
-      out[v * W + u] = (wsum ? s / wsum : fill) / 255;
     }
   }
+
+  // Pass 2: vertical resize with [0, 255] clamping before normalizing to [0, 1]
+  if (upscaleY) {
+    for (let v = 0; v < H; v++) {
+      const fy = by + (v + 0.5) * sy - 0.5;
+      const iy = Math.floor(fy);
+      const t = fy - iy;
+      const t2 = t * t;
+      const t3 = t2 * t;
+      const mt = 1 - t;
+      const mt2 = mt * mt;
+      const mt3 = mt2 * mt;
+      const w0 = -0.75 * t * mt2;
+      const w1 = 1.25 * t3 - 2.25 * t2 + 1;
+      const w2 = 1.25 * mt3 - 2.25 * mt2 + 1;
+      const w3 = -0.75 * mt * t2;
+      const r0 = (iy - 1 - yMin) * W;
+      const r1 = r0 + W;
+      const r2 = r1 + W;
+      const r3 = r2 + W;
+      const outRow = v * W;
+      for (let u = 0; u < W; u++) {
+        const val = tmp[r0 + u] * w0 + tmp[r1 + u] * w1 + tmp[r2 + u] * w2 + tmp[r3 + u] * w3;
+        out[outRow + u] = (val <= 0 ? 0 : val >= 255 ? 255 : val) / 255;
+      }
+    }
+  } else {
+    for (let v = 0; v < H; v++) {
+      const ya = by + v * sy, yb = ya + sy;
+      const iy0 = Math.floor(ya), iy1 = Math.max(iy0 + 1, Math.ceil(yb));
+      const outRow = v * W;
+      for (let u = 0; u < W; u++) {
+        let s = 0, wsum = 0;
+        for (let y = iy0; y < iy1; y++) {
+          const wy = Math.min(yb, y + 1) - Math.max(ya, y);
+          if (wy <= 0) continue;
+          s += tmp[(y - yMin) * W + u] * wy;
+          wsum += wy;
+        }
+        const val = wsum ? s / wsum : fill;
+        out[outRow + u] = (val <= 0 ? 0 : val >= 255 ? 255 : val) / 255;
+      }
+    }
+  }
+
   return out;
 }
 
