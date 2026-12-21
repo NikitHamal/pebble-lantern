@@ -4,6 +4,73 @@
 
 export const BOS = "\x02";
 
+const GLM_MAGIC_0 = 0x47; // 'G'
+const GLM_MAGIC_1 = 0x4c; // 'L'
+const GLM_MAGIC_2 = 0x4d; // 'M'
+const GLM_MAGIC_3 = 0x31; // '1'
+const GLM_VERSION = 1;
+const GLM_HEADER_SIZE = 32;
+export const CHARLM_MAX_CACHE_ENTRIES = 16_384;
+
+type KeyArray = Uint8Array | Uint16Array;
+
+interface BinaryCountsTable {
+  n: number;
+  count: number;
+  keys: KeyArray;
+  vals: Uint32Array;
+}
+
+interface BinaryCtxTable {
+  n: number;
+  count: number;
+  keys: KeyArray | null;
+  tot: Uint32Array;
+  typ: Uint32Array;
+}
+
+interface BinaryCharLMData {
+  idWidth: 1 | 2;
+  symbolCount: number;
+  symToId: Map<string, number>;
+  bosId: number;
+  allBmp: boolean;
+  emptyCtxTot: number;
+  countsTables: BinaryCountsTable[];
+  ctxTables: BinaryCtxTable[];
+}
+
+function align4(offset: number): number {
+  return (offset + 3) & ~3;
+}
+
+function binarySearchKey(
+  keys: KeyArray,
+  count: number,
+  n: number,
+  query: Int32Array,
+  queryStart: number
+): number {
+  let lo = 0;
+  let hi = count - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const base = mid * n;
+    let cmp = 0;
+    for (let j = 0; j < n; j++) {
+      const diff = keys[base + j] - query[queryStart + j];
+      if (diff !== 0) {
+        cmp = diff;
+        break;
+      }
+    }
+    if (cmp === 0) return mid;
+    if (cmp < 0) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return -1;
+}
+
 export interface CharLMPayload {
   order: number;
   counts: Record<string, number>;
@@ -43,6 +110,9 @@ export class CharLM {
   readonly ctxTyp: Map<string, number>;
   readonly vocab: string[];
   readonly d: number;
+  private readonly binary: BinaryCharLMData | null;
+  private readonly queryBuf: Int32Array | null;
+  private readonly numCache: Map<number, number> | null;
   private cache = new Map<string, number>();
 
   constructor(
@@ -51,7 +121,8 @@ export class CharLM {
     ctxTot: Map<string, number>,
     ctxTyp: Map<string, number>,
     vocab: string[],
-    d = 0.75
+    d = 0.75,
+    binary: BinaryCharLMData | null = null
   ) {
     this.order = order;
     this.counts = counts;
@@ -59,6 +130,9 @@ export class CharLM {
     this.ctxTyp = ctxTyp;
     this.vocab = vocab;
     this.d = d;
+    this.binary = binary;
+    this.queryBuf = binary ? new Int32Array(order) : null;
+    this.numCache = binary && binary.idWidth === 1 && order <= 6 ? new Map<number, number>() : null;
   }
 
   static fromJSON(raw: unknown): CharLM {
@@ -89,16 +163,248 @@ export class CharLM {
     return new CharLM(order, counts, ctxTot, ctxTyp, vocab, d);
   }
 
+  /** Zero-copy parser for the little-endian GLM1 binary format written by glyph-ocr/glyph/lm.py. */
+  static fromBinaryBuffer(buffer: ArrayBuffer | Uint8Array): CharLM {
+    let ab: ArrayBuffer;
+    let baseOffset: number;
+    let totalLen: number;
+    if (buffer instanceof Uint8Array) {
+      if ((buffer.byteOffset & 3) === 0) {
+        ab = buffer.buffer as ArrayBuffer;
+        baseOffset = buffer.byteOffset;
+        totalLen = buffer.byteLength;
+      } else {
+        const aligned = buffer.slice();
+        ab = aligned.buffer;
+        baseOffset = 0;
+        totalLen = aligned.byteLength;
+      }
+    } else {
+      ab = buffer;
+      baseOffset = 0;
+      totalLen = buffer.byteLength;
+    }
+
+    if (totalLen < GLM_HEADER_SIZE) {
+      throw new Error(`Invalid CharLM binary: truncated header (${totalLen} bytes)`);
+    }
+
+    const dv = new DataView(ab, baseOffset, totalLen);
+    if (
+      dv.getUint8(0) !== GLM_MAGIC_0 ||
+      dv.getUint8(1) !== GLM_MAGIC_1 ||
+      dv.getUint8(2) !== GLM_MAGIC_2 ||
+      dv.getUint8(3) !== GLM_MAGIC_3
+    ) {
+      throw new Error("Invalid CharLM binary: bad magic header");
+    }
+
+    const version = dv.getUint16(4, true);
+    if (version !== GLM_VERSION) {
+      throw new Error(`Invalid CharLM binary: unsupported version ${version}`);
+    }
+
+    const idWidth = dv.getUint8(6);
+    if (idWidth !== 1 && idWidth !== 2) {
+      throw new Error(`Invalid CharLM binary: invalid idWidth ${idWidth}`);
+    }
+
+    const flags = dv.getUint8(7);
+    if (flags !== 0) {
+      throw new Error(`Invalid CharLM binary: unsupported flags ${flags}`);
+    }
+
+    const order = dv.getUint32(8, true);
+    if (order < 1) {
+      throw new Error("Invalid CharLM binary: 'order' must be >= 1");
+    }
+
+    const d = dv.getFloat64(12, true);
+    if (!Number.isFinite(d)) {
+      throw new Error("Invalid CharLM binary: 'd' must be finite");
+    }
+
+    const vocabSize = dv.getUint32(20, true);
+    const symbolCount = dv.getUint32(24, true);
+    const symBytesLen = dv.getUint32(28, true);
+    const maxSymbols = idWidth === 1 ? 255 : 65535;
+    if (symbolCount > maxSymbols || vocabSize > symbolCount) {
+      throw new Error(
+        `Invalid CharLM binary: invalid symbol counts (vocabSize=${vocabSize}, symbolCount=${symbolCount}, idWidth=${idWidth})`
+      );
+    }
+
+    let offset = GLM_HEADER_SIZE;
+    const dirBytes = order * 8;
+    if (dirBytes > totalLen - offset) {
+      throw new Error("Invalid CharLM binary: truncated order directory");
+    }
+
+    const countsLengths = new Uint32Array(ab, baseOffset + offset, order);
+    offset += order * 4;
+    const ctxLengths = new Uint32Array(ab, baseOffset + offset, order);
+    offset += order * 4;
+
+    if (symBytesLen > totalLen - offset) {
+      throw new Error("Invalid CharLM binary: truncated symbol table");
+    }
+    const symEnd = offset + symBytesLen;
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    const symbols: string[] = new Array(symbolCount);
+    const symToId = new Map<string, number>();
+    let allBmp = true;
+    let pos = offset;
+    for (let i = 0; i < symbolCount; i++) {
+      if (pos + 2 > symEnd) {
+        throw new Error("Invalid CharLM binary: truncated symbol length");
+      }
+      const blen = dv.getUint16(pos, true);
+      pos += 2;
+      if (pos + blen > symEnd) {
+        throw new Error("Invalid CharLM binary: truncated symbol bytes");
+      }
+      let sym: string;
+      try {
+        sym = decoder.decode(new Uint8Array(ab, baseOffset + pos, blen));
+      } catch (err) {
+        throw new Error(
+          `Invalid CharLM binary: invalid UTF-8 symbol: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+      if (symToId.has(sym)) {
+        throw new Error("Invalid CharLM binary: duplicate symbol in symbol table");
+      }
+      symbols[i] = sym;
+      symToId.set(sym, i);
+      if (sym.length !== 1) {
+        allBmp = false;
+      }
+      pos += blen;
+    }
+    if (pos !== symEnd) {
+      throw new Error("Invalid CharLM binary: symbol table byte length mismatch");
+    }
+
+    offset = align4(symEnd);
+    if (offset > totalLen) {
+      throw new Error("Invalid CharLM binary: truncated symbol table padding");
+    }
+
+    const vocab = symbols.slice(0, vocabSize);
+    const emptyKeys: KeyArray = idWidth === 1 ? new Uint8Array(0) : new Uint16Array(0);
+    const emptyVals = new Uint32Array(0);
+
+    const countsTables: BinaryCountsTable[] = new Array(order);
+    for (let n = 1; n <= order; n++) {
+      const entryCount = countsLengths[n - 1];
+      if (entryCount === 0) {
+        countsTables[n - 1] = { n, count: 0, keys: emptyKeys, vals: emptyVals };
+        continue;
+      }
+      const keyCount = entryCount * n;
+      const keyBytes = keyCount * idWidth;
+      if (keyBytes > totalLen - offset) {
+        throw new Error(`Invalid CharLM binary: truncated counts[${n}] keys`);
+      }
+      const keys: KeyArray =
+        idWidth === 1
+          ? new Uint8Array(ab, baseOffset + offset, keyCount)
+          : new Uint16Array(ab, baseOffset + offset, keyCount);
+      offset = align4(offset + keyBytes);
+      const valBytes = entryCount * 4;
+      if (valBytes > totalLen - offset) {
+        throw new Error(`Invalid CharLM binary: truncated counts[${n}] values`);
+      }
+      const vals = new Uint32Array(ab, baseOffset + offset, entryCount);
+      offset += valBytes;
+      countsTables[n - 1] = { n, count: entryCount, keys, vals };
+    }
+
+    const ctxTables: BinaryCtxTable[] = new Array(order);
+    for (let n = 0; n < order; n++) {
+      const entryCount = ctxLengths[n];
+      if (n === 0 && entryCount > 1) {
+        throw new Error(`Invalid CharLM binary: ctx[0] count ${entryCount} exceeds 1`);
+      }
+      if (entryCount === 0) {
+        ctxTables[n] = { n, count: 0, keys: null, tot: emptyVals, typ: emptyVals };
+        continue;
+      }
+      let keys: KeyArray | null = null;
+      if (n > 0) {
+        const keyCount = entryCount * n;
+        const keyBytes = keyCount * idWidth;
+        if (keyBytes > totalLen - offset) {
+          throw new Error(`Invalid CharLM binary: truncated ctx[${n}] keys`);
+        }
+        keys =
+          idWidth === 1
+            ? new Uint8Array(ab, baseOffset + offset, keyCount)
+            : new Uint16Array(ab, baseOffset + offset, keyCount);
+        offset = align4(offset + keyBytes);
+      }
+      const valBytes = entryCount * 4;
+      if (valBytes * 2 > totalLen - offset) {
+        throw new Error(`Invalid CharLM binary: truncated ctx[${n}] values`);
+      }
+      const tot = new Uint32Array(ab, baseOffset + offset, entryCount);
+      offset += valBytes;
+      const typ = new Uint32Array(ab, baseOffset + offset, entryCount);
+      offset += valBytes;
+      ctxTables[n] = { n, count: entryCount, keys, tot, typ };
+    }
+
+    if (offset !== totalLen) {
+      throw new Error(`Invalid CharLM binary: trailing bytes (${totalLen - offset})`);
+    }
+
+    const emptyCtxTot = ctxTables[0].count === 1 ? ctxTables[0].tot[0] : 1;
+    const bosId = symToId.get(BOS) ?? -1;
+
+    return new CharLM(
+      order,
+      new Map<string, number>(),
+      new Map<string, number>(),
+      new Map<string, number>(),
+      vocab,
+      d,
+      {
+        idWidth,
+        symbolCount,
+        symToId,
+        bosId,
+        allBmp,
+        emptyCtxTot,
+        countsTables,
+        ctxTables,
+      }
+    );
+  }
+
   static async fromGzipBuffer(buffer: ArrayBuffer | Uint8Array): Promise<CharLM> {
     const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-    let jsonText: string;
+    let decompressed: ArrayBuffer;
     if (typeof DecompressionStream !== "undefined") {
       const ds = new DecompressionStream("gzip");
       const stream = new Blob([bytes as BlobPart]).stream().pipeThrough(ds);
-      jsonText = await new Response(stream).text();
+      decompressed = await new Response(stream).arrayBuffer();
     } else {
       throw new Error("DecompressionStream('gzip') is unavailable in this runtime");
     }
+
+    if (decompressed.byteLength >= 4) {
+      const head = new Uint8Array(decompressed, 0, 4);
+      if (
+        head[0] === GLM_MAGIC_0 &&
+        head[1] === GLM_MAGIC_1 &&
+        head[2] === GLM_MAGIC_2 &&
+        head[3] === GLM_MAGIC_3
+      ) {
+        return CharLM.fromBinaryBuffer(decompressed);
+      }
+    }
+
+    const jsonText = new TextDecoder("utf-8").decode(decompressed);
     let parsed: unknown;
     try {
       parsed = JSON.parse(jsonText);
@@ -110,6 +416,9 @@ export class CharLM {
 
   /** Interpolated absolute discounting probability P(c | hist), mirroring glyph-ocr/glyph/lm.py. */
   prob(hist: string, c: string): number {
+    if (this.binary !== null && this.queryBuf !== null) {
+      return this.probBinary(hist, c, this.binary, this.queryBuf);
+    }
     let h = this.order > 1 ? hist.slice(-(this.order - 1)) : "";
     if (h.length < this.order - 1) {
       h = BOS.repeat(this.order - 1 - h.length) + h;
@@ -128,10 +437,118 @@ export class CharLM {
       const typ = this.ctxTyp.get(sub) ?? 0;
       p = Math.max(cnt - this.d, 0) / tot + ((this.d * typ) / tot) * p;
     }
-    if (this.cache.size > 400_000) {
+    if (this.cache.size >= CHARLM_MAX_CACHE_ENTRIES) {
       this.cache.clear();
     }
     this.cache.set(key, p);
+    return p;
+  }
+
+  private probBinary(hist: string, c: string, bin: BinaryCharLMData, q: Int32Array): number {
+    const order = this.order;
+    const ctxLen = order - 1;
+    const symToId = bin.symToId;
+
+    if (bin.allBmp) {
+      const hLen = hist.length;
+      const pad = ctxLen > hLen ? ctxLen - hLen : 0;
+      for (let i = 0; i < pad; i++) {
+        q[i] = bin.bosId;
+      }
+      const start = hLen > ctxLen ? hLen - ctxLen : 0;
+      for (let i = pad; i < ctxLen; i++) {
+        const id = symToId.get(hist[start + (i - pad)]);
+        q[i] = id === undefined ? -1 : id;
+      }
+    } else {
+      const chars = Array.from(hist);
+      const hLen = chars.length;
+      const pad = ctxLen > hLen ? ctxLen - hLen : 0;
+      for (let i = 0; i < pad; i++) {
+        q[i] = bin.bosId;
+      }
+      const start = hLen > ctxLen ? hLen - ctxLen : 0;
+      for (let i = pad; i < ctxLen; i++) {
+        const id = symToId.get(chars[start + (i - pad)]);
+        q[i] = id === undefined ? -1 : id;
+      }
+    }
+
+    const cIdRaw = symToId.get(c);
+    const cId = cIdRaw === undefined ? -1 : cIdRaw;
+    q[ctxLen] = cId;
+
+    let numKey = 0;
+    let strKey = "";
+    if (this.numCache !== null) {
+      for (let i = 0; i < order; i++) {
+        const v = q[i];
+        numKey = numKey * 256 + (v < 0 ? 255 : v);
+      }
+      const cached = this.numCache.get(numKey);
+      if (cached !== undefined) {
+        return cached;
+      }
+    } else {
+      let h = ctxLen > 0 ? hist.slice(-ctxLen) : "";
+      if (h.length < ctxLen) {
+        h = BOS.repeat(ctxLen - h.length) + h;
+      }
+      strKey = `${h}\x00${c}`;
+      const cached = this.cache.get(strKey);
+      if (cached !== undefined) {
+        return cached;
+      }
+    }
+
+    let unigramCount = 0;
+    if (cId >= 0) {
+      const t1 = bin.countsTables[0];
+      if (t1.count > 0) {
+        const idx = binarySearchKey(t1.keys, t1.count, 1, q, ctxLen);
+        if (idx >= 0) unigramCount = t1.vals[idx];
+      }
+    }
+
+    let p = (unigramCount + 1) / (bin.emptyCtxTot + this.vocab.length + 1);
+
+    for (let n = 1; n < order; n++) {
+      const qStart = ctxLen - n;
+      if (q[qStart] < 0) {
+        // Any context containing this OOV symbol cannot exist in ctxTables[m] for m >= n.
+        break;
+      }
+      const ctxTab = bin.ctxTables[n];
+      if (ctxTab.count === 0 || ctxTab.keys === null) continue;
+      const ctxIdx = binarySearchKey(ctxTab.keys, ctxTab.count, n, q, qStart);
+      if (ctxIdx < 0) continue;
+      const tot = ctxTab.tot[ctxIdx];
+      if (!tot) continue;
+      const typ = ctxTab.typ[ctxIdx];
+
+      let cnt = 0;
+      if (cId >= 0) {
+        const cntTab = bin.countsTables[n];
+        if (cntTab.count > 0) {
+          const cntIdx = binarySearchKey(cntTab.keys, cntTab.count, n + 1, q, qStart);
+          if (cntIdx >= 0) cnt = cntTab.vals[cntIdx];
+        }
+      }
+      p = Math.max(cnt - this.d, 0) / tot + ((this.d * typ) / tot) * p;
+    }
+
+    if (this.numCache !== null) {
+      if (this.numCache.size >= CHARLM_MAX_CACHE_ENTRIES) {
+        this.numCache.clear();
+      }
+      this.numCache.set(numKey, p);
+    } else {
+      if (this.cache.size >= CHARLM_MAX_CACHE_ENTRIES) {
+        this.cache.clear();
+      }
+      this.cache.set(strKey, p);
+    }
+
     return p;
   }
 
