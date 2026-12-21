@@ -37,13 +37,15 @@ import {
 import { boundedSize } from "./limits";
 import type { PageRotation } from "./pageRotation";
 import { orderRegions } from "./layout";
-import { beamDecode, CharLM, ctcAlignConfidence, isIllegalDevaTransition, logSoftmax } from "./lm";
+import { beamDecode, CharLM, ctcAlignSummary, isIllegalDevaTransition } from "./lm";
 import {
   borderMedianGrey,
   computeRetryCrop,
   computeSegmentOverlaps,
-  decodeAndSummarize,
+  decodeAndSummarizeWithProbs,
   DEFAULT_BORDER_FILL,
+  DEFAULT_LM_DEVANAGARI_THRESHOLD,
+  evaluateDevanagariScriptGate,
   groupWidthBucketsWithPolicy,
   keepLine,
   makeGroups,
@@ -136,9 +138,11 @@ const MODEL_FILE = "glyph-core.int8.onnx";
 const CHARSET_FILE = "charset.json";
 const DET_FILE = "det.onnx";
 const LM_FILE = "ne-char5.lm";
-const LM_BEAM_ALPHA = 0.2;
-const LM_BEAM_BETA = 0.8;
-const LM_BEAM_WIDTH = 10;
+export const LM_BEAM_ALPHA = 0.2;
+export const LM_BEAM_BETA = 0.8;
+export const LM_BEAM_WIDTH = 10;
+export const LM_RETRY_BASE_MS = 5_000;
+export const LM_RETRY_MAX_MS = 60_000;
 const SHA256_HEADER = "X-Glyph-SHA256";
 const MODEL_BYTES = manifest.assets.find((entry) => entry.name === MODEL_FILE)?.bytes ?? 6_310_595;
 const DET_BYTES = manifest.assets.find((entry) => entry.name === DET_FILE)?.bytes ?? 2_429_873;
@@ -244,6 +248,8 @@ let configuredOrt = false;
 let modelPromise: Promise<LoadedModel> | null = null;
 let detectorPromise: Promise<ort.InferenceSession> | null = null;
 let lmPromise: Promise<CharLM | null> | null = null;
+let lmFailureCount = 0;
+let lmRetryAfter = 0;
 let latestJobId = 0;
 const downloadProgress = new DownloadProgressTracker();
 
@@ -534,22 +540,39 @@ async function getDetector(baseUrl: string, jobId: number): Promise<ort.Inferenc
 
 /** Lazily loads, SHA-256 verifies, caches, and decompresses the optional character LM inside the worker.
  *  Returns null silently if the asset is absent, fails integrity checks, or cannot be parsed so callers
- *  fall back cleanly to greedy decoding + 4-pass Devanagari orthographic repair. */
+ *  fall back cleanly to greedy decoding + 4-pass Devanagari orthographic repair.
+ *  On transient failure, clears `lmPromise` and applies exponential backoff so later pages can recover
+ *  without repeating failed fetches for every line in the same batch. */
 export async function getLanguageModel(baseUrl: string): Promise<CharLM | null> {
   const asset = manifest.assets.find((entry) => entry.name === LM_FILE);
   if (!asset) return null;
-  if (!lmPromise) {
-    const modelsBase = new URL("models/", baseUrl).href;
-    lmPromise = (async () => {
-      try {
-        const res = await fetchCached(modelsBase + LM_FILE);
-        return await CharLM.fromGzipBuffer(res.buffer);
-      } catch {
-        return null;
-      }
-    })();
+  if (lmPromise) {
+    return lmPromise;
   }
-  return lmPromise;
+  if (Date.now() < lmRetryAfter) {
+    return null;
+  }
+  const modelsBase = new URL("models/", baseUrl).href;
+  let pending: Promise<CharLM | null> | null = null;
+  pending = (async (): Promise<CharLM | null> => {
+    try {
+      const res = await fetchCached(modelsBase + LM_FILE);
+      const loaded = await CharLM.fromGzipBuffer(res.buffer);
+      lmFailureCount = 0;
+      lmRetryAfter = 0;
+      return loaded;
+    } catch {
+      if (lmPromise === pending) {
+        lmPromise = null;
+      }
+      lmFailureCount++;
+      const delay = Math.min(LM_RETRY_MAX_MS, LM_RETRY_BASE_MS * Math.pow(2, lmFailureCount - 1));
+      lmRetryAfter = Date.now() + delay;
+      return null;
+    }
+  })();
+  lmPromise = pending;
+  return pending;
 }
 
 const MEAN = [0.485, 0.456, 0.406];
@@ -835,24 +858,44 @@ function resolveImageInputName(session: ort.InferenceSession): string {
   return session.inputNames.find((name) => name !== "widths") ?? session.inputNames[0];
 }
 
-async function decodeLogitsWithOptionalBeam(
+export async function decodeLogitsWithOptionalBeam(
   slice: Float32Array,
   steps: number,
   K: number,
-  m: LoadedModel,
+  m: Pick<LoadedModel, "chars" | "groups">,
   relaxOrtho: boolean,
   getLm?: () => Promise<CharLM | null>,
-  useLm?: boolean
+  useLm?: boolean,
+  devanagariThreshold = DEFAULT_LM_DEVANAGARI_THRESHOLD
 ): Promise<{ text: string; conf: number; score: number }> {
-  const greedy = decodeAndSummarize(slice, steps, K, m.groups, m.chars, relaxOrtho);
+  const greedy = decodeAndSummarizeWithProbs(slice, steps, K, m.groups, m.chars, relaxOrtho);
+  const greedyResult = { text: greedy.text, conf: greedy.conf, score: greedy.score };
   if (!getLm || !shouldUseBeamSearch(greedy.conf, useLm)) {
-    return greedy;
+    return greedyResult;
+  }
+  const gate = evaluateDevanagariScriptGate(
+    greedy.probs,
+    greedy.ids,
+    steps,
+    K,
+    m.groups,
+    devanagariThreshold
+  );
+  if (!gate.allowLm) {
+    return greedyResult;
   }
   const lm = await getLm();
   if (!lm) {
-    return greedy;
+    return greedyResult;
   }
-  const logProbs = logSoftmax(slice, steps, K);
+  const logProbs = new Float32Array(steps * K);
+  for (let t = 0; t < steps; t++) {
+    const base = t * K;
+    const norm = greedy.logNorm[t];
+    for (let k = 0; k < K; k++) {
+      logProbs[base + k] = slice[base + k] - norm;
+    }
+  }
   const beamText = beamDecode(logProbs, steps, K, m.chars, lm, {
     alpha: LM_BEAM_ALPHA,
     beta: LM_BEAM_BETA,
@@ -860,17 +903,13 @@ async function decodeLogitsWithOptionalBeam(
     illegalFn: relaxOrtho ? null : isIllegalDevaTransition,
   });
   if (!beamText.trim()) {
-    return greedy;
+    return greedyResult;
   }
-  const probs = new Float32Array(steps * K);
-  for (let i = 0; i < logProbs.length; i++) {
-    probs[i] = Math.exp(logProbs[i]);
-  }
-  const alignedConf = ctcAlignConfidence(probs, steps, K, beamText, m.chars);
+  const aligned = ctcAlignSummary(greedy.probs, steps, K, beamText, m.chars);
   return {
     text: beamText,
-    conf: alignedConf > 0 ? alignedConf : greedy.conf,
-    score: greedy.score,
+    conf: aligned.conf > 0 ? aligned.conf : greedy.conf,
+    score: Number.isFinite(aligned.score) ? aligned.score : greedy.score,
   };
 }
 
@@ -1419,6 +1458,9 @@ if (typeof self !== "undefined") {
       pendingModel.catch(() => {});
       const pendingDetector = effectiveMode !== "line" ? getDetector(baseUrl, jobId) : null;
       pendingDetector?.catch(() => {});
+      if ((effectiveMode !== "line" || useLm === true) && useLm !== false) {
+        getLanguageModel(baseUrl).catch(() => {});
+      }
 
       post({ type: "status", jobId, text: "Preparing & deskewing page…", downloadPct: null });
       let workRgba: Uint8ClampedArray = rgba;

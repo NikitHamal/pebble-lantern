@@ -28,6 +28,7 @@ export type Groups = {
 };
 
 export const REVIEW_CONFIDENCE_THRESHOLD = 0.85;
+export const DEFAULT_LM_DEVANAGARI_THRESHOLD = 0.5;
 export const DEFAULT_BORDER_FILL = 250;
 export const PAD_PIXEL_VALUE = 250 / 255;
 export const BATCH_MAX_SIZE = 8;
@@ -525,17 +526,113 @@ export function scriptDecode(
   return decodeWithProbs(d, T, K, g, relaxOrtho).ids;
 }
 
-/** Single-pass CTC decode and path scoring reusing softmax probabilities from `scriptDecode`.
- *  Separates non-blank and blank mean log-probabilities so extra blank padding frames do not
- *  penalize short tokens during pad-TTA retry selection. */
-export function decodeAndSummarize(
+export type DecodedSummary = {
+  text: string;
+  conf: number;
+  score: number;
+};
+
+export type DecodedSummaryWithProbs = DecodedSummary & {
+  ids: Int32Array;
+  probs: Float32Array;
+  logNorm: Float64Array;
+};
+
+export type DevanagariScriptGateResult = {
+  allowLm: boolean;
+  devanagariMass: number;
+  script: "dev" | "lat" | "num" | "other";
+};
+
+/** Evaluates whether a decoded line should be routed to the Nepali Devanagari CharLM.
+ *  Reuses softmax probabilities and `scriptDecode` token IDs to avoid extra allocations.
+ *  Skips CharLM when `scriptDecode` marks the line as Latin or numeric, or when the
+ *  Devanagari probability mass ratio across active frames falls below `threshold`. */
+export function evaluateDevanagariScriptGate(
+  probs: Float32Array,
+  ids: Int32Array,
+  T: number,
+  K: number,
+  g: Groups,
+  threshold = DEFAULT_LM_DEVANAGARI_THRESHOLD
+): DevanagariScriptGateResult {
+  if (T <= 0 || K <= 1 || g.dev.size === 0) {
+    return { allowLm: false, devanagariMass: 0, script: "other" };
+  }
+
+  let prev = 0;
+  let devChars = 0;
+  let latChars = 0;
+  let numChars = 0;
+  for (let t = 0; t < T; t++) {
+    const id = ids[t];
+    if (id !== 0 && id !== prev && id !== g.space) {
+      if (g.dev.has(id)) devChars++;
+      else if (g.lat.has(id)) latChars++;
+      else if (g.adig.has(id) || g.ddig.has(id)) numChars++;
+    }
+    prev = id;
+  }
+
+  let script: "dev" | "lat" | "num" | "other";
+  if (devChars === 0) {
+    if (latChars > 0 && latChars >= numChars) script = "lat";
+    else if (numChars > 0) script = "num";
+    else script = "other";
+  } else if (latChars > devChars || latChars + numChars > devChars) {
+    script = latChars >= numChars ? "lat" : "num";
+  } else {
+    script = "dev";
+  }
+
+  let devMassSum = 0;
+  let totalMassSum = 0;
+  let activeFrames = 0;
+  for (let t = 0; t < T; t++) {
+    const id = ids[t];
+    if (id === 0 || id === g.space) continue;
+    activeFrames++;
+    const base = t * K;
+    let frameDev = 0;
+    for (const k of g.dev) {
+      if (k < K) frameDev += probs[base + k];
+    }
+    const blankAndSpace = probs[base] + (g.space > 0 && g.space < K ? probs[base + g.space] : 0);
+    const frameNonBlank = Math.max(0, 1 - blankAndSpace);
+    devMassSum += frameDev;
+    totalMassSum += frameNonBlank;
+  }
+
+  if (activeFrames === 0) {
+    for (let t = 0; t < T; t++) {
+      const base = t * K;
+      let frameDev = 0;
+      for (const k of g.dev) {
+        if (k < K) frameDev += probs[base + k];
+      }
+      const blankAndSpace = probs[base] + (g.space > 0 && g.space < K ? probs[base + g.space] : 0);
+      const frameNonBlank = Math.max(0, 1 - blankAndSpace);
+      devMassSum += frameDev;
+      totalMassSum += frameNonBlank;
+    }
+  }
+
+  const devanagariMass = totalMassSum > 0 ? Math.min(1, devMassSum / totalMassSum) : 0;
+  const allowLm =
+    (script === "dev" || (script === "other" && activeFrames === 0)) && devanagariMass >= threshold;
+  return { allowLm, devanagariMass, script };
+}
+
+/** Single-pass CTC decode and path scoring returning the reusable softmax probabilities,
+ *  log-normalization constants, and script-decoded token IDs from `decodeWithProbs`. */
+export function decodeAndSummarizeWithProbs(
   d: Float32Array,
   T: number,
   K: number,
   g: Groups,
   chars: string,
   relaxOrtho = false
-): { text: string; conf: number; score: number } {
+): DecodedSummaryWithProbs {
   const { ids, P, logNorm } = decodeWithProbs(d, T, K, g, relaxOrtho);
   const vocabulary = Array.from(chars);
   let prev = 0,
@@ -567,7 +664,22 @@ export function decodeAndSummarize(
   const score = nonBlank
     ? nonBlankLogp / nonBlank + (blank ? blankLogp / blank : 0)
     : -Infinity;
-  return { text: text.normalize("NFC"), conf: n ? conf / n : 0, score };
+  return { text: text.normalize("NFC"), conf: n ? conf / n : 0, score, ids, probs: P, logNorm };
+}
+
+/** Single-pass CTC decode and path scoring reusing softmax probabilities from `scriptDecode`.
+ *  Separates non-blank and blank mean log-probabilities so extra blank padding frames do not
+ *  penalize short tokens during pad-TTA retry selection. */
+export function decodeAndSummarize(
+  d: Float32Array,
+  T: number,
+  K: number,
+  g: Groups,
+  chars: string,
+  relaxOrtho = false
+): DecodedSummary {
+  const { text, conf, score } = decodeAndSummarizeWithProbs(d, T, K, g, chars, relaxOrtho);
+  return { text, conf, score };
 }
 
 /** Score the selected CTC path using separate mean log-probabilities for non-blank and blank
