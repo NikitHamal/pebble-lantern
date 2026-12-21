@@ -16,7 +16,7 @@ import {
   parseBsDate,
 } from "./nepaliGazetteer";
 import { translateLegalPhrase } from "./nepaliLegalGlossary";
-import { ensureTableCells, rebuildTableDerived, type TableResult } from "./table";
+import { ensureTableCells, rebuildTableDerived, type TableCellResult, type TableResult } from "./table";
 
 export type ProtectedEntityKind = "district" | "local_level" | "person" | "date" | "amount" | "other";
 
@@ -304,9 +304,21 @@ export async function translateTextWithProtection(
   }
 }
 
+export type DirtyCellFilter = ReadonlySet<string> | ((cell: TableCellResult) => boolean);
+
 export interface TableTranslationOptions extends TranslationOptions {
   /** Known district (Nepali or English) used to disambiguate 3-part Nepal land area tuples. */
   district?: string;
+  /**
+   * Optional set of dirty cell keys (`"${row}:${col}"`) or predicate for `translateTable`.
+   * When provided, only matching non-overridden cells are translated and clean cells preserve their existing English values.
+   */
+  dirtyCells?: DirtyCellFilter;
+  /**
+   * Optional per-table dirty cell filters (indexed by table index) for `translateTables`.
+   * Tables with an empty dirty set are skipped without rebuilding or invoking the provider.
+   */
+  dirtyCellsByTable?: ReadonlyArray<DirtyCellFilter | undefined>;
 }
 
 export interface TableTranslationResult {
@@ -395,9 +407,20 @@ export function normalizeTableCellOffline(
 const TABLE_CELL_BATCH_DELIMITER = "\n___CELL_BREAK___\n";
 const TABLE_CELL_BATCH_SPLIT_RE = /\s*___\s*CELL_BREAK\s*___\s*/i;
 
+function isEmptyDirtyFilter(filter: DirtyCellFilter | undefined): boolean {
+  return filter !== undefined && typeof filter !== "function" && filter.size === 0;
+}
+
+function matchesDirtyFilter(cell: TableCellResult, filter: DirtyCellFilter | undefined): boolean {
+  if (filter === undefined) return true;
+  if (typeof filter === "function") return filter(cell);
+  return filter.has(`${cell.row}:${cell.col}`);
+}
+
 /**
- * Translates all non-overridden cells of a single detected table.
+ * Translates non-overridden cells of a single detected table (or only the subset matching `options.dirtyCells`).
  * - Preserves `englishOverridden` manual edits verbatim.
+ * - Preserves existing English values for all clean cells when `options.dirtyCells` is provided.
  * - Applies domain normalizers for Nepali digits, B.S. dates, NPR amounts, and Nepal land areas.
  * - Batches free-form Nepali cells into a single delimited request per table for external HTTP providers.
  */
@@ -406,6 +429,15 @@ export async function translateTable(
   provider: TranslationProvider = defaultOfflineTranslator,
   options?: TableTranslationOptions
 ): Promise<TableTranslationResult> {
+  const dirtyFilter = options?.dirtyCells;
+  if (isEmptyDirtyFilter(dirtyFilter)) {
+    return {
+      table,
+      providerId: provider.id,
+      usedFallback: false,
+    };
+  }
+
   const cells = ensureTableCells(table);
   const headerByCol = new Map<number, string>();
   for (const cell of cells) {
@@ -420,10 +452,13 @@ export async function translateTable(
   const nextCells = cells.map((cell) => ({ ...cell }));
   const pendingIndices: number[] = [];
   const pendingTexts: string[] = [];
+  let touchedAnyCell = false;
 
   for (let i = 0; i < nextCells.length; i++) {
     const cell = nextCells[i];
     if (cell.englishOverridden) continue;
+    if (!matchesDirtyFilter(cell, dirtyFilter)) continue;
+    touchedAnyCell = true;
     const trimmed = cell.text.trim();
     if (!trimmed) {
       cell.english = "";
@@ -440,6 +475,14 @@ export async function translateTable(
     }
     pendingIndices.push(i);
     pendingTexts.push(trimmed);
+  }
+
+  if (dirtyFilter !== undefined && !touchedAnyCell) {
+    return {
+      table,
+      providerId: provider.id,
+      usedFallback: false,
+    };
   }
 
   let providerId = provider.id;
@@ -507,7 +550,22 @@ export async function translateTables(
   if (!tables.length) {
     return { tables: [], providerId: provider.id, usedFallback: false };
   }
-  const results = await Promise.all(tables.map((tbl) => translateTable(tbl, provider, options)));
+  const results = await Promise.all(
+    tables.map((tbl, ti) => {
+      const tableDirty = options?.dirtyCellsByTable ? options.dirtyCellsByTable[ti] : options?.dirtyCells;
+      if (isEmptyDirtyFilter(tableDirty)) {
+        return Promise.resolve<TableTranslationResult>({
+          table: tbl,
+          providerId: provider.id,
+          usedFallback: false,
+        });
+      }
+      const tableOpts: TableTranslationOptions | undefined = options
+        ? { ...options, dirtyCells: tableDirty }
+        : undefined;
+      return translateTable(tbl, provider, tableOpts);
+    })
+  );
   const usedFallback = results.some((r) => r.usedFallback);
   const firstError = results.find((r) => r.error)?.error;
   return {
