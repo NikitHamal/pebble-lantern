@@ -932,8 +932,8 @@ export function mergeBoxes(input: Box[]): Box[] {
   return active;
 }
 
-const FALLBACK_SINGLE_LINE_H = 26;
-const ABSOLUTE_MAX_LINE_H = 55;
+const MIN_FALLBACK_SINGLE_LINE_H = 26;
+const MIN_ABSOLUTE_MAX_LINE_H = 55;
 
 /** Splits vertically merged line boxes at their deepest smoothed horizontal ink valleys. */
 export function splitTallBoxes(boxes: Box[], flGray: ArrayLike<number>, W: number, H: number): Box[] {
@@ -943,10 +943,13 @@ export function splitTallBoxes(boxes: Box[], flGray: ArrayLike<number>, W: numbe
     const hs = boxes.map((b) => b[3]).sort((a, b) => a - b);
     baseH = Math.max(12, hs[Math.floor((hs.length - 1) * 0.25)]);
   } else {
-    baseH = FALLBACK_SINGLE_LINE_H;
+    baseH = Math.max(MIN_FALLBACK_SINGLE_LINE_H, Math.round(H * 0.04));
   }
-  const maxLineHeight = Math.min(1.65 * baseH, ABSOLUTE_MAX_LINE_H);
-  const minBandHeight = Math.max(10, Math.min(14, Math.round(baseH * 0.45)));
+  const scaleMaxLineH = Math.max(MIN_ABSOLUTE_MAX_LINE_H, Math.round(H * 0.075));
+  const maxLineHeight = Math.min(1.65 * baseH, scaleMaxLineH);
+  const effectiveBaseH = Math.min(baseH, maxLineHeight);
+  const minBandHeight = Math.max(10, Math.round(effectiveBaseH * 0.45));
+  const overlapPx = Math.max(2, Math.round(effectiveBaseH * 0.08));
   const out: Box[] = [];
   for (const b of boxes) {
     const parts = splitBoxBySoftValley(b, flGray, W, H, {
@@ -954,7 +957,7 @@ export function splitTallBoxes(boxes: Box[], flGray: ArrayLike<number>, W: numbe
       minBandHeight,
       maxDepth: 5,
       valleyRatio: 0.65,
-      overlapPx: 2,
+      overlapPx,
       minWidth: 8,
     });
     for (const p of parts) out.push(p);

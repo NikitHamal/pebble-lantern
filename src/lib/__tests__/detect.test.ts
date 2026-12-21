@@ -697,6 +697,126 @@ describe("splitTallBoxes & splitBoxBySoftValley", () => {
       splitBoxBySoftValley(box, gray, W, H, { maxLineHeight: 34, minBandHeight: 10 })
     ).toHaveLength(1);
   });
+
+  const paintDevanagariLine = (
+    gray: Float32Array,
+    W: number,
+    x0: number,
+    x1: number,
+    y0: number,
+    lineH: number
+  ) => {
+    const topMatraEnd = y0 + Math.max(2, Math.round(lineH * 0.1)) - 1;
+    const shiroStart = y0 + Math.round(lineH * 0.14);
+    const shiroEnd = y0 + Math.round(lineH * 0.24) - 1;
+    const dipStart = shiroEnd + 1;
+    const dipEnd = y0 + Math.round(lineH * 0.42) - 1;
+    const bodyStart = dipEnd + 1;
+    const bodyEnd = y0 + Math.round(lineH * 0.86) - 1;
+    const lowerStart = y0 + Math.round(lineH * 0.9);
+    const lowerEnd = y0 + lineH - 1;
+
+    // Sparse top matras
+    const span = x1 - x0;
+    paintHorizontalLine(gray, W, x0 + Math.round(span * 0.2), x0 + Math.round(span * 0.28), y0, topMatraEnd, 35);
+    paintHorizontalLine(gray, W, x0 + Math.round(span * 0.65), x0 + Math.round(span * 0.72), y0, topMatraEnd, 35);
+
+    // Dense shirorekha headline bar
+    paintHorizontalLine(gray, W, x0, x1, shiroStart, shiroEnd, 25);
+
+    // Continuous vertical consonant stems crossing the intra-line dip beneath the shirorekha
+    const stemStep = Math.max(16, Math.round(span / 12));
+    const stemWidth = Math.max(2, Math.round(stemStep * 0.18));
+    for (let sx = x0 + 6; sx + stemWidth <= x1 - 4; sx += stemStep) {
+      paintHorizontalLine(gray, W, sx, sx + stemWidth - 1, dipStart, dipEnd, 35);
+    }
+
+    // Consonant body (moderate horizontal density ~55% across the line)
+    for (let y = bodyStart; y <= bodyEnd; y++) {
+      for (let x = x0; x <= x1; x++) {
+        if ((x - x0) % 9 < 5) gray[y * W + x] = 35;
+      }
+    }
+
+    // Sparse lower vowel sign (ukar)
+    paintHorizontalLine(gray, W, x0 + Math.round(span * 0.4), x0 + Math.round(span * 0.52), lowerStart, lowerEnd, 40);
+  };
+
+  it("keeps single Devanagari lines from 60px to 120px tall intact on 2000px-to-2400px canvases when boxes.length >= 4 and < 4", () => {
+    const cases: { W: number; H: number; lineH: number }[] = [
+      { W: 1600, H: 2000, lineH: 60 },
+      { W: 1600, H: 2200, lineH: 90 },
+      { W: 1800, H: 2400, lineH: 120 },
+    ];
+
+    for (const { W, H, lineH } of cases) {
+      const gray = new Float32Array(W * H).fill(250);
+      const boxes: Box[] = [];
+      for (let i = 0; i < 4; i++) {
+        const y = 80 + i * (lineH + 140);
+        paintDevanagariLine(gray, W, 120, 720, y, lineH);
+        boxes.push([116, y, 608, lineH]);
+      }
+
+      // boxes.length >= 4 (25th-percentile baseline)
+      expect(splitTallBoxes(boxes, gray, W, H)).toHaveLength(4);
+      // boxes.length < 4 (H-scaled fallback)
+      expect(splitTallBoxes(boxes.slice(0, 2), gray, W, H)).toHaveLength(2);
+      expect(splitTallBoxes(boxes.slice(0, 1), gray, W, H)).toHaveLength(1);
+    }
+  });
+
+  it("does not bisect a single Devanagari line with a dense shirorekha and deep intra-line dip below 0.65 of mean ink, while still splitting stacked 2-line Devanagari blocks", () => {
+    const W = 400;
+    const H = 260;
+    const gray = new Float32Array(W * H).fill(250);
+
+    // Single 84px Devanagari line
+    const lineH = 84;
+    const y0 = 20;
+    paintDevanagariLine(gray, W, 40, 340, y0, lineH);
+
+    // Verify that the intra-line dip genuinely drops below 0.65 * mean ink
+    const rowInk: number[] = [];
+    for (let yy = 0; yy < lineH; yy++) {
+      let s = 0;
+      for (let xx = 36; xx < 344; xx++) {
+        const ink = 250 - gray[(y0 + yy) * W + xx];
+        if (ink > 8) s += ink;
+      }
+      rowInk.push(s / 308);
+    }
+    const meanInk = rowInk.reduce((a, b) => a + b, 0) / rowInk.length;
+    const dipMin = Math.min(...rowInk.slice(Math.round(lineH * 0.25), Math.round(lineH * 0.42)));
+    expect(dipMin).toBeLessThan(0.65 * meanInk);
+
+    // Even with a tight maxLineHeight well below lineH, the shirorekha-aware valley guard rejects bisection
+    const singleBox: Box = [36, y0, 308, lineH];
+    expect(
+      splitBoxBySoftValley(singleBox, gray, W, H, {
+        maxLineHeight: 45,
+        minBandHeight: 12,
+        valleyRatio: 0.65,
+      })
+    ).toHaveLength(1);
+
+    // Stacked 2-line Devanagari block (two 64px lines separated by a 10px gap) MUST still split cleanly into 2
+    const gray2 = new Float32Array(W * H).fill(250);
+    paintDevanagariLine(gray2, W, 40, 340, 20, 64);
+    paintDevanagariLine(gray2, W, 40, 340, 94, 64);
+    const stackedBox: Box = [36, 20, 308, 138];
+    const split2 = splitBoxBySoftValley(stackedBox, gray2, W, H, {
+      maxLineHeight: 90,
+      minBandHeight: 24,
+      valleyRatio: 0.65,
+      overlapPx: 4,
+    });
+    expect(split2).toHaveLength(2);
+    expect(split2[0][1]).toBe(20);
+    expect(split2[0][3]).toBeLessThan(85);
+    expect(split2[1][1]).toBeGreaterThan(75);
+    expect(split2[1][3]).toBeLessThan(85);
+  });
 });
 
 describe("mergeRows union-height cap against baseline drift", () => {
