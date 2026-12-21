@@ -9,6 +9,7 @@ import {
   resolveDocumentType,
   type CertificatePageInput,
 } from "../lib/fieldMerge";
+import { BS_UNAMBIGUOUS_YEAR_MIN } from "../lib/nepaliGazetteer";
 
 export { mergePageFields, resolveDocumentType, type CertificatePageInput };
 
@@ -85,7 +86,7 @@ export function splitDualDateParts(raw: string): { bs: DateParts; ad: DateParts 
 
   const parts = extractDateParts(text);
   const yr = parseInt(parts.year, 10);
-  if (Number.isFinite(yr) && yr >= 2040) {
+  if (Number.isFinite(yr) && yr >= BS_UNAMBIGUOUS_YEAR_MIN) {
     return { bs: parts, ad: EMPTY_DATE_PARTS };
   }
   return { bs: EMPTY_DATE_PARTS, ad: parts };
