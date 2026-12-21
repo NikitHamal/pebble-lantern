@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { getDemoSample } from "../docParsers";
 import {
+  DEFAULT_HTTP_TRANSLATION_TIMEOUT_MS,
   collectEntitiesFromFields,
   createHttpTranslationProvider,
   defaultOfflineTranslator,
@@ -11,6 +12,11 @@ import {
   translateTextWithProtection,
   type TranslationProvider,
 } from "../translator";
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 describe("Pluggable TranslationProvider with entity protection and offline fallback", () => {
   it("translates standard headers and clauses offline without external calls", async () => {
@@ -275,6 +281,74 @@ describe("Pluggable TranslationProvider with entity protection and offline fallb
     const res = await translateTextWithProtection("नेपाल सरकार", abortableProvider, {
       signal: controller.signal,
     });
+    expect(res.usedFallback).toBe(false);
+    expect(res.error).toBe("Aborted");
+  });
+
+  it("times out stalled HTTP requests using the default timeout and falls back cleanly to defaultOfflineTranslator", async () => {
+    vi.useFakeTimers();
+    let capturedSignal: AbortSignal | undefined;
+    const hangingFetch = vi.fn((_url: unknown, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true }
+        );
+      });
+    });
+    vi.stubGlobal("fetch", hangingFetch);
+
+    const provider = createHttpTranslationProvider({
+      endpointUrl: "https://translate.example.test/translate",
+    });
+
+    const resultPromise = translateTextWithProtection("नेपाल सरकार", provider);
+    expect(hangingFetch).toHaveBeenCalledTimes(1);
+    expect(capturedSignal?.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(DEFAULT_HTTP_TRANSLATION_TIMEOUT_MS);
+
+    const res = await resultPromise;
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(res.usedFallback).toBe(true);
+    expect(res.providerId).toBe("offline-glossary");
+    expect(res.error).toContain("timed out");
+    expect(res.text).toContain("Government of Nepal");
+  });
+
+  it("combines caller AbortSignal with per-request timeout so caller aborts immediately without offline fallback", async () => {
+    vi.useFakeTimers();
+    let capturedSignal: AbortSignal | undefined;
+    const hangingFetch = vi.fn((_url: unknown, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true }
+        );
+      });
+    });
+    vi.stubGlobal("fetch", hangingFetch);
+
+    const provider = createHttpTranslationProvider({
+      endpointUrl: "https://translate.example.test/translate",
+      timeoutMs: 10_000,
+    });
+
+    const callerController = new AbortController();
+    const resultPromise = translateTextWithProtection("नेपाल सरकार", provider, {
+      signal: callerController.signal,
+    });
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(capturedSignal?.aborted).toBe(false);
+
+    callerController.abort();
+    const res = await resultPromise;
+    expect(capturedSignal?.aborted).toBe(true);
     expect(res.usedFallback).toBe(false);
     expect(res.error).toBe("Aborted");
   });
