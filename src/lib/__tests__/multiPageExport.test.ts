@@ -335,6 +335,145 @@ describe("cross-page field merging", () => {
     expect(byKey.district.nepali).toBe("कास्की");
   });
 
+  it("merges 2036-2039 B.S. dates with A.D. dates into dual date format", () => {
+    const frontPage: CertificatePageInput = {
+      page: 1,
+      docType: "citizenship",
+      fields: [
+        makeField({
+          key: "dateOfBirth",
+          label: "Date of Birth",
+          nepali: "२०३८-०५-१०",
+          english: "2038-05-10",
+          sourceConfidence: 0.9,
+        }),
+      ],
+    };
+    const backPage: CertificatePageInput = {
+      page: 2,
+      docType: "citizenship",
+      fields: [
+        makeField({
+          key: "dateOfBirth",
+          label: "Date of Birth",
+          nepali: "",
+          english: "1981-08-26",
+          sourceConfidence: 0.95,
+        }),
+      ],
+    };
+
+    const merged = mergePageFields([frontPage, backPage]);
+    const dob = merged.find((f) => f.key === "dateOfBirth");
+    expect(dob?.english).toBe("2038-05-10 (1981-08-26)");
+  });
+
+  it("preserves user-cleared fields and derives edit flags from winning candidates only", () => {
+    const page1: CertificatePageInput = {
+      page: 1,
+      docType: "citizenship",
+      fields: [
+        makeField({
+          key: "fatherName",
+          label: "Father's Name",
+          nepali: "",
+          english: "",
+          sourceConfidence: 0.5,
+          userEdited: true,
+          group: "family",
+        }),
+        makeField({
+          key: "fullName",
+          label: "Full Name",
+          nepali: "",
+          english: "",
+          sourceConfidence: 0.5,
+          englishUserEdited: true,
+        }),
+        makeField({
+          key: "dateOfBirth",
+          label: "Date of Birth",
+          nepali: "",
+          english: "",
+          sourceConfidence: 0.5,
+          userEdited: true,
+        }),
+        makeField({
+          key: "district",
+          label: "District",
+          nepali: "कास्की",
+          english: "Kaski",
+          sourceConfidence: 0.6,
+          englishUserEdited: true,
+          group: "address",
+        }),
+      ],
+    };
+
+    const page2: CertificatePageInput = {
+      page: 2,
+      docType: "citizenship",
+      fields: [
+        makeField({
+          key: "fatherName",
+          label: "Father's Name",
+          nepali: "अस्पष्ट नाम",
+          english: "OCR NOISE",
+          sourceConfidence: 0.95,
+          group: "family",
+        }),
+        makeField({
+          key: "fullName",
+          label: "Full Name",
+          nepali: "आभास बस्नेत",
+          english: "ABHAS BASNET",
+          sourceConfidence: 0.96,
+        }),
+        makeField({
+          key: "dateOfBirth",
+          label: "Date of Birth",
+          nepali: "",
+          english: "1999-07-28 A.D.",
+          sourceConfidence: 0.96,
+        }),
+        makeField({
+          key: "district",
+          label: "District",
+          nepali: "ललितपुर",
+          english: "Lalitpur",
+          sourceConfidence: 0.95,
+          userEdited: true,
+          group: "address",
+        }),
+      ],
+    };
+
+    const merged = mergePageFields([page1, page2]);
+    const byKey = Object.fromEntries(merged.map((f) => [f.key, f]));
+
+    // User-cleared field on page 1 is not resurrected by unedited page 2 OCR
+    expect(byKey.fatherName.nepali).toBe("");
+    expect(byKey.fatherName.english).toBe("");
+    expect(byKey.fatherName.userEdited).toBe(true);
+
+    // Clearing only English preserves unedited Nepali OCR from page 2
+    expect(byKey.fullName.english).toBe("");
+    expect(byKey.fullName.nepali).toBe("आभास बस्नेत");
+    expect(byKey.fullName.englishUserEdited).toBe(true);
+    expect(byKey.fullName.userEdited).toBeUndefined();
+
+    // User-cleared dateOfBirth skips dual-date auto-combining
+    expect(byKey.dateOfBirth.english).toBe("");
+    expect(byKey.dateOfBirth.nepali).toBe("");
+    expect(byKey.dateOfBirth.userEdited).toBe(true);
+
+    // Discarded candidate's englishUserEdited does not leak onto winning candidate
+    expect(byKey.district.english).toBe("Lalitpur");
+    expect(byKey.district.nepali).toBe("ललितपुर");
+    expect(byKey.district.userEdited).toBe(true);
+    expect(byKey.district.englishUserEdited).toBeUndefined();
+  });
+
   it("resolves document type to citizenship when page 1 is citizenship", () => {
     const pages: CertificatePageInput[] = [
       { page: 1, docType: "citizenship", fields: [] },

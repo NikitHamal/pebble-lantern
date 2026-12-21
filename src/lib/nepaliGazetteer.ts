@@ -1243,7 +1243,7 @@ export interface ParsedAdDate {
   day: number;
 }
 
-const BS_UNAMBIGUOUS_YEAR_MIN = 2036;
+export const BS_UNAMBIGUOUS_YEAR_MIN = 2036;
 const EXPLICIT_AD_MARKER = /(?<![A-Za-z])(?:A\.?\s*D\.?|C\.?\s*E\.?)(?![A-Za-z])|ई\.?\s*सं\.?/i;
 const EXPLICIT_BS_MARKER =
   /(?<![A-Za-z])B\.?\s*S\.?(?![A-Za-z])|वि\.?\s*सं\.?|बि\.?\s*सं\.?|साल|महिना|गते|बैशाख|वैशाख|जेठ|जेष्ठ|असार|आषाढ|साउन|श्रावण|भदौ|भाद्र|असोज|आश्विन|कार्तिक|कात्तिक|मंसिर|मङ्सिर|पुष|पुस|पौष|माघ|फागुन|फाल्गुन|चैत|चैत्र|\b(?:baisakh|baishakh|jestha|jeth|ashadh|asar|shrawan|saun|bhadra|bhadau|ashwin|asoj|kartik|mangsir|poush|push|magh|falgun|fagun|chaitra|chait)\b/i;
@@ -1251,19 +1251,26 @@ const EXPLICIT_BS_MARKER =
 /**
  * Determines whether a date expression should be treated as Bikram Sambat (B.S.)
  * rather than Gregorian (A.D.) during automatic conversion.
- * - Preserves dates with explicit A.D./C.E. markers.
+ * - Preserves dates with explicit A.D./C.E. markers (and non-dual A.D.-only context).
+ * - For dual-calendar context (containing both B.S. and A.D. markers), falls through to dateText signals.
  * - Converts dates using Devanagari digits, explicit B.S. markers, or years >= 2036.
  * - Preserves bare ASCII Gregorian years (e.g. 1999-08-27, 2024-05-15) without B.S. context.
  */
 export function isLikelyBsDate(dateText: string, surroundingContext = ""): boolean {
-  const combined = surroundingContext ? `${surroundingContext} ${dateText}` : dateText;
-  if (EXPLICIT_AD_MARKER.test(dateText) || (surroundingContext && EXPLICIT_AD_MARKER.test(surroundingContext))) {
+  if (EXPLICIT_AD_MARKER.test(dateText)) {
+    return false;
+  }
+  const hasContextAdMarker = Boolean(surroundingContext && EXPLICIT_AD_MARKER.test(surroundingContext));
+  const hasContextBsMarker = Boolean(surroundingContext && EXPLICIT_BS_MARKER.test(surroundingContext));
+  const isDualCalendarContext = hasContextAdMarker && hasContextBsMarker;
+
+  if (hasContextAdMarker && !isDualCalendarContext) {
     return false;
   }
   if (/[०-९]/.test(dateText)) {
     return true;
   }
-  if (EXPLICIT_BS_MARKER.test(combined)) {
+  if (EXPLICIT_BS_MARKER.test(dateText) || (hasContextBsMarker && !isDualCalendarContext)) {
     return true;
   }
   const yearMatch = neDigitsToAscii(dateText).match(/\b(19\d{2}|20\d{2}|2100)\b/);
@@ -1286,44 +1293,68 @@ export function parseBsDate(bsInput: string): ParsedBsDate | null {
     bm = parseInt(m[2], 10);
     bd = parseInt(m[3], 10);
   } else {
-    // Pattern 2: Handwritten Nepali format ("साल २०५६ महिना साउन गते ०५", "साल २०५६ महिना ०४ गते ०५", or "२०५६ साउन ०५")
-    const ym = asciiRaw.match(/(19\d{2}|20\d{2}|2100)/);
-    if (ym) {
-      by = parseInt(ym[1], 10);
-      let rest = asciiRaw.replace(ym[1], " ");
-      const low = asciiRaw.toLowerCase();
+    // Pattern 1b: Bounded numeric DD-MM-YYYY / DD/MM/YYYY / DD.MM.YYYY
+    const dmy = asciiRaw.match(
+      /(?<!\d)(?<!\d\s*[/\-]\s*)(?<!\d\.)(\d{1,2})\s*[/\-.,:]\s*(\d{1,2})\s*[/\-.,:]\s*(19\d{2}|20\d{2}|2100)(?!\d)(?!\s*[/\-]\s*\d)(?!\.\d)/
+    );
+    if (dmy) {
+      bd = parseInt(dmy[1], 10);
+      bm = parseInt(dmy[2], 10);
+      by = parseInt(dmy[3], 10);
+    } else {
+      // Pattern 2: Handwritten Nepali format ("साल २०५६ महिना साउन गते ०५", "साल २०५६ महिना ०४ गते ०५", or "२०५६ साउन ०५")
+      const ym = asciiRaw.match(/(19\d{2}|20\d{2}|2100)/);
+      if (ym) {
+        by = parseInt(ym[1], 10);
+        const yearStart = ym.index ?? 0;
+        const yearEnd = yearStart + ym[0].length;
+        let rest =
+          asciiRaw.slice(0, yearStart) +
+          " ".repeat(ym[0].length) +
+          asciiRaw.slice(yearEnd);
+        let daySearchStart = yearEnd;
+        const low = asciiRaw.toLowerCase();
 
-      // Try named Nepali/English month first
-      for (const [k, v] of Object.entries(NE_MONTH_MAP)) {
-        if (low.includes(k)) {
-          bm = v;
-          break;
+        // Try named Nepali/English month first
+        for (const [k, v] of Object.entries(NE_MONTH_MAP)) {
+          let monthIdx = low.indexOf(k, yearEnd);
+          if (monthIdx === -1) monthIdx = low.indexOf(k);
+          if (monthIdx !== -1) {
+            bm = v;
+            daySearchStart = monthIdx + k.length;
+            break;
+          }
         }
-      }
 
-      // Try labeled numeric month ("महिना ०४" / "महिना: 4")
-      if (!bm) {
-        const mm = rest.match(/महिना\s*[:：\-]?\s*(0?[1-9]|1[0-2])\b/);
-        if (mm) {
-          bm = parseInt(mm[1], 10);
-          rest = rest.replace(mm[0], " ");
+        // Try labeled numeric month ("महिना ०४" / "महिना: 4")
+        if (!bm) {
+          const mm = rest.match(/महिना\s*[:：\-]?\s*(0?[1-9]|1[0-2])\b/);
+          if (mm) {
+            bm = parseInt(mm[1], 10);
+            const mmStart = mm.index ?? 0;
+            const mmEnd = mmStart + mm[0].length;
+            daySearchStart = mmEnd;
+            rest = rest.slice(0, mmStart) + " ".repeat(mm[0].length) + rest.slice(mmEnd);
+          }
         }
-      }
 
-      // Try labeled day ("गते ०५" / "गते: 5")
-      const gateMatch = rest.match(/गते\s*[:：\-]?\s*(0?[1-9]|[12]\d|3[0-2])\b/);
-      if (gateMatch) {
-        bd = parseInt(gateMatch[1], 10);
-      } else if (bm) {
-        // Remaining standalone day token (supports zero-padded 01-09 through 32)
-        const dm = rest.match(/\b(0?[1-9]|[12]\d|3[0-2])\b/);
-        if (dm) bd = parseInt(dm[1], 10);
-      } else {
-        // Space-separated numeric "YYYY MM DD" fallback
-        const spaceYmd = asciiRaw.match(/(19\d{2}|20\d{2}|2100)\s+(0?[1-9]|1[0-2])\s+(0?[1-9]|[12]\d|3[0-2])\b/);
-        if (spaceYmd) {
-          bm = parseInt(spaceYmd[2], 10);
-          bd = parseInt(spaceYmd[3], 10);
+        // Try labeled day ("गते ०५" / "गते: 5" or "१५ गते")
+        const gateMatch =
+          rest.match(/गते\s*[:：\-]?\s*(0?[1-9]|[12]\d|3[0-2])\b/) ??
+          rest.match(/\b(0?[1-9]|[12]\d|3[0-2])\s*गते/);
+        if (gateMatch) {
+          bd = parseInt(gateMatch[1], 10);
+        } else if (bm) {
+          // Remaining standalone day token after the matched month/year (supports zero-padded 01-09 through 32)
+          const dm = rest.slice(daySearchStart).match(/\b(0?[1-9]|[12]\d|3[0-2])\b/);
+          if (dm) bd = parseInt(dm[1], 10);
+        } else {
+          // Space-separated numeric "YYYY MM DD" fallback
+          const spaceYmd = asciiRaw.match(/(19\d{2}|20\d{2}|2100)\s+(0?[1-9]|1[0-2])\s+(0?[1-9]|[12]\d|3[0-2])\b/);
+          if (spaceYmd) {
+            bm = parseInt(spaceYmd[2], 10);
+            bd = parseInt(spaceYmd[3], 10);
+          }
         }
       }
     }
@@ -1415,10 +1446,23 @@ export function formatBsDateWithAd(bsInput: string, adOverride?: string): string
   return /[\u0900-\u097F]/.test(ascii) ? transliterateDeva(ascii) : ascii;
 }
 
+const NPR_PREFIX_RE = /(?:रुपैयाँ|रुपैया|रु\.?|रू\.?|NRs\.?|Rs\.?|NPR\.?)/gi;
+
+/** Format an NPR amount string into canonical "NPR <amount>" without duplicate prefixes or trailing "/-". */
+export function formatNprAmount(amountStr: string): string {
+  const cleaned = neDigitsToAscii(amountStr)
+    .replace(NPR_PREFIX_RE, "")
+    .replace(/\/-.*$/, "")
+    .replace(/^[\s:]+/, "")
+    .trim();
+  if (!cleaned || !/\d/.test(cleaned)) return "";
+  return `NPR ${cleaned}`;
+}
+
 /** Convert NPR numeric amount to official English legal words. */
 export function nprToWords(amountStr: string): string {
   const stripped = neDigitsToAscii(amountStr)
-    .replace(/(?:रुपैयाँ|रुपैया|र[ुू]\.?|NRs\.?|Rs\.?|NPR\.?)/gi, "")
+    .replace(NPR_PREFIX_RE, "")
     .replace(/\/-.*$/, "")
     .replace(/,/g, "")
     .trim();
@@ -1502,6 +1546,64 @@ function isTeraiAreaContext(context?: NepalAreaContext): boolean {
   return false;
 }
 
+const SQM_AREA_RE = /वर्ग\s*मि(?:टर|\.)?|व\.?\s*मि\.?|sq\.?\s*m(?:eters?|etres?)?\b|m²|m2\b/i;
+const BIGHA_UNIT_PATTERN = "बिघा|विघा|कट्ठा|कठ्ठा|धुर|(?<![A-Za-z])(?:bigha|kattha|katha|dhur)\\b";
+const ROPANI_UNIT_PATTERN = "रोपनी|आना|पैसा|दाम|(?<![A-Za-z])(?:ropani|aana|ana|paisa|dam)\\b";
+const BIGHA_SYSTEM_RE = new RegExp(BIGHA_UNIT_PATTERN, "i");
+const ROPANI_SYSTEM_RE = new RegExp(ROPANI_UNIT_PATTERN, "i");
+
+function formatSqmOutput(sqm: number): string {
+  const sqft = sqm * 10.7639;
+  return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
+}
+
+function parseAreaUnitPairs<T extends string>(
+  asciiStr: string,
+  unitPattern: string,
+  classifyUnit: (rawUnit: string) => T | null,
+  createInitial: () => Record<T, number>
+): { values: Record<T, number>; count: number } {
+  // Match "<number> <unit>" while skipping numbers that are part of a preceding hyphen/slash/dot tuple.
+  const numBeforeRe = new RegExp(
+    `(?<!\\d\\s*[-/.]\\s*)(\\d+(?:\\.\\d+)?)\\s*[-]?\\s*(${unitPattern})`,
+    "gi"
+  );
+  // Match "<unit> <number>" while skipping numbers that start a hyphen/slash/dot tuple (e.g. "रोपनी 0-4-2-0").
+  const unitBeforeRe = new RegExp(
+    `(${unitPattern})\\s*[:\\-]?\\s*(\\d+(?:\\.\\d+)?)(?!\\s*[-/.]\\s*\\d)`,
+    "gi"
+  );
+
+  const numBeforeValues = createInitial();
+  let numBeforeCount = 0;
+  for (const m of asciiStr.matchAll(numBeforeRe)) {
+    const num = Number(m[1]);
+    const key = classifyUnit(m[2]);
+    if (key && Number.isFinite(num)) {
+      numBeforeValues[key] += num;
+      numBeforeCount++;
+    }
+  }
+
+  const unitBeforeValues = createInitial();
+  let unitBeforeCount = 0;
+  for (const m of asciiStr.matchAll(unitBeforeRe)) {
+    const key = classifyUnit(m[1]);
+    const num = Number(m[2]);
+    if (key && Number.isFinite(num)) {
+      unitBeforeValues[key] += num;
+      unitBeforeCount++;
+    }
+  }
+
+  if (numBeforeCount === 0 && unitBeforeCount === 0) {
+    return { values: createInitial(), count: 0 };
+  }
+  return numBeforeCount >= unitBeforeCount
+    ? { values: numBeforeValues, count: numBeforeCount }
+    : { values: unitBeforeValues, count: unitBeforeCount };
+}
+
 /** Convert Nepal Ropani-Aana-Paisa-Dam, Bigha-Kattha-Dhur, OR Square Meter inputs into Sq. Meters & Sq. Feet. */
 export function convertNepalArea(areaStr: string, context?: NepalAreaContext): string {
   const s = neDigitsToAscii(areaStr);
@@ -1509,43 +1611,97 @@ export function convertNepalArea(areaStr: string, context?: NepalAreaContext): s
   if (!nums.length) return "";
 
   // Explicit square-meter inputs (वर्ग मिटर, व.मि., sq.m, m², m2)
-  if (/वर्ग\s*मि(?:टर|\.)?|व\.?\s*मि\.?|sq\.?\s*m(?:eters?|etres?)?\b|m²|m2\b/i.test(areaStr)) {
+  if (SQM_AREA_RE.test(areaStr)) {
     const sqm = nums[0];
     if (!Number.isFinite(sqm) || sqm < 0) return "";
-    const sqft = sqm * 10.7639;
-    return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
+    return formatSqmOutput(sqm);
   }
 
-  // Explicit Bigha-Kattha-Dhur unit keywords
-  if (/बिघा|विघा|कट्ठा|कठ्ठा|धुर|bigha|kattha|katha|dhur/i.test(areaStr)) {
+  const hasBighaKeyword = BIGHA_SYSTEM_RE.test(areaStr);
+  const hasRopaniKeyword = ROPANI_SYSTEM_RE.test(areaStr);
+
+  // Explicit Bigha-Kattha-Dhur unit keywords (unit-matched)
+  if (hasBighaKeyword) {
+    const parsed = parseAreaUnitPairs<"b" | "k" | "d">(
+      s,
+      BIGHA_UNIT_PATTERN,
+      (rawUnit) => {
+        const low = rawUnit.toLowerCase();
+        if (low === "बिघा" || low === "विघा" || low === "bigha") return "b";
+        if (low === "कट्ठा" || low === "कठ्ठा" || low === "kattha" || low === "katha") return "k";
+        if (low === "धुर" || low === "dhur") return "d";
+        return null;
+      },
+      () => ({ b: 0, k: 0, d: 0 })
+    );
+    if (parsed.count > 0) {
+      const { b, k, d } = parsed.values;
+      return formatSqmOutput(b * 6772.63 + k * 338.63 + d * 16.93);
+    }
+  }
+
+  // Explicit Ropani-Aana-Paisa-Dam unit keywords (unit-matched)
+  if (hasRopaniKeyword) {
+    const parsed = parseAreaUnitPairs<"r" | "a" | "p" | "dm">(
+      s,
+      ROPANI_UNIT_PATTERN,
+      (rawUnit) => {
+        const low = rawUnit.toLowerCase();
+        if (low === "रोपनी" || low === "ropani") return "r";
+        if (low === "आना" || low === "aana" || low === "ana") return "a";
+        if (low === "पैसा" || low === "paisa") return "p";
+        if (low === "दाम" || low === "dam") return "dm";
+        return null;
+      },
+      () => ({ r: 0, a: 0, p: 0, dm: 0 })
+    );
+    if (parsed.count > 0) {
+      const { r, a, p, dm } = parsed.values;
+      return formatSqmOutput(r * 508.72 + a * 31.8 + p * 7.95 + dm * 1.99);
+    }
+  }
+
+  // Bare 3-part Terai tuples (or Bigha-labeled 3-part tuples) -> Bigha-Kattha-Dhur
+  if (nums.length === 3 && (hasBighaKeyword || (!hasRopaniKeyword && isTeraiAreaContext(context)))) {
     const [b = 0, k = 0, d = 0] = nums;
-    const sqm = b * 6772.63 + k * 338.63 + d * 16.93;
-    const sqft = sqm * 10.7639;
-    return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
-  }
-
-  // Explicit Ropani-Aana-Paisa-Dam unit keywords
-  if (/रोपनी|आना|पैसा|दाम|ropani|aana|ana|paisa|dam/i.test(areaStr)) {
-    const [r = 0, a = 0, p = 0, dm = 0] = nums;
-    const sqm = r * 508.72 + a * 31.8 + p * 7.95 + dm * 1.99;
-    const sqft = sqm * 10.7639;
-    return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
-  }
-
-  // Bare 3-part Terai tuples -> Bigha-Kattha-Dhur
-  if (nums.length === 3 && isTeraiAreaContext(context)) {
-    const [b = 0, k = 0, d = 0] = nums;
-    const sqm = b * 6772.63 + k * 338.63 + d * 16.93;
-    const sqft = sqm * 10.7639;
-    return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
+    return formatSqmOutput(b * 6772.63 + k * 338.63 + d * 16.93);
   }
 
   // Default Ropani-Aana-Paisa-Dam (4-part tuples or non-Terai tuples)
   if (nums.length >= 2) {
     const [r = 0, a = 0, p = 0, dm = 0] = nums;
-    const sqm = r * 508.72 + a * 31.8 + p * 7.95 + dm * 1.99;
-    const sqft = sqm * 10.7639;
-    return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
+    return formatSqmOutput(r * 508.72 + a * 31.8 + p * 7.95 + dm * 1.99);
   }
   return "";
+}
+
+/** Format a Nepal land area string into clean English with converted sq. m and sq. ft values. */
+export function formatNepalAreaEnglish(areaStr: string, context?: NepalAreaContext): string {
+  const trimmed = areaStr.trim();
+  if (!trimmed) return "";
+
+  const conv = convertNepalArea(trimmed, context);
+  if (!conv) return "";
+
+  // Explicit square-meter inputs already express the area in sq. m; return the canonical conversion directly
+  // so "sq. m" is never repeated twice (e.g. "१२० वर्ग मिटर" -> "120.00 sq. m (1291.7 sq. ft)").
+  if (SQM_AREA_RE.test(trimmed)) {
+    return conv;
+  }
+
+  const label = neDigitsToAscii(trimmed)
+    .replace(/वर्ग\s*मि(?:टर|\.)?/g, "sq. m")
+    .replace(/व\.?\s*मि\.?/g, "sq. m")
+    .replace(/रोपनी/g, "Ropani")
+    .replace(/आना/g, "Aana")
+    .replace(/पैसा/g, "Paisa")
+    .replace(/दाम/g, "Dam")
+    .replace(/[बव]िघा/g, "Bigha")
+    .replace(/क(?:ट्ठ|ठ्ठ)ा/g, "Kattha")
+    .replace(/धुर/g, "Dhur")
+    .replace(/(\d)(?=(?:Ropani|Aana|Paisa|Dam|Bigha|Kattha|Dhur)\b)/g, "$1 ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return `${label} (${conv})`;
 }

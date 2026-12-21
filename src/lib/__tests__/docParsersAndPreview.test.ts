@@ -94,6 +94,25 @@ describe("CertificatePreview dual BS/AD date splitting and Word .doc export", ()
     });
   });
 
+  it("places 2036-2039 single dates in the B.S. slot and earlier years in the A.D. slot", () => {
+    expect(splitDualDateParts("2036-01-01")).toEqual({
+      bs: { year: "2036", month: "01", day: "01" },
+      ad: { year: "—", month: "—", day: "—" },
+    });
+    expect(splitDualDateParts("2038-05-10")).toEqual({
+      bs: { year: "2038", month: "05", day: "10" },
+      ad: { year: "—", month: "—", day: "—" },
+    });
+    expect(splitDualDateParts("2039-12-30")).toEqual({
+      bs: { year: "2039", month: "12", day: "30" },
+      ad: { year: "—", month: "—", day: "—" },
+    });
+    expect(splitDualDateParts("2035-12-31")).toEqual({
+      bs: { year: "—", month: "—", day: "—" },
+      ad: { year: "2035", month: "12", day: "31" },
+    });
+  });
+
   it("renders B.S. parts on front Date of Birth row and A.D. parts on back Date of Birth (AD) row in .doc export", () => {
     const doc = getDemoSample("citizenship");
     const html = buildCertificateDocHtml("citizenship", doc.fields);
