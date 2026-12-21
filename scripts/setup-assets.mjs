@@ -1,6 +1,10 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { assertOnnxGraphSignature, DEFAULT_GLYPH_CORE_SIGNATURE } from "./onnx-signature.mjs";
+import {
+  assertOnnxGraphSignature,
+  DEFAULT_DET_SIGNATURE,
+  DEFAULT_GLYPH_CORE_SIGNATURE,
+} from "./onnx-signature.mjs";
 
 const manifest = JSON.parse(await readFile(new URL("../models.lock.json", import.meta.url), "utf8"));
 const target = process.argv.includes("--dist") ? "dist" : "public";
@@ -9,6 +13,7 @@ const verifyOnly = process.argv.includes("--verify");
 function getSignatureRequirements(asset) {
   if (asset.graphSignature) return asset.graphSignature;
   if (asset.name === "glyph-core.int8.onnx") return DEFAULT_GLYPH_CORE_SIGNATURE;
+  if (asset.name === "det.onnx") return DEFAULT_DET_SIGNATURE;
   return null;
 }
 

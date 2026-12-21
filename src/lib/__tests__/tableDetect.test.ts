@@ -324,4 +324,81 @@ describe("detectTables adaptive & relaxed border detection", () => {
     expect(blankCell2?.cropBoxes).toHaveLength(0);
     expect(blankCell3?.cropBoxes).toHaveLength(0);
   });
+
+  it("keeps single-line Devanagari table cells from 40px to 90px tall intact on high-resolution canvases while splitting stacked two-line cells with non-zero vertical overlap", () => {
+    const W = 1800;
+    const H = 2200;
+    const gray = new Float32Array(W * H).fill(250);
+
+    // 3x2 bordered table on a high-res canvas:
+    // Row 0 (h=130): Col 0 has a 48px single Devanagari line; Col 1 has an 88px single Devanagari line
+    // Row 1 (h=130): Col 0 has a 68px single Devanagari line; Col 1 is empty
+    // Row 2 (h=220): Col 0 has two stacked 68px lines bridged by a narrow touching stroke (total 148px)
+    const ys = [120, 250, 380, 600];
+    const xs = [120, 880, 1640];
+    for (const y of ys) drawHLine(gray, W, y, xs[0], xs[2], 30);
+    for (const x of xs) drawVLine(gray, W, x, ys[0], ys[3], 30);
+
+    const paintCellDevanagari = (x0: number, x1: number, y0: number, lineH: number) => {
+      const shiroStart = y0 + Math.round(lineH * 0.12);
+      const shiroEnd = y0 + Math.round(lineH * 0.24) - 1;
+      const dipStart = shiroEnd + 1;
+      const dipEnd = y0 + Math.round(lineH * 0.42) - 1;
+      const bodyStart = dipEnd + 1;
+      const bodyEnd = y0 + lineH - 1;
+
+      // Paint 3 Devanagari words separated by 24px word spaces so shirorekha bars are realistic word-length
+      const wordW = Math.floor((x1 - x0 - 48) / 3);
+      for (let w = 0; w < 3; w++) {
+        const wx0 = x0 + w * (wordW + 24);
+        const wx1 = wx0 + wordW;
+        for (let y = shiroStart; y <= shiroEnd; y++) {
+          for (let x = wx0; x <= wx1; x++) gray[y * W + x] = 25;
+        }
+        for (let sx = wx0 + 8; sx + 4 <= wx1 - 8; sx += 28) {
+          for (let y = dipStart; y <= dipEnd; y++) {
+            for (let x = sx; x < sx + 4; x++) gray[y * W + x] = 35;
+          }
+        }
+        for (let y = bodyStart; y <= bodyEnd; y++) {
+          for (let x = wx0; x <= wx1; x++) {
+            if ((x - wx0) % 8 < 5) gray[y * W + x] = 35;
+          }
+        }
+      }
+    };
+
+    // Single-line cells (48px, 88px, 68px)
+    paintCellDevanagari(180, 760, 160, 48);
+    paintCellDevanagari(940, 1520, 140, 88);
+    paintCellDevanagari(180, 760, 280, 68);
+
+    // Stacked two-line cell in Row 2 Col 0 (y=404..471 and y=484..551, bridged by a single 10px touching stroke)
+    paintCellDevanagari(180, 760, 404, 68);
+    for (let y = 472; y <= 483; y++) {
+      for (let x = 420; x <= 429; x++) gray[y * W + x] = 45;
+    }
+    paintCellDevanagari(180, 760, 484, 68);
+
+    const { tables } = detectTables(gray, W, H);
+    expect(tables).toHaveLength(1);
+
+    const cell48 = tables[0].cells.find((c) => c.row === 0 && c.col === 0)!;
+    const cell88 = tables[0].cells.find((c) => c.row === 0 && c.col === 1)!;
+    const cell68 = tables[0].cells.find((c) => c.row === 1 && c.col === 0)!;
+    const stackedCell = tables[0].cells.find((c) => c.row === 2 && c.col === 0)!;
+
+    expect(cell48.cropBoxes).toHaveLength(1);
+    expect(cell88.cropBoxes).toHaveLength(1);
+    expect(cell68.cropBoxes).toHaveLength(1);
+
+    // Stacked two-line cell splits into 2 crops with non-zero vertical overlap
+    expect(stackedCell.cropBoxes).toHaveLength(2);
+    const [topCrop, botCrop] = stackedCell.cropBoxes;
+    expect(topCrop[1] + topCrop[3]).toBeGreaterThan(botCrop[1]);
+
+    // Direct extractCellLineCrops caller on the same high-res canvas also keeps 88px single-line cell intact
+    const direct = extractCellLineCrops(gray, W, xs[1] + 2, ys[0] + 2, xs[2] - 2, ys[1] - 2, 195, 250);
+    expect(direct.cropBoxes).toHaveLength(1);
+  });
 });

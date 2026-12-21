@@ -193,6 +193,11 @@ export const DEFAULT_GLYPH_CORE_SIGNATURE = {
   minFp32ConvOps: 1,
 };
 
+export const DEFAULT_DET_SIGNATURE = {
+  requiredInputs: ["x"],
+  minFp32ConvOps: 1,
+};
+
 /**
  * Validates an ONNX model's graph signature against required inputs and
  * minimum FP32 Conv operator count. Throws a descriptive Error on violation.

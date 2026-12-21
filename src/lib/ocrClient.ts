@@ -1,4 +1,5 @@
 import type { LayoutMode, LineResult, RunOptions, TableCellResult, TableResult } from "./ocr.worker";
+import type { PageRotation } from "./pageRotation";
 
 export type { LayoutMode, LineResult, RunOptions, TableCellResult, TableResult };
 
@@ -7,6 +8,8 @@ export interface PreparedPageResult {
   width: number;
   height: number;
   rgba: ArrayBuffer;
+  cropped?: boolean;
+  coarseRotation?: PageRotation;
 }
 
 export interface RunCallbacks {
@@ -65,6 +68,8 @@ export class OcrClient {
             width: msg.width,
             height: msg.height,
             rgba: msg.rgba,
+            ...(msg.cropped !== undefined ? { cropped: Boolean(msg.cropped) } : {}),
+            ...(msg.coarseRotation !== undefined ? { coarseRotation: msg.coarseRotation } : {}),
           });
         } else if (msg.type === "line") {
           this.activeCallbacks.onLine(msg.line);
