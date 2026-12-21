@@ -129,6 +129,49 @@ describe("Shared field normalization consistency across parsing, line assignment
     expect(explicitBs.english).toContain("2024-05-15 B.S.");
     expect(explicitBs.badge).toBe("B.S. → A.D.");
   });
+
+  it("derives amountWords with paisa for fractional totalPaid amounts", () => {
+    const res = normalizeFieldValue("totalPaid", "रू. ४,८५०.५०");
+    expect(res.derivedPatches?.amountWords?.english).toBe(
+      "Nepalese Rupees Four Thousand Eight Hundred Fifty and Fifty Paisa Only"
+    );
+    expect(res.derivedPatches?.amountWords?.badge).toBe("Auto-Words");
+  });
+
+  it("formats partial Devanagari area units and square-meter inputs cleanly without Devanagari leakage", () => {
+    const aana = normalizeFieldValue("area", "४ आना").patch;
+    expect(aana.english).toBe("4 Aana (127.20 sq. m (1369.2 sq. ft))");
+    expect(aana.badge).toBe("Area Converted");
+    expect(/[\u0900-\u097F]/.test(aana.english)).toBe(false);
+
+    const ropaniAana = normalizeFieldValue("area", "२ रोपनी ४ आना").patch;
+    expect(ropaniAana.english).toBe("2 Ropani 4 Aana (1144.64 sq. m (12320.8 sq. ft))");
+    expect(/[\u0900-\u097F]/.test(ropaniAana.english)).toBe(false);
+
+    const katthaDhur = normalizeFieldValue("area", "५ कट्ठा १० धुर").patch;
+    expect(katthaDhur.english).toBe("5 Kattha 10 Dhur (1862.45 sq. m (20047.2 sq. ft))");
+
+    const sqm = normalizeFieldValue("area", "१२० वर्ग मिटर").patch;
+    expect(sqm.english).toBe("120.00 sq. m (1291.7 sq. ft)");
+    expect(sqm.english.match(/sq\. m/g)).toHaveLength(1);
+    expect(sqm.badge).toBe("Area Converted");
+  });
+
+  it("strips duplicate currency prefixes and trailing /- for totalPaid, taxableIncome, and taxPaid", () => {
+    const paid = normalizeFieldValue("totalPaid", "रु. ४,८५०/-");
+    expect(paid.patch.english).toBe("NPR 4,850");
+    expect(paid.derivedPatches?.amountWords?.english).toBe(
+      "Nepalese Rupees Four Thousand Eight Hundred Fifty Only"
+    );
+
+    expect(normalizeFieldValue("taxableIncome", "रुपैयाँ ५,००,०००").patch.english).toBe("NPR 5,00,000");
+    expect(normalizeFieldValue("taxPaid", "NPR 4,850").patch.english).toBe("NPR 4,850");
+    expect(normalizeFieldValue("taxPaid", "NRs. 12,500/-").patch.english).toBe("NPR 12,500");
+
+    // Prefix-only strings with no digits must not produce a bare "NPR "
+    expect(normalizeFieldValue("totalPaid", "रु.").patch.english).toBe("");
+    expect(normalizeFieldValue("taxableIncome", "NPR").patch.english).toBe("");
+  });
 });
 
 describe("Raw Nepali typing preservation and blur/Enter commit", () => {

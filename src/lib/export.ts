@@ -49,7 +49,7 @@ export interface ExportJsonPayload {
   }>;
 }
 
-function getPreferredEnglishMarkdown(t: TableResult): string {
+export function getPreferredEnglishMarkdown(t: TableResult): string {
   if (t.englishMarkdown && t.englishMarkdown.trim()) {
     return t.englishMarkdown.trim();
   }
@@ -174,6 +174,26 @@ export function buildMarkdown(
   return sections.join("\n");
 }
 
+/** Formats a single page's translated prose together with any detected tables as Markdown. */
+export function formatTranslatedPageText(
+  translatedText: string | undefined,
+  tables: readonly TableResult[] = []
+): string {
+  const renderedTables = tables.map((t) => getPreferredEnglishMarkdown(t)).filter(Boolean);
+  const cleanProse =
+    renderedTables.length > 0
+      ? stripMarkdownTables(translatedText ?? "").trim()
+      : (translatedText ?? "").trim();
+
+  if (cleanProse && renderedTables.length > 0) {
+    return `${cleanProse}\n\n${renderedTables.join("\n\n")}`;
+  }
+  if (renderedTables.length > 0) {
+    return renderedTables.join("\n\n");
+  }
+  return cleanProse;
+}
+
 /** Formats multiple scanned pages into a single ordered plain-text or translated-text document. */
 export function buildMultiPageText(
   pages: readonly ExportPageData[],
@@ -183,8 +203,9 @@ export function buildMultiPageText(
   const sorted = [...pages].sort((a, b) => a.page - b.page);
   const pageText = (p: ExportPageData): string => {
     const raw = (p.plainText ?? "").trim() || p.lines.map((l) => l.text).join("\n").trim();
-    if (mode === "translated" && p.translatedText?.trim()) {
-      return p.translatedText.trim();
+    if (mode === "translated") {
+      const translated = formatTranslatedPageText(p.translatedText, p.tables);
+      if (translated) return translated;
     }
     return raw;
   };
