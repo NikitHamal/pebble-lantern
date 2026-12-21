@@ -56,9 +56,11 @@ import {
   updateTableCell,
 } from "./lib/table";
 import { ScanCanvas } from "./components/ScanCanvas";
-import { FieldEditor } from "./components/FieldEditor";
 import type { TableCellEditPatch } from "./components/TablePreview";
 
+const FieldEditor = React.lazy(() =>
+  import("./components/FieldEditor").then((m) => ({ default: m.FieldEditor }))
+);
 const CertificatePreview = React.lazy(() =>
   import("./components/CertificatePreview").then((m) => ({ default: m.CertificatePreview }))
 );
@@ -2620,7 +2622,9 @@ export default function App() {
           <div className="flex-1 min-h-0 overflow-hidden bg-[#FAF8F5]">
             {tab === "fields" && (
               <div className="h-full overflow-y-auto">
-                <FieldEditor fields={activeFields} onChangeField={handleChangeField} />
+                <Suspense fallback={null}>
+                  <FieldEditor fields={activeFields} onChangeField={handleChangeField} />
+                </Suspense>
                 {activeTables.length > 0 && (
                   <div className="px-3 pb-3">
                     <div className="px-2 pb-1.5 text-[10px] font-bold uppercase tracking-wider text-[#B84228]">
