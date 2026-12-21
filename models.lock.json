@@ -26,8 +26,8 @@
     {
       "name": "ne-char5.lm",
       "url": "https://github.com/NikitHamal/pebble-lantern/releases/download/v1.0.0/ne-char5.lm",
-      "bytes": 2826910,
-      "sha256": "4ed048441968c94811d63d2398a271a50599617581ac58fe0f832390c54011d5",
+      "bytes": 1801254,
+      "sha256": "f590f82f62ba593e625ff2ac298c1afd39da6fae48210f722dcdd8e0275e845a",
       "optional": true
     }
   ]

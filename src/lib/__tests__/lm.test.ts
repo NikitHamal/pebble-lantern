@@ -2,12 +2,165 @@ import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import {
   beamDecode,
+  BOS,
   CharLM,
+  CHARLM_MAX_CACHE_ENTRIES,
   ctcAlignConfidence,
   isIllegalDevaTransition,
   logSoftmax,
   type CharLMPayload,
 } from "../lm";
+
+// Golden GLM1 binary fixture generated directly by glyph-ocr/glyph/lm.py::CharLM.to_binary()
+// from GOLDEN_PAYLOAD below.
+const GOLDEN_GLM1_BYTES = Uint8Array.from(
+  Buffer.from(
+    "R0xNMQEAAQAEAAAAAAAAAAAA6D8QAAAAEQAAAE8AAAAQAAAAGQAAABoAAAAaAAAAAQAAABAAAAAYAAAAGAAAAAEACgEAIAMA4KSCAwDgpJUDAOCklwMA4KSoAwDgpKoDAOCkrAMA4KSwAwDgpLIDAOCkuAMA4KS+AwDgpL8DAOClgAMA4KWHAwDgpYgBAAIAAAECAwQFBgcICQoLDA0ODwwAAAAMAAAABAAAAAwAAAAEAAAAEAAAAAwAAAAEAAAADAAAAAwAAAAEAAAAFAAAAAQAAAAEAAAADAAAAAQAAAABBQEHAQoCAwMAAwsECAULBQ4GCwcPCAAIAwgMCQEJDQoICwQLCAsJDAMNAQ4GDwIQBQAABAAAAAQAAAAEAAAABAAAAAgAAAAEAAAABAAAAAQAAAAMAAAADAAAAAQAAAAEAAAABAAAAAQAAAAIAAAABAAAAAQAAAAEAAAABAAAAAwAAAAEAAAABAAAAAwAAAAEAAAADAAAAAEFCwEHDwEKCAIDAAMLCAQIDAULBAUOBgYLCQcPAggDCwgMAwkBBwkBCgkNAQoIAwsECAsIAAsJAQsJDQwDAA0BBQ4GCw8CAxAFDhAQBQAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAwAAAAMAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAACAAAAAQAAAAEAAAABAAAAAwAAAAEAAAADAAAAAwAAAABBQsEAQcPAgEKCAMDCwgABAgMAwULBAgFDgYLBgsJAQYLCQ0HDwIDCAMLCAgMAwAJAQcPCQEKCAkNAQUKCAMLCwQIDAsJAQcLCQEKCwkNAQ0BBQsOBgsJDwIDABAFDgYQEAUOEBAQBQQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAwAAAAIAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAwAAAAEAAAADAAAAAwAAAAMAAAAlAAAABAAAAABAgMEBQYHCAkKCwwNDg8QDAAAAAQAAAAMAAAABAAAABAAAAAMAAAABAAAAAwAAAAMAAAABAAAABQAAAAEAAAABAAAAAwAAAAEAAAADAAAAAMAAAABAAAAAgAAAAEAAAACAAAAAQAAAAEAAAADAAAAAgAAAAEAAAADAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABBQEHAQoCAwMLBAgFCwUOBgsHDwgDCAwJAQkNCggLBAsICwkMAw0BDgYPAhAFEBAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAADAAAAAwAAAAEAAAABAAAAAQAAAAIAAAABAAAAAQAAAAEAAAABAAAAAwAAAAEAAAABAAAAAwAAAAEAAAADAAAAAwAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAACAAAAAQAAAAEAAAABAAAAAQAAAAIAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABBQsBBw8BCggDCwgECAwFCwQFDgYGCwkHDwIIAwsIDAMJAQcJAQoJDQEKCAMLBAgLCQELCQ0NAQUOBgsPAgMQBQ4QEAUQEBAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAMAAAADAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAACAAAAAQAAAAEAAAADAAAAAQAAAAMAAAADAAAAAwAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAgAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAgAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAA=",
+    "base64"
+  )
+);
+
+/** Minimal TypeScript GLM1 encoder for constructing synthetic Uint8/Uint16 test fixtures. */
+function encodeGlm1(payload: CharLMPayload): Uint8Array {
+  const symbols: string[] = [...payload.vocab];
+  const symToId = new Map<string, number>();
+  symbols.forEach((s, i) => symToId.set(s, i));
+  const vocabSize = symbols.length;
+  if (!symToId.has(BOS)) {
+    symToId.set(BOS, symbols.length);
+    symbols.push(BOS);
+  }
+  const extra = new Set<string>();
+  for (const map of [payload.counts, payload.ctx_tot, payload.ctx_typ]) {
+    for (const k of Object.keys(map)) {
+      for (const ch of Array.from(k)) {
+        if (!symToId.has(ch)) extra.add(ch);
+      }
+    }
+  }
+  for (const ch of Array.from(extra).sort()) {
+    symToId.set(ch, symbols.length);
+    symbols.push(ch);
+  }
+  const symbolCount = symbols.length;
+  const idWidth = symbolCount <= 255 ? 1 : 2;
+  const encoder = new TextEncoder();
+  const symChunks: Uint8Array[] = [];
+  let symBytesLen = 0;
+  for (const s of symbols) {
+    const enc = encoder.encode(s);
+    const entry = new Uint8Array(2 + enc.length);
+    new DataView(entry.buffer).setUint16(0, enc.length, true);
+    entry.set(enc, 2);
+    symChunks.push(entry);
+    symBytesLen += entry.length;
+  }
+
+  const cmpTuple = (a: number[], b: number[]) => {
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return a[i] - b[i];
+    }
+    return 0;
+  };
+
+  const countBuckets: Array<Array<[number[], number]>> = Array.from({ length: payload.order }, () => []);
+  for (const [k, v] of Object.entries(payload.counts)) {
+    const ids = Array.from(k).map((ch) => symToId.get(ch)!);
+    countBuckets[ids.length - 1].push([ids, v]);
+  }
+  for (const b of countBuckets) b.sort((a, c) => cmpTuple(a[0], c[0]));
+
+  const ctxBuckets: Array<Array<[number[], number, number]>> = Array.from({ length: payload.order }, () => []);
+  const ctxKeys = new Set([...Object.keys(payload.ctx_tot), ...Object.keys(payload.ctx_typ)]);
+  for (const k of ctxKeys) {
+    const ids = Array.from(k).map((ch) => symToId.get(ch)!);
+    ctxBuckets[ids.length].push([ids, payload.ctx_tot[k] ?? 0, payload.ctx_typ[k] ?? 0]);
+  }
+  for (const b of ctxBuckets) b.sort((a, c) => cmpTuple(a[0], c[0]));
+
+  const align4 = (n: number) => (n + 3) & ~3;
+  let total = align4(32 + payload.order * 8 + symBytesLen);
+  for (let n = 1; n <= payload.order; n++) {
+    const c = countBuckets[n - 1].length;
+    if (c > 0) total += align4(c * n * idWidth) + c * 4;
+  }
+  for (let n = 0; n < payload.order; n++) {
+    const c = ctxBuckets[n].length;
+    if (c > 0) total += (n > 0 ? align4(c * n * idWidth) : 0) + c * 8;
+  }
+
+  const out = new Uint8Array(total);
+  const dv = new DataView(out.buffer);
+  out.set([0x47, 0x4c, 0x4d, 0x31], 0);
+  dv.setUint16(4, 1, true);
+  dv.setUint8(6, idWidth);
+  dv.setUint8(7, 0);
+  dv.setUint32(8, payload.order, true);
+  dv.setFloat64(12, payload.d, true);
+  dv.setUint32(20, vocabSize, true);
+  dv.setUint32(24, symbolCount, true);
+  dv.setUint32(28, symBytesLen, true);
+
+  let off = 32;
+  for (let i = 0; i < payload.order; i++) {
+    dv.setUint32(off, countBuckets[i].length, true);
+    off += 4;
+  }
+  for (let i = 0; i < payload.order; i++) {
+    dv.setUint32(off, ctxBuckets[i].length, true);
+    off += 4;
+  }
+  for (const chunk of symChunks) {
+    out.set(chunk, off);
+    off += chunk.length;
+  }
+  off = align4(off);
+
+  for (let n = 1; n <= payload.order; n++) {
+    const bucket = countBuckets[n - 1];
+    if (bucket.length === 0) continue;
+    for (const [ids] of bucket) {
+      for (const id of ids) {
+        if (idWidth === 1) out[off++] = id;
+        else {
+          dv.setUint16(off, id, true);
+          off += 2;
+        }
+      }
+    }
+    off = align4(off);
+    for (const [, v] of bucket) {
+      dv.setUint32(off, v, true);
+      off += 4;
+    }
+  }
+
+  for (let n = 0; n < payload.order; n++) {
+    const bucket = ctxBuckets[n];
+    if (bucket.length === 0) continue;
+    if (n > 0) {
+      for (const [ids] of bucket) {
+        for (const id of ids) {
+          if (idWidth === 1) out[off++] = id;
+          else {
+            dv.setUint16(off, id, true);
+            off += 2;
+          }
+        }
+      }
+      off = align4(off);
+    }
+    for (const [, tot] of bucket) {
+      dv.setUint32(off, tot, true);
+      off += 4;
+    }
+    for (const [, , typ] of bucket) {
+      dv.setUint32(off, typ, true);
+      off += 4;
+    }
+  }
+  return out;
+}
 
 // Golden fixture trained directly with glyph-ocr/glyph/lm.py::CharLM.train
 // on ['नेपाल सरकार', 'नेपाल बैंक', 'नेपाली नागरिक'] * 4 (order=4, prune=1, d=0.75)
@@ -116,6 +269,127 @@ describe("CharLM parity with glyph-ocr/glyph/lm.py", () => {
     expect(() => CharLM.fromJSON({ order: 5 })).toThrow(/missing key/i);
     expect(() => CharLM.fromJSON({ ...GOLDEN_PAYLOAD, order: 0 })).toThrow(/order/i);
     expect(() => CharLM.fromJSON({ ...GOLDEN_PAYLOAD, counts: { a: -1 } })).toThrow(/counts/i);
+  });
+
+  it("loads Python-generated GLM1 binary and matches probabilities to 1e-12", async () => {
+    const gz = gzipSync(GOLDEN_GLM1_BYTES);
+    const lm = await CharLM.fromGzipBuffer(new Uint8Array(gz));
+    expect(lm.order).toBe(4);
+    expect(lm.vocab).toEqual(GOLDEN_PAYLOAD.vocab);
+    for (const [hist, ch, expected] of GOLDEN_PROBS) {
+      expect(lm.prob(hist, ch)).toBeCloseTo(expected, 12);
+      expect(lm.logp(hist, ch)).toBeCloseTo(Math.log(expected), 12);
+    }
+    // Also verify unaligned Uint8Array view works cleanly
+    const padded = new Uint8Array(GOLDEN_GLM1_BYTES.byteLength + 1);
+    padded.set(GOLDEN_GLM1_BYTES, 1);
+    const lmUnaligned = CharLM.fromBinaryBuffer(padded.subarray(1));
+    for (const [hist, ch, expected] of GOLDEN_PROBS) {
+      expect(lmUnaligned.prob(hist, ch)).toBeCloseTo(expected, 12);
+    }
+  });
+
+  it("supports Uint16 symbol IDs when vocabulary exceeds 255 symbols", () => {
+    const vocab = Array.from({ length: 265 }, (_, i) => String.fromCharCode(0x0100 + i));
+    const counts: Record<string, number> = {};
+    const ctxTot: Record<string, number> = { "": 530 };
+    const ctxTyp: Record<string, number> = { "": 265 };
+    for (let i = 0; i < vocab.length; i++) {
+      const a = vocab[i];
+      const b = vocab[(i + 1) % vocab.length];
+      counts[a] = 2;
+      counts[a + b] = 2;
+      ctxTot[a] = 2;
+      ctxTyp[a] = 1;
+    }
+    const payload: CharLMPayload = {
+      order: 2,
+      counts,
+      ctx_tot: ctxTot,
+      ctx_typ: ctxTyp,
+      vocab,
+      d: 0.75,
+    };
+    const bin = encodeGlm1(payload);
+    expect(bin[6]).toBe(2); // Uint16 idWidth
+    const lmJson = CharLM.fromJSON(payload);
+    const lmBin = CharLM.fromBinaryBuffer(bin);
+    for (const [h, c] of [
+      ["", vocab[0]],
+      [vocab[0], vocab[1]],
+      [vocab[260], vocab[261]],
+      [vocab[260], vocab[5]],
+      ["?", vocab[0]],
+      [vocab[0], "?"],
+    ]) {
+      expect(lmBin.prob(h, c)).toBeCloseTo(lmJson.prob(h, c), 12);
+    }
+  });
+
+  it("rejects malformed or truncated GLM1 binary buffers", async () => {
+    // Truncated header
+    expect(() => CharLM.fromBinaryBuffer(GOLDEN_GLM1_BYTES.subarray(0, 16))).toThrow(/truncated header/i);
+
+    // Bad magic
+    const badMagic = GOLDEN_GLM1_BYTES.slice();
+    badMagic[0] = 0x58;
+    expect(() => CharLM.fromBinaryBuffer(badMagic)).toThrow(/magic/i);
+
+    // Unsupported version
+    const badVer = GOLDEN_GLM1_BYTES.slice();
+    new DataView(badVer.buffer).setUint16(4, 2, true);
+    expect(() => CharLM.fromBinaryBuffer(badVer)).toThrow(/version/i);
+
+    // Invalid idWidth
+    const badWidth = GOLDEN_GLM1_BYTES.slice();
+    badWidth[6] = 4;
+    expect(() => CharLM.fromBinaryBuffer(badWidth)).toThrow(/idWidth/i);
+
+    // Non-zero flags
+    const badFlags = GOLDEN_GLM1_BYTES.slice();
+    badFlags[7] = 1;
+    expect(() => CharLM.fromBinaryBuffer(badFlags)).toThrow(/flags/i);
+
+    // Invalid order = 0
+    const badOrder = GOLDEN_GLM1_BYTES.slice();
+    new DataView(badOrder.buffer).setUint32(8, 0, true);
+    expect(() => CharLM.fromBinaryBuffer(badOrder)).toThrow(/order/i);
+
+    // Non-finite d
+    const badD = GOLDEN_GLM1_BYTES.slice();
+    new DataView(badD.buffer).setFloat64(12, Number.NaN, true);
+    expect(() => CharLM.fromBinaryBuffer(badD)).toThrow(/'d'/i);
+
+    // vocabSize > symbolCount
+    const badVocab = GOLDEN_GLM1_BYTES.slice();
+    new DataView(badVocab.buffer).setUint32(20, 200, true);
+    expect(() => CharLM.fromBinaryBuffer(badVocab)).toThrow(/symbol counts/i);
+
+    // Truncated payload
+    expect(() => CharLM.fromBinaryBuffer(GOLDEN_GLM1_BYTES.subarray(0, GOLDEN_GLM1_BYTES.byteLength - 8))).toThrow(
+      /truncated/i
+    );
+
+    // Trailing unexpected bytes
+    const trailing = new Uint8Array(GOLDEN_GLM1_BYTES.byteLength + 4);
+    trailing.set(GOLDEN_GLM1_BYTES, 0);
+    expect(() => CharLM.fromBinaryBuffer(trailing)).toThrow(/trailing bytes/i);
+
+    // Gzipped truncated GLM1 rejected by fromGzipBuffer
+    const gzBad = gzipSync(GOLDEN_GLM1_BYTES.subarray(0, 40));
+    await expect(CharLM.fromGzipBuffer(new Uint8Array(gzBad))).rejects.toThrow(/truncated/i);
+  });
+
+  it("caps probability cache size at CHARLM_MAX_CACHE_ENTRIES (16,384)", () => {
+    const lm = CharLM.fromBinaryBuffer(GOLDEN_GLM1_BYTES);
+    const v = lm.vocab;
+    for (let i = 0; i < CHARLM_MAX_CACHE_ENTRIES + 500; i++) {
+      const h = v[i % v.length] + v[(i >> 4) % v.length] + v[(i >> 8) % v.length];
+      const c = v[(i >> 12) % v.length];
+      lm.prob(h, c);
+    }
+    const internalCache = (lm as unknown as { numCache: Map<number, number> }).numCache;
+    expect(internalCache.size).toBeLessThanOrEqual(CHARLM_MAX_CACHE_ENTRIES);
   });
 });
 

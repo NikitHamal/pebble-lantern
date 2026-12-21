@@ -293,4 +293,87 @@ describe("ocr.worker optional SHA-256 LM loading and confidence-gated beam searc
       expect(store.has("https://example.test/models/ne-char5.lm")).toBe(false);
     }
   });
+
+  it("loads gzipped GLM1 binary ne-char5.lm and falls back cleanly to greedy on malformed binary", async () => {
+    // 1. Valid gzipped GLM1 binary (same probabilities as LM_PAYLOAD)
+    const goldenGlm1 = Uint8Array.from(
+      Buffer.from(
+        "R0xNMQEAAQAEAAAAAAAAAAAA6D8QAAAAEQAAAE8AAAAQAAAAGQAAABoAAAAaAAAAAQAAABAAAAAYAAAAGAAAAAEACgEAIAMA4KSCAwDgpJUDAOCklwMA4KSoAwDgpKoDAOCkrAMA4KSwAwDgpLIDAOCkuAMA4KS+AwDgpL8DAOClgAMA4KWHAwDgpYgBAAIAAAECAwQFBgcICQoLDA0ODwwAAAAMAAAABAAAAAwAAAAEAAAAEAAAAAwAAAAEAAAADAAAAAwAAAAEAAAAFAAAAAQAAAAEAAAADAAAAAQAAAABBQEHAQoCAwMAAwsECAULBQ4GCwcPCAAIAwgMCQEJDQoICwQLCAsJDAMNAQ4GDwIQBQAABAAAAAQAAAAEAAAABAAAAAgAAAAEAAAABAAAAAQAAAAMAAAADAAAAAQAAAAEAAAABAAAAAQAAAAIAAAABAAAAAQAAAAEAAAABAAAAAwAAAAEAAAABAAAAAwAAAAEAAAADAAAAAEFCwEHDwEKCAIDAAMLCAQIDAULBAUOBgYLCQcPAggDCwgMAwkBBwkBCgkNAQoIAwsECAsIAAsJAQsJDQwDAA0BBQ4GCw8CAxAFDhAQBQAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAwAAAAMAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAACAAAAAQAAAAEAAAABAAAAAwAAAAEAAAADAAAAAwAAAABBQsEAQcPAgEKCAMDCwgABAgMAwULBAgFDgYLBgsJAQYLCQ0HDwIDCAMLCAgMAwAJAQcPCQEKCAkNAQUKCAMLCwQIDAsJAQcLCQEKCwkNAQ0BBQsOBgsJDwIDABAFDgYQEAUOEBAQBQQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAwAAAAIAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAwAAAAEAAAADAAAAAwAAAAMAAAAlAAAABAAAAABAgMEBQYHCAkKCwwNDg8QDAAAAAQAAAAMAAAABAAAABAAAAAMAAAABAAAAAwAAAAMAAAABAAAABQAAAAEAAAABAAAAAwAAAAEAAAADAAAAAMAAAABAAAAAgAAAAEAAAACAAAAAQAAAAEAAAADAAAAAgAAAAEAAAADAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABBQEHAQoCAwMLBAgFCwUOBgsHDwgDCAwJAQkNCggLBAsICwkMAw0BDgYPAhAFEBAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAADAAAAAwAAAAEAAAABAAAAAQAAAAIAAAABAAAAAQAAAAEAAAABAAAAAwAAAAEAAAABAAAAAwAAAAEAAAADAAAAAwAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAACAAAAAQAAAAEAAAABAAAAAQAAAAIAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABBQsBBw8BCggDCwgECAwFCwQFDgYGCwkHDwIIAwsIDAMJAQcJAQoJDQEKCAMLBAgLCQELCQ0NAQUOBgsPAgMQBQ4QEAUQEBAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAMAAAADAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAACAAAAAQAAAAEAAAADAAAAAQAAAAMAAAADAAAAAwAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAgAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAgAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAA=",
+        "base64"
+      )
+    );
+    const glm1Gz = new Uint8Array(gzipSync(goldenGlm1));
+    const origAsset = { ...testManifest.assets[3] };
+
+    try {
+      testManifest.assets[3] = {
+        ...origAsset,
+        bytes: glm1Gz.byteLength,
+        sha256: sha256Hex(glm1Gz),
+      };
+      const { cachesApi } = makeFakeCaches();
+      vi.stubGlobal("caches", cachesApi);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (url.endsWith("glyph-core.int8.onnx")) return new Response(MODEL_BYTES);
+          if (url.endsWith("charset.json")) return new Response(CHARSET_BYTES);
+          if (url.endsWith("ne-char5.lm")) return new Response(glm1Gz);
+          return new Response(null, { status: 404 });
+        })
+      );
+
+      const { posted, dispatch } = await loadWorker();
+      await dispatch({
+        type: "run",
+        jobId: 1,
+        baseUrl: "https://example.test/",
+        rgba: makeLineRgba(),
+        width: 120,
+        height: 24,
+        mode: "line",
+        useLm: true,
+      });
+
+      const done = posted.find((m) => m.type === "done") as { lines?: Array<{ text: string }> } | undefined;
+      expect(done?.lines?.[0]?.text).toBe("नेपाल");
+
+      // 2. Malformed GLM1 binary (valid SHA-256, truncated GLM1 payload) -> silent greedy fallback
+      const truncatedGlm1Gz = new Uint8Array(gzipSync(goldenGlm1.subarray(0, 40)));
+      testManifest.assets[3] = {
+        ...origAsset,
+        bytes: truncatedGlm1Gz.byteLength,
+        sha256: sha256Hex(truncatedGlm1Gz),
+      };
+      const { cachesApi: cachesApi2 } = makeFakeCaches();
+      vi.stubGlobal("caches", cachesApi2);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (url.endsWith("glyph-core.int8.onnx")) return new Response(MODEL_BYTES);
+          if (url.endsWith("charset.json")) return new Response(CHARSET_BYTES);
+          if (url.endsWith("ne-char5.lm")) return new Response(truncatedGlm1Gz);
+          return new Response(null, { status: 404 });
+        })
+      );
+
+      const { posted: posted2, dispatch: dispatch2 } = await loadWorker();
+      await dispatch2({
+        type: "run",
+        jobId: 2,
+        baseUrl: "https://example.test/",
+        rgba: makeLineRgba(),
+        width: 120,
+        height: 24,
+        mode: "line",
+        useLm: true,
+      });
+
+      expect(posted2.find((m) => m.type === "error")).toBeUndefined();
+      const done2 = posted2.find((m) => m.type === "done") as { lines?: Array<{ text: string }> } | undefined;
+      expect(done2?.lines?.[0]?.text).toBe("नेपार");
+    } finally {
+      testManifest.assets[3] = origAsset;
+    }
+  });
 });

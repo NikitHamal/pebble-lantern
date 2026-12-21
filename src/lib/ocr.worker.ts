@@ -509,9 +509,9 @@ async function getDetector(baseUrl: string, jobId: number): Promise<ort.Inferenc
   return detectorPromise;
 }
 
-/** Lazily loads, SHA-256 verifies, caches, and decompresses the optional character LM inside the worker.
- *  Returns null silently if the asset is absent, fails integrity checks, or cannot be parsed so callers
- *  fall back cleanly to greedy decoding + 4-pass Devanagari orthographic repair. */
+/** Lazily loads, SHA-256 verifies, caches, and decompresses the optional character LM (GLM1 binary or
+ *  legacy JSON) inside the worker. Returns null silently if the asset is absent, fails integrity checks,
+ *  or cannot be parsed so callers fall back cleanly to greedy decoding + 4-pass Devanagari orthographic repair. */
 export async function getLanguageModel(baseUrl: string): Promise<CharLM | null> {
   const asset = manifest.assets.find((entry) => entry.name === LM_FILE);
   if (!asset) return null;
