@@ -167,73 +167,86 @@ afterEach(() => {
 
 describe("pebble-lantern ocr.worker overlapped model loading", () => {
   it("overlaps det.onnx fetch and detectBoxes with getModel on cold-start auto runs", async () => {
-    const MODEL_DELAY_MS = 100;
-    const DET_DELAY_MS = 25;
-
-    let runStart = 0;
-    let detFetchStart = 0;
-    let detSessionReady = 0;
-    let modelCreateEnd = 0;
-    let detectBoxesStart = 0;
-
-    const detSession = makeFakeDetSession(() => {
-      detectBoxesStart = performance.now();
+    const events: string[] = [];
+    let releaseModelFetch!: () => void;
+    let modelFetchReleased = false;
+    const modelFetchGate = new Promise<void>((resolve) => {
+      releaseModelFetch = () => {
+        if (modelFetchReleased) return;
+        modelFetchReleased = true;
+        resolve();
+      };
     });
-    const recSession = makeFakeRecSession();
+    // Safety valve so a serial regression fails assertions instead of hanging until test timeout.
+    const fallbackTimer = setTimeout(releaseModelFetch, 1000);
 
-    const { cachesApi } = makeFakeCaches();
-    vi.stubGlobal("caches", cachesApi);
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url.endsWith("det.onnx")) {
-          detFetchStart = performance.now();
-          await new Promise((r) => setTimeout(r, DET_DELAY_MS));
-          return new Response(new Uint8Array([2]));
+    try {
+      const detSession = makeFakeDetSession(() => {
+        events.push("detectBoxes:start");
+        // Release the recognition model fetch only after detectBoxes has already started,
+        // proving det.onnx fetch, detector session creation, and detectBoxes all overlap getModel.
+        releaseModelFetch();
+      });
+      const recSession = makeFakeRecSession();
+
+      const { cachesApi } = makeFakeCaches();
+      vi.stubGlobal("caches", cachesApi);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (url.endsWith("det.onnx")) {
+            events.push("det:fetch-start");
+            return new Response(new Uint8Array([2]));
+          }
+          if (url.endsWith("glyph-core.int8.onnx")) {
+            events.push("model:fetch-start");
+            await modelFetchGate;
+            return new Response(new Uint8Array([1]));
+          }
+          return new Response(CHARSET_JSON);
+        })
+      );
+
+      createSessionImpl = async (buffer) => {
+        const tag = new Uint8Array(buffer)[0];
+        if (tag === 2) {
+          events.push("det:session-ready");
+          return detSession;
         }
-        if (url.endsWith("glyph-core.int8.onnx")) {
-          await new Promise((r) => setTimeout(r, MODEL_DELAY_MS));
-          return new Response(new Uint8Array([1]));
-        }
-        return new Response(CHARSET_JSON);
-      })
-    );
+        events.push("model:session-ready");
+        return recSession;
+      };
 
-    createSessionImpl = async (buffer) => {
-      const tag = new Uint8Array(buffer)[0];
-      if (tag === 2) {
-        detSessionReady = performance.now();
-        return detSession;
-      }
-      modelCreateEnd = performance.now();
-      return recSession;
-    };
+      const { posted, dispatch } = await loadWorker();
+      await dispatch({
+        type: "run",
+        jobId: 1,
+        baseUrl: "https://example.test/",
+        rgba: makePageRgba(64, 64),
+        width: 64,
+        height: 64,
+        mode: "auto",
+        options: { deskew: false, denoise: false },
+      });
 
-    const { posted, dispatch } = await loadWorker();
-    runStart = performance.now();
-    await dispatch({
-      type: "run",
-      jobId: 1,
-      baseUrl: "https://example.test/",
-      rgba: makePageRgba(64, 64),
-      width: 64,
-      height: 64,
-      mode: "auto",
-      options: { deskew: false, denoise: false },
-    });
+      const modelFetchIdx = events.indexOf("model:fetch-start");
+      const detFetchIdx = events.indexOf("det:fetch-start");
+      const detSessionIdx = events.indexOf("det:session-ready");
+      const detectBoxesIdx = events.indexOf("detectBoxes:start");
+      const modelSessionIdx = events.indexOf("model:session-ready");
 
-    expect(detFetchStart).toBeGreaterThan(0);
-    expect(detFetchStart).toBeLessThan(modelCreateEnd);
-    expect(detSessionReady).toBeGreaterThan(0);
-    expect(detSessionReady).toBeLessThan(modelCreateEnd);
-    expect(detectBoxesStart).toBeGreaterThan(0);
-    expect(detectBoxesStart).toBeLessThan(modelCreateEnd);
-    // Cold-start latency from run start to detectBoxes start must beat serial baseline (MODEL_DELAY_MS + DET_DELAY_MS)
-    expect(detSessionReady - runStart).toBeLessThan(MODEL_DELAY_MS);
+      expect(modelFetchIdx).toBeGreaterThanOrEqual(0);
+      expect(detFetchIdx).toBeGreaterThanOrEqual(0);
+      expect(detSessionIdx).toBeGreaterThan(detFetchIdx);
+      expect(detectBoxesIdx).toBeGreaterThan(detSessionIdx);
+      expect(modelSessionIdx).toBeGreaterThan(detectBoxesIdx);
 
-    const done = posted.find((m) => m.type === "done");
-    expect(done).toBeDefined();
-    expect(done?.cached).toBe(true);
+      const done = posted.find((m) => m.type === "done");
+      expect(done).toBeDefined();
+      expect(done?.cached).toBe(true);
+    } finally {
+      clearTimeout(fallbackTimer);
+    }
   });
 
   it("does not fetch det.onnx in line mode", async () => {

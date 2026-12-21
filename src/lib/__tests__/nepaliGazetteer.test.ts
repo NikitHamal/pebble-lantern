@@ -7,6 +7,8 @@ import {
   bsToAd,
   convertNepalArea,
   formatBsDateWithAd,
+  formatNepalAreaEnglish,
+  formatNprAmount,
   isLikelyBsDate,
   nprToWords,
   parseAdDate,
@@ -95,6 +97,42 @@ describe("BS-to-AD exact Panchanga date conversion", () => {
     const formatted = formatBsDateWithAd("साल २०५६ महिना ०४ गते ०५");
     expect(formatted).toBe("2056-04-05 B.S. (July 21, 1999 A.D.)");
     expect(/[\u0900-\u097F]/.test(formatted)).toBe(false);
+  });
+
+  it("parses bounded DD-MM-YYYY B.S. dates without matching hyphenated citizenship IDs", () => {
+    expect(parseBsDate("१२-०४-२०५६")).toEqual({
+      year: 2056,
+      month: 4,
+      monthName: "Shrawan",
+      day: 12,
+      iso: "2056-04-12",
+      formatted: "2056-04-12 B.S.",
+    });
+    expect(bsToAd("१२-०४-२०५६")).toBe("July 28, 1999 A.D.");
+    expect(bsToAd("12/04/2056")).toBe("July 28, 1999 A.D.");
+    expect(bsToAd("12.04.2056")).toBe("July 28, 1999 A.D.");
+    expect(bsToAd("मिति: १२-०४-२०५६")).toBe("July 28, 1999 A.D.");
+
+    // Multi-segment hyphenated citizenship IDs must not match as DD-MM-YYYY dates
+    expect(parseBsDate("12-01-75-01234")).toBeNull();
+    expect(parseBsDate("12-01-75-2056")).toBeNull();
+    expect(parseBsDate("01-04-2056-12")).toBeNull();
+  });
+
+  it("parses '<day> गते' prose dates and restricts standalone day fallback after month/year", () => {
+    expect(parseBsDate("वडा नं. ५, मिति २०८१ साल भाद्र १५ गते")).toEqual({
+      year: 2081,
+      month: 5,
+      monthName: "Bhadra",
+      day: 15,
+      iso: "2081-05-15",
+      formatted: "2081-05-15 B.S.",
+    });
+    expect(bsToAd("वडा नं. ५, मिति २०८१ साल भाद्र १५ गते")).toBe("August 31, 2024 A.D.");
+    expect(bsToAd("२०८१ साल भाद्र ०५ गते")).toBe("August 21, 2024 A.D.");
+    // Standalone day fallback ignores earlier numbers before the matched month/year
+    expect(bsToAd("वडा नं. ५, मिति २०८१ साल भाद्र १५")).toBe("August 31, 2024 A.D.");
+    expect(parseBsDate("वडा नं. ५, मिति २०८१ साल भाद्र")).toBeNull();
   });
 
   it("normalizes A.D. dates across ISO, abbreviated month, and full month formats", () => {
@@ -228,9 +266,34 @@ describe("nprToWords", () => {
     expect(nprToWords("NRs. 4,850/-")).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
     expect(nprToWords("NPR 4850.50")).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
     expect(nprToWords("रुपैयाँ १,२५,०००")).toBe("Nepalese Rupees One Lakh Twenty Five Thousand Only");
+    expect(nprToWords("रू. ४,८५०/-")).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
     expect(nprToWords("..4850")).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
     expect(nprToWords("")).toBe("");
     expect(nprToWords("0")).toBe("");
+  });
+});
+
+describe("formatNprAmount", () => {
+  it("strips Devanagari and English currency prefixes and trailing /- before prepending a single NPR prefix", () => {
+    expect(formatNprAmount("रु. ४,८५०/-")).toBe("NPR 4,850");
+    expect(formatNprAmount("रू. ४,८५०/-")).toBe("NPR 4,850");
+    expect(formatNprAmount("रुपैयाँ ५,००,०००")).toBe("NPR 5,00,000");
+    expect(formatNprAmount("रुपैया १,२५,०००")).toBe("NPR 1,25,000");
+    expect(formatNprAmount("NRs. 4,850/-")).toBe("NPR 4,850");
+    expect(formatNprAmount("Rs. 4,850")).toBe("NPR 4,850");
+    expect(formatNprAmount("NPR 4,850")).toBe("NPR 4,850");
+    expect(formatNprAmount("NPR. 4,850/-")).toBe("NPR 4,850");
+    expect(formatNprAmount("६,००,०००.००")).toBe("NPR 6,00,000.00");
+    expect(formatNprAmount("४८५०")).toBe("NPR 4850");
+  });
+
+  it("returns empty string for prefix-only or digit-less currency strings", () => {
+    expect(formatNprAmount("")).toBe("");
+    expect(formatNprAmount("रु.")).toBe("");
+    expect(formatNprAmount("रू. /-")).toBe("");
+    expect(formatNprAmount("रुपैयाँ")).toBe("");
+    expect(formatNprAmount("NPR")).toBe("");
+    expect(formatNprAmount("Rs. /-")).toBe("");
   });
 });
 
@@ -262,6 +325,54 @@ describe("convertNepalArea", () => {
     expect(convertNepalArea("250.5 व.मि.")).toBe("250.50 sq. m (2696.4 sq. ft)");
     expect(convertNepalArea("100 sq.m")).toBe("100.00 sq. m (1076.4 sq. ft)");
     expect(convertNepalArea("85.25 m²")).toBe("85.25 sq. m (917.6 sq. ft)");
+  });
+
+  it("matches explicit partial and full Nepal land area units by keyword rather than position", () => {
+    // 4 Aana = 4 * 31.8 = 127.20 sq. m
+    expect(convertNepalArea("४ आना")).toBe("127.20 sq. m (1369.2 sq. ft)");
+    // 4 Aana 2 Paisa = 4 * 31.8 + 2 * 7.95 = 143.10 sq. m
+    expect(convertNepalArea("४ आना २ पैसा")).toBe("143.10 sq. m (1540.3 sq. ft)");
+    // 5 Kattha 10 Dhur = 5 * 338.63 + 10 * 16.93 = 1862.45 sq. m
+    expect(convertNepalArea("५ कट्ठा १० धुर")).toBe("1862.45 sq. m (20047.2 sq. ft)");
+    // 10 Dhur = 10 * 16.93 = 169.30 sq. m
+    expect(convertNepalArea("१० धुर")).toBe("169.30 sq. m (1822.3 sq. ft)");
+    // 2 Ropani 3 Paisa = 2 * 508.72 + 3 * 7.95 = 1041.29 sq. m
+    expect(convertNepalArea("2 Ropani 3 Paisa")).toBe("1041.29 sq. m (11208.3 sq. ft)");
+    // 2 Ropani 4 Aana = 2 * 508.72 + 4 * 31.8 = 1144.64 sq. m
+    expect(convertNepalArea("२ रोपनी ४ आना")).toBe("1144.64 sq. m (12320.8 sq. ft)");
+    // Unit-before-number forms
+    expect(convertNepalArea("आना ४ पैसा २")).toBe("143.10 sq. m (1540.3 sq. ft)");
+    expect(convertNepalArea("कट्ठा ५ धुर १०")).toBe("1862.45 sq. m (20047.2 sq. ft)");
+    expect(convertNepalArea("Ropani 2 Paisa 3")).toBe("1041.29 sq. m (11208.3 sq. ft)");
+  });
+
+  it("falls back to tuple parsing when a unit label precedes a hyphenated tuple", () => {
+    expect(convertNepalArea("रोपनी ०-४-२-०")).toBe("143.10 sq. m (1540.3 sq. ft)");
+    expect(convertNepalArea("०-४-२-० रोपनी")).toBe("143.10 sq. m (1540.3 sq. ft)");
+    expect(convertNepalArea("बिघा १-२-५")).toBe("7534.54 sq. m (81101.0 sq. ft)");
+  });
+});
+
+describe("formatNepalAreaEnglish", () => {
+  it("translates Devanagari area units and digits into clean English with accurate conversions", () => {
+    expect(formatNepalAreaEnglish("४ आना")).toBe("4 Aana (127.20 sq. m (1369.2 sq. ft))");
+    expect(formatNepalAreaEnglish("४ आना २ पैसा")).toBe("4 Aana 2 Paisa (143.10 sq. m (1540.3 sq. ft))");
+    expect(formatNepalAreaEnglish("२ रोपनी ४ आना")).toBe("2 Ropani 4 Aana (1144.64 sq. m (12320.8 sq. ft))");
+    expect(formatNepalAreaEnglish("५ कट्ठा १० धुर")).toBe("5 Kattha 10 Dhur (1862.45 sq. m (20047.2 sq. ft))");
+    expect(formatNepalAreaEnglish("१ विघा २ कठ्ठा ५ धुर")).toBe("1 Bigha 2 Kattha 5 Dhur (7534.54 sq. m (81101.0 sq. ft))");
+    expect(formatNepalAreaEnglish("रोपनी ०-४-२-०")).toBe("Ropani 0-4-2-0 (143.10 sq. m (1540.3 sq. ft))");
+    expect(formatNepalAreaEnglish("०-४-२-०")).toBe("0-4-2-0 (143.10 sq. m (1540.3 sq. ft))");
+  });
+
+  it("formats explicit square-meter strings cleanly without repeating sq. m twice", () => {
+    const sqm = formatNepalAreaEnglish("१२० वर्ग मिटर");
+    expect(sqm).toBe("120.00 sq. m (1291.7 sq. ft)");
+    expect(sqm.match(/sq\. m/g)).toHaveLength(1);
+    expect(/[\u0900-\u097F]/.test(sqm)).toBe(false);
+
+    const abbr = formatNepalAreaEnglish("250.5 व.मि.");
+    expect(abbr).toBe("250.50 sq. m (2696.4 sq. ft)");
+    expect(abbr.match(/sq\. m/g)).toHaveLength(1);
   });
 });
 
@@ -394,7 +505,17 @@ describe("isLikelyBsDate calendar disambiguation", () => {
     expect(isLikelyBsDate("1999-08-27")).toBe(false);
     expect(isLikelyBsDate("2024-05-15")).toBe(false);
     expect(isLikelyBsDate("1999-08-27", "Date of Birth (A.D.):")).toBe(false);
+    expect(isLikelyBsDate("2058-04-15", "Date of Birth (A.D.):")).toBe(false);
     expect(isLikelyBsDate("2024-05-15 AD")).toBe(false);
     expect(isLikelyBsDate("2024-05-15 CE")).toBe(false);
+
+    // Dual-calendar labels fall through to dateText signals
+    expect(isLikelyBsDate("2058-04-15", "Date of Birth (B.S./A.D.):")).toBe(true);
+    expect(isLikelyBsDate("२०५८-०४-१५", "Date (B.S./A.D.)")).toBe(true);
+    expect(isLikelyBsDate("2024-05-15 B.S.", "Date (B.S./A.D.)")).toBe(true);
+    expect(isLikelyBsDate("2081-09-15", "मिति (वि.सं./ई.सं.)")).toBe(true);
+    expect(isLikelyBsDate("2001-07-30", "Date of Birth (B.S./A.D.):")).toBe(false);
+    expect(isLikelyBsDate("2024-05-15", "मिति (वि.सं./ई.सं.)")).toBe(false);
+    expect(isLikelyBsDate("2058-04-15 A.D.", "Date (B.S./A.D.)")).toBe(false);
   });
 });
