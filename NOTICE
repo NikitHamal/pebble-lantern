@@ -25,9 +25,3 @@ This product includes software and model artifacts developed by third parties:
 4. Glyph OCR Models (`glyph-core.int8.onnx`, `charset.json`)
    Copyright 2026 Glyph OCR Contributors
    License: Apache License, Version 2.0
-
-   Release `v1.1.0` pins `glyph-ocr/models/glyph-ne-s-v2-n041.int8.onnx` as
-   `glyph-core.int8.onnx` (dual-input `['image', 'widths']` with selective FP32
-   Conv quantization) as an interim release; clean-room trained weights are
-   planned to replace it via a subsequent `models.lock.json` bump prior to full
-   commercial distribution.
