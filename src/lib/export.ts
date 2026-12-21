@@ -1,6 +1,10 @@
 import { DOC_META, type DocType, type ExtractedField } from "./docMeta";
 import type { LineResult, TableResult } from "./ocrClient";
-import { escapeMarkdownCell, stripMarkdownTables, toMarkdownTable } from "./table";
+import {
+  escapeMarkdownCell,
+  getPreferredEnglishTableMarkdown,
+  stripMarkdownTables,
+} from "./table";
 
 export interface ExportJsonInput {
   file: string | null;
@@ -50,29 +54,7 @@ export interface ExportJsonPayload {
 }
 
 export function getPreferredEnglishMarkdown(t: TableResult): string {
-  if (t.englishMarkdown && t.englishMarkdown.trim()) {
-    return t.englishMarkdown.trim();
-  }
-  if (t.englishGrid && t.englishGrid.length > 0) {
-    const md = toMarkdownTable(t.englishGrid);
-    if (md) return md;
-  }
-  if (t.cells && t.cells.some((c) => c.english && c.english.trim())) {
-    const rows = Math.max(t.rows || 0, t.grid.length);
-    const cols = Math.max(
-      t.cols || 0,
-      t.grid.reduce((m, r) => Math.max(m, r.length), 0)
-    );
-    const grid: string[][] = Array.from({ length: rows }, () => Array(cols).fill(""));
-    for (const c of t.cells) {
-      if (c.row >= 0 && c.row < rows && c.col >= 0 && c.col < cols) {
-        grid[c.row][c.col] = c.english?.trim() || c.text?.trim() || "";
-      }
-    }
-    const md = toMarkdownTable(grid);
-    if (md) return md;
-  }
-  return t.markdown && t.markdown.trim() ? t.markdown.trim() : toMarkdownTable(t.grid);
+  return getPreferredEnglishTableMarkdown(t);
 }
 
 export type ExportScope = "all" | "current";
