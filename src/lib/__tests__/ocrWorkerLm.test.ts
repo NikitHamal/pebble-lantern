@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CharLMPayload } from "../lm";
+import { CharLM, type CharLMPayload } from "../lm";
+import { decodeAndSummarize, makeGroups, selectRetryResult } from "../recognition";
 
 const CHARS = " नेपालरस\u094d\u0902";
 const CHARSET_JSON = JSON.stringify({
@@ -83,6 +84,8 @@ vi.mock("../../../models.lock.json", () => ({
 }));
 
 let recLogitsFactory: () => { dims: number[]; data: Float32Array };
+let detSessionFactory: (() => unknown) | null = null;
+let createSessionHook: ((buffer: ArrayBuffer) => Promise<unknown> | unknown) | null = null;
 
 vi.mock("onnxruntime-web/wasm", () => ({
   env: { wasm: { wasmPaths: "", numThreads: 1, simd: false } },
@@ -94,11 +97,20 @@ vi.mock("onnxruntime-web/wasm", () => ({
     ) {}
   },
   InferenceSession: {
-    create: async () => ({
-      inputNames: ["image"],
-      outputNames: ["logits"],
-      run: async () => ({ logits: recLogitsFactory() }),
-    }),
+    create: async (buffer: ArrayBuffer) => {
+      if (createSessionHook) {
+        return await createSessionHook(buffer);
+      }
+      const bytes = new Uint8Array(buffer);
+      if (bytes.length === DET_BYTES.length && bytes[0] === DET_BYTES[0] && detSessionFactory) {
+        return detSessionFactory();
+      }
+      return {
+        inputNames: ["image"],
+        outputNames: ["logits"],
+        run: async () => ({ logits: recLogitsFactory() }),
+      };
+    },
   },
 }));
 
@@ -180,9 +192,12 @@ async function loadWorker() {
 
 beforeEach(() => {
   recLogitsFactory = makeLowConfNepalLogits;
+  detSessionFactory = null;
+  createSessionHook = null;
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -292,5 +307,327 @@ describe("ocr.worker optional SHA-256 LM loading and confidence-gated beam searc
       expect(done?.lines?.[0]?.text).toBe("नेपार");
       expect(store.has("https://example.test/models/ne-char5.lm")).toBe(false);
     }
+  });
+
+  it("bypasses ne-char5.lm for low-confidence Latin, numeric, date, and code lines and keeps scriptDecode output", async () => {
+    const bilingualChars = " नेपालरस०१२३४५६७८९ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-/:";
+    const vocab = Array.from(bilingualChars);
+    const K = vocab.length + 1;
+    const idxOf = (ch: string) => vocab.indexOf(ch) + 1;
+    const groups = makeGroups(bilingualChars);
+    const lm = CharLM.fromJSON(LM_PAYLOAD);
+
+    const buildLowConf = (text: string) => {
+      const tokens = Array.from(text);
+      const T = tokens.length * 2 - 1;
+      const data = new Float32Array(T * K).fill(-6.0);
+      for (let i = 0; i < tokens.length; i++) {
+        const t = i * 2;
+        data[t * K + idxOf(tokens[i])] = 1.4;
+        data[t * K + 0] = 0.6;
+        // Add small competing Nepali logit that would be boosted if CharLM ran unconditionally
+        data[t * K + idxOf("न")] = 0.2;
+        if (t + 1 < T) data[(t + 1) * K + 0] = 2.0;
+      }
+      return { data, T };
+    };
+
+    const worker = await import("../ocr.worker");
+    for (const sample of ["Nepal", "9841234567", "2024-05-12", "२०८१-०५-१२", "NP-04-1234"]) {
+      const { data, T } = buildLowConf(sample);
+      const getLm = vi.fn(async () => lm);
+      const greedy = decodeAndSummarize(data, T, K, groups, bilingualChars, false);
+      const res = await worker.decodeLogitsWithOptionalBeam(
+        data,
+        T,
+        K,
+        { chars: bilingualChars, groups },
+        false,
+        getLm
+      );
+
+      expect(getLm).not.toHaveBeenCalled();
+      expect(res.text).toBe(greedy.text);
+      expect(res.text).toBe(sample);
+      expect(res.score).toBeCloseTo(greedy.score, 6);
+    }
+  });
+
+  it("runs beamDecode on low-confidence Devanagari lines with expected beam parameters and respects relaxOrtho", async () => {
+    const worker = await import("../ocr.worker");
+    expect(worker.LM_BEAM_ALPHA).toBe(0.2);
+    expect(worker.LM_BEAM_BETA).toBe(0.8);
+    expect(worker.LM_BEAM_WIDTH).toBe(10);
+
+    const groups = makeGroups(CHARS);
+    const lm = CharLM.fromJSON(LM_PAYLOAD);
+    const getLm = vi.fn(async () => lm);
+    const { dims, data } = makeLowConfNepalLogits();
+    const [, T, K] = dims;
+
+    const decoded = await worker.decodeLogitsWithOptionalBeam(
+      data,
+      T,
+      K,
+      { chars: CHARS, groups },
+      false,
+      getLm
+    );
+    expect(getLm).toHaveBeenCalledTimes(1);
+    expect(decoded.text).toBe("नेपाल");
+
+    // Verify relaxOrtho=true allows leading matra (table cells) while relaxOrtho=false prunes it
+    const leadingMatraData = new Float32Array([
+      ...makeRow([[5, 4.5], [2, 0.2], [0, 2.8]]), // ा strongly beats न acoustically, mean line conf < 0.85
+      ...makeRow([[0, 2.0]]),
+      ...makeRow([[3, 1.5], [0, 0.4]]), // े
+    ]);
+    const strict = await worker.decodeLogitsWithOptionalBeam(
+      leadingMatraData,
+      3,
+      K,
+      { chars: CHARS, groups },
+      false,
+      async () => lm
+    );
+    const relaxed = await worker.decodeLogitsWithOptionalBeam(
+      leadingMatraData,
+      3,
+      K,
+      { chars: CHARS, groups },
+      true,
+      async () => lm
+    );
+    expect(strict.text.startsWith("\u093e")).toBe(false);
+    expect(relaxed.text.startsWith("\u093e")).toBe(true);
+  });
+
+  it("returns a beam-aligned score instead of greedy.score so Pad-TTA selectRetryResult picks the stronger beam candidate", async () => {
+    const worker = await import("../ocr.worker");
+    const groups = makeGroups(CHARS);
+    const lm = CharLM.fromJSON(LM_PAYLOAD);
+    const K = Array.from(CHARS).length + 1;
+
+    // Candidate A (primary): greedy strongly favors 'र' (2.1) over 'ल' (1.0), so greedy.score is HIGHER,
+    // yet beamDecode rescues 'नेपाल' whose aligned acoustic score for 'ल' is WEAKER.
+    const primaryData = new Float32Array([
+      ...makeRow([[2, 1.6], [0, 0.5]]),
+      ...makeRow([[0, 2.0]]),
+      ...makeRow([[3, 1.6], [0, 0.5]]),
+      ...makeRow([[0, 2.0]]),
+      ...makeRow([[4, 1.6], [0, 0.5]]),
+      ...makeRow([[0, 2.0]]),
+      ...makeRow([[5, 1.6], [0, 0.5]]),
+      ...makeRow([[0, 2.0]]),
+      ...makeRow([[7, 2.1], [6, 1.0], [0, 0.2]]), // greedy='र' (high prob), beam='ल' (weak prob)
+    ]);
+
+    // Candidate B (padded retry): greedy slightly favors 'र' (1.35) over 'ल' (1.30), so greedy.score is LOWER,
+    // yet beamDecode rescues 'नेपाल' whose aligned acoustic score for 'ल' is STRONGER.
+    const retryData = new Float32Array([
+      ...makeRow([[0, 2.0]]),
+      ...makeRow([[2, 1.6], [0, 0.5]]),
+      ...makeRow([[0, 2.0]]),
+      ...makeRow([[3, 1.6], [0, 0.5]]),
+      ...makeRow([[0, 2.0]]),
+      ...makeRow([[4, 1.6], [0, 0.5]]),
+      ...makeRow([[0, 2.0]]),
+      ...makeRow([[5, 1.6], [0, 0.5]]),
+      ...makeRow([[0, 2.0]]),
+      ...makeRow([[7, 1.35], [6, 1.30], [0, 0.2]]), // greedy='र' (lower prob), beam='ल' (stronger prob)
+      ...makeRow([[0, 2.0]]),
+    ]);
+
+    const primaryGreedy = decodeAndSummarize(primaryData, 9, K, groups, CHARS, false);
+    const retryGreedy = decodeAndSummarize(retryData, 11, K, groups, CHARS, false);
+    // Confirm the trap: primaryGreedy.score > retryGreedy.score
+    expect(primaryGreedy.score).toBeGreaterThan(retryGreedy.score);
+
+    const primaryBeam = await worker.decodeLogitsWithOptionalBeam(
+      primaryData,
+      9,
+      K,
+      { chars: CHARS, groups },
+      false,
+      async () => lm
+    );
+    const retryBeam = await worker.decodeLogitsWithOptionalBeam(
+      retryData,
+      11,
+      K,
+      { chars: CHARS, groups },
+      false,
+      async () => lm
+    );
+
+    expect(primaryBeam.text).toBe("नेपाल");
+    expect(retryBeam.text).toBe("नेपाल");
+    // Scores must come from the beam hypothesis rather than greedy.score
+    expect(primaryBeam.score).not.toBeCloseTo(primaryGreedy.score, 3);
+    expect(retryBeam.score).toBeGreaterThan(primaryBeam.score);
+
+    const chosen = selectRetryResult(
+      { ...primaryBeam, ms: 10, tag: "primary" },
+      { ...retryBeam, ms: 12, tag: "retry" }
+    );
+    expect(chosen.tag).toBe("retry");
+  });
+
+  it("clears lmPromise on transient failure, suppresses immediate retries during backoff, and recovers after backoff expires", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+
+    const { cachesApi } = makeFakeCaches();
+    vi.stubGlobal("caches", cachesApi);
+    let attempts = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("ne-char5.lm")) {
+          attempts++;
+          if (attempts <= 2) {
+            return new Response(null, { status: 503 });
+          }
+          return new Response(LM_GZIP_BYTES);
+        }
+        return new Response(null, { status: 404 });
+      })
+    );
+
+    vi.resetModules();
+    const worker = await import("../ocr.worker");
+
+    // Attempt 1 fails -> enters 5s backoff window
+    const res1 = await worker.getLanguageModel("https://example.test/");
+    expect(res1).toBeNull();
+    expect(attempts).toBe(1);
+
+    // Immediate retry within backoff window is suppressed (no extra network request)
+    vi.advanceTimersByTime(worker.LM_RETRY_BASE_MS - 100);
+    const suppressed1 = await worker.getLanguageModel("https://example.test/");
+    expect(suppressed1).toBeNull();
+    expect(attempts).toBe(1);
+
+    // After first backoff expires, attempt 2 fails -> exponential backoff doubles to 2 * LM_RETRY_BASE_MS
+    vi.advanceTimersByTime(200);
+    const res2 = await worker.getLanguageModel("https://example.test/");
+    expect(res2).toBeNull();
+    expect(attempts).toBe(2);
+
+    // Still suppressed after only 1 * LM_RETRY_BASE_MS (proving exponential growth)
+    vi.advanceTimersByTime(worker.LM_RETRY_BASE_MS);
+    const suppressed2 = await worker.getLanguageModel("https://example.test/");
+    expect(suppressed2).toBeNull();
+    expect(attempts).toBe(2);
+
+    // Once 2 * LM_RETRY_BASE_MS expires, attempt 3 succeeds and caches the loaded CharLM
+    vi.advanceTimersByTime(worker.LM_RETRY_BASE_MS + 100);
+    const recovered = await worker.getLanguageModel("https://example.test/");
+    expect(recovered).not.toBeNull();
+    expect(attempts).toBe(3);
+
+    // Subsequent calls reuse cached LM without refetching
+    const cached = await worker.getLanguageModel("https://example.test/");
+    expect(cached).toBe(recovered);
+    expect(attempts).toBe(3);
+  });
+
+  it("preloads ne-char5.lm in parallel with getModel and getDetector during page preparation when useLm !== false and skips it when useLm === false", async () => {
+    const makeDetSession = () => ({
+      inputNames: ["x"],
+      outputNames: ["prob"],
+      run: vi.fn(async (feeds: Record<string, { dims: number[] }>) => {
+        const [, , nh, nw] = feeds.x.dims;
+        const prob = new Float32Array(nh * nw);
+        for (let y = Math.floor(nh * 0.3); y < Math.floor(nh * 0.5); y++) {
+          for (let x = Math.floor(nw * 0.2); x < Math.floor(nw * 0.8); x++) {
+            prob[y * nw + x] = 0.9;
+          }
+        }
+        return { prob: { dims: [1, 1, nh, nw], data: prob } };
+      }),
+    });
+
+    // Case 1: useLm omitted (default) -> ne-char5.lm fetch starts in parallel before model/det resolve
+    const events: string[] = [];
+    let releaseModel!: () => void;
+    const modelGate = new Promise<void>((r) => {
+      releaseModel = r;
+    });
+    const { cachesApi: caches1 } = makeFakeCaches();
+    vi.stubGlobal("caches", caches1);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("glyph-core.int8.onnx")) {
+          events.push("model:fetch-start");
+          await modelGate;
+          return new Response(MODEL_BYTES);
+        }
+        if (url.endsWith("det.onnx")) {
+          events.push("det:fetch-start");
+          return new Response(DET_BYTES);
+        }
+        if (url.endsWith("ne-char5.lm")) {
+          events.push("lm:fetch-start");
+          releaseModel();
+          return new Response(LM_GZIP_BYTES);
+        }
+        if (url.endsWith("charset.json")) return new Response(CHARSET_BYTES);
+        return new Response(null, { status: 404 });
+      })
+    );
+    detSessionFactory = makeDetSession;
+
+    const { posted: posted1, dispatch: dispatch1 } = await loadWorker();
+    await dispatch1({
+      type: "run",
+      jobId: 1,
+      baseUrl: "https://example.test/",
+      rgba: makeLineRgba(64, 64),
+      width: 64,
+      height: 64,
+      mode: "auto",
+      options: { deskew: false, denoise: false },
+    });
+
+    expect(events).toContain("model:fetch-start");
+    expect(events).toContain("det:fetch-start");
+    expect(events).toContain("lm:fetch-start");
+    const done1 = posted1.find((m) => m.type === "done") as { lines?: Array<{ text: string }> } | undefined;
+    expect(done1?.lines?.[0]?.text).toBe("नेपाल");
+
+    // Case 2: useLm === false -> skips both preloading and beam decoding
+    const fetchedWhenDisabled: string[] = [];
+    const { cachesApi: caches2 } = makeFakeCaches();
+    vi.stubGlobal("caches", caches2);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        fetchedWhenDisabled.push(url);
+        if (url.endsWith("glyph-core.int8.onnx")) return new Response(MODEL_BYTES);
+        if (url.endsWith("det.onnx")) return new Response(DET_BYTES);
+        if (url.endsWith("charset.json")) return new Response(CHARSET_BYTES);
+        if (url.endsWith("ne-char5.lm")) return new Response(LM_GZIP_BYTES);
+        return new Response(null, { status: 404 });
+      })
+    );
+    detSessionFactory = makeDetSession;
+
+    const { posted: posted2, dispatch: dispatch2 } = await loadWorker();
+    await dispatch2({
+      type: "run",
+      jobId: 2,
+      baseUrl: "https://example.test/",
+      rgba: makeLineRgba(64, 64),
+      width: 64,
+      height: 64,
+      mode: "auto",
+      options: { deskew: false, denoise: false, useLm: false },
+    });
+
+    expect(fetchedWhenDisabled.some((u) => u.endsWith("ne-char5.lm"))).toBe(false);
+    const done2 = posted2.find((m) => m.type === "done") as { lines?: Array<{ text: string }> } | undefined;
+    expect(done2?.lines?.[0]?.text).toBe("नेपार");
   });
 });
