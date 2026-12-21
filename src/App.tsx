@@ -2216,9 +2216,10 @@ export default function App() {
               if (liveCached && Math.abs(liveCached.deskewAngle - pg.deskewAngle) < 0.01) {
                 return { canvas: liveCached.canvas, temporary: false };
               }
+              // Reserve 2 slots for the active page canvas + 1 prefetched evicted page canvas.
               evictOldestPreparedCanvases(
                 rawCanvasesRef.current,
-                MAX_CACHED_RAW_CANVASES - 1
+                Math.max(0, MAX_CACHED_RAW_CANVASES - 2)
               );
               const rendered = await renderPageCanvasOnly(
                 doc.id,
