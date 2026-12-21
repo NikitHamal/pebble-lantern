@@ -23,6 +23,12 @@ import type { Box } from "./detect";
 import type { DocType, ExtractedField } from "./docParsers";
 import { boundedSize } from "./limits";
 import type { LineResult } from "./ocrClient";
+import {
+  evictOldestPreparedCanvases,
+  getMatchingPreparedCanvas,
+  type PreparedCanvasEntry,
+} from "./pagePreparationCache";
+import type { PageRotation } from "./pageRotation";
 import type { TableResult } from "./table";
 import { createZip, type ZipEntry } from "./zip";
 
@@ -996,4 +1002,103 @@ export function downloadZipBytes(bytes: Uint8Array, filename: string): void {
   a.download = filename;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export interface ExportPacketPageRecord {
+  docType: DocType;
+  rotation: PageRotation;
+  deskewAngle: number;
+  blurBoost: boolean;
+  suppressRedMarks: boolean;
+  suppressStamps: boolean;
+  fields: ExtractedField[];
+  lines: LineResult[];
+  tables: TableResult[];
+  droppedLines: LineResult[];
+}
+
+export interface ExportPacketDocRecord {
+  id: string;
+  name: string;
+  file: File;
+  pages: Record<number, ExportPacketPageRecord>;
+}
+
+export interface ExportPacketDatasetOptions {
+  packet: ExportPacketDocRecord[];
+  rawCanvases: Map<string, PreparedCanvasEntry>;
+  maxCachedRawCanvases: number;
+  renderPageCanvas: (
+    docId: string,
+    file: File,
+    pageNumber: number,
+    rotation: PageRotation
+  ) => Promise<{ canvas: HTMLCanvasElement }>;
+  selection: DatasetExportSelection;
+}
+
+export async function exportPacketDataset({
+  packet,
+  rawCanvases,
+  maxCachedRawCanvases,
+  renderPageCanvas,
+  selection,
+}: ExportPacketDatasetOptions): Promise<ExportBundleResult> {
+  const pageInputs: ExportPageInput[] = [];
+  for (const doc of packet) {
+    const sortedPages = Object.entries(doc.pages)
+      .map(([pageKey, pg]) => ({ pageNumber: Number(pageKey), pg }))
+      .sort((a, b) => a.pageNumber - b.pageNumber);
+    for (const { pageNumber, pg } of sortedPages) {
+      const cached = getMatchingPreparedCanvas(rawCanvases, doc.id, pageNumber, pg.rotation);
+      const hasMatchingCanvas =
+        cached !== null && Math.abs(cached.deskewAngle - pg.deskewAngle) < 0.01;
+      pageInputs.push({
+        docId: doc.id,
+        docName: doc.name,
+        pageNumber,
+        docType: pg.docType,
+        blurBoost: pg.blurBoost,
+        suppressRedMarks: pg.suppressRedMarks,
+        suppressStamps: pg.suppressStamps,
+        fields: pg.fields,
+        lines: pg.lines,
+        tables: pg.tables,
+        droppedLines: pg.droppedLines,
+        rawCanvas: hasMatchingCanvas ? cached.canvas : null,
+        loadRawCanvas: async () => {
+          const liveCached = getMatchingPreparedCanvas(
+            rawCanvases,
+            doc.id,
+            pageNumber,
+            pg.rotation
+          );
+          if (liveCached && Math.abs(liveCached.deskewAngle - pg.deskewAngle) < 0.01) {
+            return { canvas: liveCached.canvas, temporary: false };
+          }
+          // Reserve 2 slots for the active page canvas + 1 prefetched evicted page canvas.
+          evictOldestPreparedCanvases(rawCanvases, Math.max(0, maxCachedRawCanvases - 2));
+          const rendered = await renderPageCanvas(doc.id, doc.file, pageNumber, pg.rotation);
+          if (Math.abs(pg.deskewAngle) >= 0.5) {
+            const deskewed = applyDeskewRotationToCanvas(rendered.canvas, pg.deskewAngle);
+            if (deskewed !== rendered.canvas) {
+              rendered.canvas.width = 0;
+              rendered.canvas.height = 0;
+            }
+            return { canvas: deskewed, temporary: true };
+          }
+          return { canvas: rendered.canvas, temporary: true };
+        },
+      });
+    }
+  }
+  const bundle = await buildActiveLearningBundle(pageInputs, undefined, {
+    consentStatus: selection.consentStatus,
+    licenseStatus: selection.licenseStatus,
+  });
+  if (bundle.verifiedCount > 0 || bundle.hardCropCount > 0 || bundle.failedPages.length === 0) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    downloadZipBytes(bundle.zipBytes, `pebble-lantern-dataset-${stamp}.zip`);
+  }
+  return bundle;
 }

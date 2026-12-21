@@ -9,7 +9,6 @@ import {
 import type {
   DatasetExportSelection,
   ExportPageFailure,
-  ExportPageInput,
   FieldEditDiff,
 } from "./lib/datasetExport";
 import type { DatasetItemCounts } from "./lib/datasetCounts";
@@ -2174,83 +2173,17 @@ export default function App() {
     setIsExportingDataset(true);
     setExportFailedPages([]);
     try {
-      const {
-        applyDeskewRotationToCanvas,
-        buildActiveLearningBundle,
-        downloadZipBytes,
-      } = await import("./lib/datasetExport");
-      const pageInputs: ExportPageInput[] = [];
-      for (const doc of packet) {
-        const sortedPages = Object.entries(doc.pages)
-          .map(([pageKey, pg]) => ({ pageNumber: Number(pageKey), pg }))
-          .sort((a, b) => a.pageNumber - b.pageNumber);
-        for (const { pageNumber, pg } of sortedPages) {
-          const cached = getMatchingPreparedCanvas(
-            rawCanvasesRef.current,
-            doc.id,
-            pageNumber,
-            pg.rotation
-          );
-          const hasMatchingCanvas =
-            cached !== null && Math.abs(cached.deskewAngle - pg.deskewAngle) < 0.01;
-          pageInputs.push({
-            docId: doc.id,
-            docName: doc.name,
-            pageNumber,
-            docType: pg.docType,
-            blurBoost: pg.blurBoost,
-            suppressRedMarks: pg.suppressRedMarks,
-            suppressStamps: pg.suppressStamps,
-            fields: pg.fields,
-            lines: pg.lines,
-            tables: pg.tables,
-            droppedLines: pg.droppedLines,
-            rawCanvas: hasMatchingCanvas ? cached.canvas : null,
-            loadRawCanvas: async () => {
-              const liveCached = getMatchingPreparedCanvas(
-                rawCanvasesRef.current,
-                doc.id,
-                pageNumber,
-                pg.rotation
-              );
-              if (liveCached && Math.abs(liveCached.deskewAngle - pg.deskewAngle) < 0.01) {
-                return { canvas: liveCached.canvas, temporary: false };
-              }
-              // Reserve 2 slots for the active page canvas + 1 prefetched evicted page canvas.
-              evictOldestPreparedCanvases(
-                rawCanvasesRef.current,
-                Math.max(0, MAX_CACHED_RAW_CANVASES - 2)
-              );
-              const rendered = await renderPageCanvasOnly(
-                doc.id,
-                doc.file,
-                pdfCacheRef.current,
-                pageNumber,
-                pg.rotation
-              );
-              if (Math.abs(pg.deskewAngle) >= 0.5) {
-                const deskewed = applyDeskewRotationToCanvas(rendered.canvas, pg.deskewAngle);
-                if (deskewed !== rendered.canvas) {
-                  rendered.canvas.width = 0;
-                  rendered.canvas.height = 0;
-                }
-                return { canvas: deskewed, temporary: true };
-              }
-              return { canvas: rendered.canvas, temporary: true };
-            },
-          });
-        }
-      }
-      const bundle = await buildActiveLearningBundle(pageInputs, undefined, {
-        consentStatus: selection.consentStatus,
-        licenseStatus: selection.licenseStatus,
+      const { exportPacketDataset } = await import("./lib/datasetExport");
+      const bundle = await exportPacketDataset({
+        packet,
+        rawCanvases: rawCanvasesRef.current,
+        maxCachedRawCanvases: MAX_CACHED_RAW_CANVASES,
+        renderPageCanvas: (docId, file, pageNumber, rotation) =>
+          renderPageCanvasOnly(docId, file, pdfCacheRef.current, pageNumber, rotation),
+        selection,
       });
       if (bundle.failedPages.length > 0) {
         setExportFailedPages(bundle.failedPages);
-      }
-      if (bundle.verifiedCount > 0 || bundle.hardCropCount > 0 || bundle.failedPages.length === 0) {
-        const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-        downloadZipBytes(bundle.zipBytes, `pebble-lantern-dataset-${stamp}.zip`);
       }
       if (bundle.failedPages.length === 0) {
         setShowDatasetExportDialog(false);
