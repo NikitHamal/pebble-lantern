@@ -637,8 +637,13 @@ export function transliterateDeva(input: string, options?: { titleCase?: boolean
     .join(" ");
 }
 
+export interface SnapDistrictOptions {
+  /** When true, only Pass 1 exact matches (canonical Nepali, official aliases, or English) are accepted. */
+  exactOnly?: boolean;
+}
+
 /** Snap a raw OCR district string against all 77 Districts of Nepal. */
-export function snapDistrict(raw: string): SnapResult {
+export function snapDistrict(raw: string, options?: SnapDistrictOptions): SnapResult {
   const clean = raw.replace(/जिल्ला|[:：,.\s]+/g, " ").trim();
   if (!clean) return { original: raw, nepali: "", english: "", snapped: false };
   const cleanLower = clean.toLowerCase();
@@ -674,6 +679,10 @@ export function snapDistrict(raw: string): SnapResult {
         meta: `${d.entry.province} Province`,
       };
     }
+  }
+
+  if (options?.exactOnly) {
+    return { original: raw, nepali: clean, english: transliterateDeva(clean, { titleCase: true }), snapped: false };
   }
 
   // Pass 2: Longest substring match across all 77 districts
@@ -1409,13 +1418,26 @@ export function formatBsDateWithAd(bsInput: string, adOverride?: string): string
 /** Convert NPR numeric amount to official English legal words. */
 export function nprToWords(amountStr: string): string {
   const stripped = neDigitsToAscii(amountStr)
-    .replace(/(?:रुपैयाँ|रुपैया|रु\.?|NRs\.?|Rs\.?|NPR\.?)/gi, "")
+    .replace(/(?:रुपैयाँ|रुपैया|र[ुू]\.?|NRs\.?|Rs\.?|NPR\.?)/gi, "")
     .replace(/\/-.*$/, "")
     .replace(/,/g, "")
     .trim();
   const cleaned = stripped.replace(/[^\d.]/g, "").replace(/^\.+/, "");
-  const num = Math.floor(parseFloat(cleaned));
-  if (!Number.isFinite(num) || num <= 0) return "";
+  if (!cleaned) return "";
+
+  const [intPart = "", fracPart = ""] = cleaned.split(".");
+  let rupees = intPart ? Number(intPart) : 0;
+  let paisa = fracPart ? Math.round(Number(`0.${fracPart}`) * 100) : 0;
+  if (!Number.isSafeInteger(rupees) || !Number.isFinite(paisa) || rupees < 0 || paisa < 0) {
+    return "";
+  }
+  if (paisa >= 100) {
+    rupees += Math.floor(paisa / 100);
+    paisa %= 100;
+    if (!Number.isSafeInteger(rupees)) return "";
+  }
+  if (rupees === 0 && paisa === 0) return "";
+
   const ones = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten",
     "Eleven", "Twelve", "Thirteen", "Fourteen", "Fifteen", "Sixteen", "Seventeen", "Eighteen", "Nineteen"];
   const tens = ["", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety"];
@@ -1427,22 +1449,31 @@ export function nprToWords(amountStr: string): string {
     return `${ones[Math.floor(n / 100)]} Hundred${n % 100 ? " " + under1000(n % 100) : ""}`;
   };
 
-  let n = num;
-  const parts: string[] = [];
-  if (n >= 10000000) {
-    parts.push(`${under1000(Math.floor(n / 10000000))} Crore`);
-    n %= 10000000;
+  const toSouthAsianWords = (n: number): string => {
+    const parts: string[] = [];
+    if (n >= 10000000) {
+      parts.push(`${toSouthAsianWords(Math.floor(n / 10000000))} Crore`);
+      n %= 10000000;
+    }
+    if (n >= 100000) {
+      parts.push(`${under1000(Math.floor(n / 100000))} Lakh`);
+      n %= 100000;
+    }
+    if (n >= 1000) {
+      parts.push(`${under1000(Math.floor(n / 1000))} Thousand`);
+      n %= 1000;
+    }
+    if (n > 0) parts.push(under1000(n));
+    return parts.join(" ");
+  };
+
+  const segments: string[] = [];
+  if (rupees > 0) segments.push(toSouthAsianWords(rupees));
+  if (paisa > 0) {
+    const paisaWords = `${under1000(paisa)} Paisa`;
+    segments.push(rupees > 0 ? `and ${paisaWords}` : paisaWords);
   }
-  if (n >= 100000) {
-    parts.push(`${under1000(Math.floor(n / 100000))} Lakh`);
-    n %= 100000;
-  }
-  if (n >= 1000) {
-    parts.push(`${under1000(Math.floor(n / 1000))} Thousand`);
-    n %= 1000;
-  }
-  if (n > 0) parts.push(under1000(n));
-  return `Nepalese Rupees ${parts.join(" ")} Only`;
+  return `Nepalese Rupees ${segments.join(" ")} Only`;
 }
 
 export type NepalAreaContext =

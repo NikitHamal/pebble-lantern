@@ -129,6 +129,14 @@ describe("Shared field normalization consistency across parsing, line assignment
     expect(explicitBs.english).toContain("2024-05-15 B.S.");
     expect(explicitBs.badge).toBe("B.S. → A.D.");
   });
+
+  it("derives amountWords with paisa for fractional totalPaid amounts", () => {
+    const res = normalizeFieldValue("totalPaid", "रू. ४,८५०.५०");
+    expect(res.derivedPatches?.amountWords?.english).toBe(
+      "Nepalese Rupees Four Thousand Eight Hundred Fifty and Fifty Paisa Only"
+    );
+    expect(res.derivedPatches?.amountWords?.badge).toBe("Auto-Words");
+  });
 });
 
 describe("Raw Nepali typing preservation and blur/Enter commit", () => {

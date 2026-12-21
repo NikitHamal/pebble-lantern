@@ -219,6 +219,44 @@ describe("snapDistrict", () => {
       expect(res.meta).toBe(`${d.province} Province`);
     }
   });
+
+  it("restricts matching to Pass 1 exact canonical, alias, and English names when exactOnly is true", () => {
+    expect(snapDistrict("काठमाडौं", { exactOnly: true })).toMatchObject({
+      nepali: "काठमाडौं",
+      english: "Kathmandu",
+      snapped: false,
+      meta: "Bagmati Province",
+    });
+    expect(snapDistrict("काठमान्डौ", { exactOnly: true })).toMatchObject({
+      nepali: "काठमाडौं",
+      english: "Kathmandu",
+      snapped: true,
+      meta: "Bagmati Province",
+    });
+    expect(snapDistrict("Jhapa", { exactOnly: true })).toMatchObject({
+      nepali: "झापा",
+      english: "Jhapa",
+      snapped: false,
+      meta: "Koshi Province",
+    });
+
+    // Summary row token "जम्मा" must not fuzzy-snap to Jumla in exactOnly mode
+    const jamma = snapDistrict("जम्मा", { exactOnly: true });
+    expect(jamma.meta).toBeUndefined();
+    expect(jamma.snapped).toBe(false);
+
+    // Substring and typo inputs must not match in exactOnly mode
+    expect(snapDistrict("जिल्ला प्रशासन कार्यालय, रुकुम पश्चिम", { exactOnly: true }).meta).toBeUndefined();
+    expect(snapDistrict("ललितपूर", { exactOnly: true }).meta).toBeUndefined();
+
+    // Default fuzzy mode continues to snap OCR typos
+    expect(snapDistrict("ललितपूर")).toMatchObject({
+      nepali: "ललितपुर",
+      english: "Lalitpur",
+      snapped: true,
+      meta: "Bagmati Province",
+    });
+  });
 });
 
 describe("nprToWords", () => {
@@ -226,11 +264,43 @@ describe("nprToWords", () => {
     expect(nprToWords("रु. ४८५०")).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
     expect(nprToWords("Rs. 4,850")).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
     expect(nprToWords("NRs. 4,850/-")).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
-    expect(nprToWords("NPR 4850.50")).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
+    expect(nprToWords("NPR 4850.50")).toBe(
+      "Nepalese Rupees Four Thousand Eight Hundred Fifty and Fifty Paisa Only"
+    );
+    expect(nprToWords("रू. ४,८५०.५०")).toBe(
+      "Nepalese Rupees Four Thousand Eight Hundred Fifty and Fifty Paisa Only"
+    );
     expect(nprToWords("रुपैयाँ १,२५,०००")).toBe("Nepalese Rupees One Lakh Twenty Five Thousand Only");
     expect(nprToWords("..4850")).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
     expect(nprToWords("")).toBe("");
     expect(nprToWords("0")).toBe("");
+  });
+
+  it("handles fractional paisa rounding, carry-over, and paisa-only amounts", () => {
+    expect(nprToWords("4850.5")).toBe(
+      "Nepalese Rupees Four Thousand Eight Hundred Fifty and Fifty Paisa Only"
+    );
+    expect(nprToWords("4850.05")).toBe(
+      "Nepalese Rupees Four Thousand Eight Hundred Fifty and Five Paisa Only"
+    );
+    expect(nprToWords("4850.00")).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
+    expect(nprToWords("4850.996")).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty One Only");
+    expect(nprToWords("0.50")).toBe("Nepalese Rupees Fifty Paisa Only");
+    expect(nprToWords("0.00")).toBe("");
+  });
+
+  it("converts 20 Arab, 1 Kharab, and larger South-Asian crore magnitudes without undefined tokens", () => {
+    const twentyArab = nprToWords("20000000000");
+    expect(twentyArab).toBe("Nepalese Rupees Two Thousand Crore Only");
+    expect(twentyArab).not.toContain("undefined");
+
+    const oneKharab = nprToWords("100000000000");
+    expect(oneKharab).toBe("Nepalese Rupees Ten Thousand Crore Only");
+    expect(oneKharab).not.toContain("undefined");
+
+    const twentyArabWithPaisa = nprToWords("20000000000.75");
+    expect(twentyArabWithPaisa).toBe("Nepalese Rupees Two Thousand Crore and Seventy Five Paisa Only");
+    expect(twentyArabWithPaisa).not.toContain("undefined");
   });
 });
 
