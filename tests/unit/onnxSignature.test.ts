@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   assertOnnxGraphSignature,
+  DEFAULT_DET_SIGNATURE,
   DEFAULT_GLYPH_CORE_SIGNATURE,
   inspectOnnxGraphSignature,
 } from "../../scripts/onnx-signature.mjs";
@@ -144,6 +145,37 @@ describe("ONNX graph-signature validator (scripts/onnx-signature.mjs)", () => {
     expect(() =>
       assertOnnxGraphSignature(model, DEFAULT_GLYPH_CORE_SIGNATURE, "glyph-core.int8.onnx")
     ).toThrow(/missing required graph input\(s\) \[widths\]/);
+  });
+
+  it("validates detector graphs with DEFAULT_DET_SIGNATURE and rejects invalid detectors", () => {
+    const validDet = buildSyntheticOnnxModel({
+      inputs: ["x"],
+      outputs: ["fetch_name_0"],
+      ops: [...Array(18).fill("Conv"), ...Array(54).fill("ConvInteger")],
+    });
+    const summary = assertOnnxGraphSignature(validDet, DEFAULT_DET_SIGNATURE, "det.onnx");
+    expect(summary.inputs).toEqual(["x"]);
+    expect(summary.outputs).toEqual(["fetch_name_0"]);
+    expect(summary.opCounts.Conv).toBe(18);
+    expect(summary.opCounts.ConvInteger).toBe(54);
+
+    const wrongInput = buildSyntheticOnnxModel({
+      inputs: ["image"],
+      outputs: ["fetch_name_0"],
+      ops: ["Conv"],
+    });
+    expect(() =>
+      assertOnnxGraphSignature(wrongInput, DEFAULT_DET_SIGNATURE, "det.onnx")
+    ).toThrow(/missing required graph input\(s\) \[x\]/);
+
+    const noFp32Conv = buildSyntheticOnnxModel({
+      inputs: ["x"],
+      outputs: ["fetch_name_0"],
+      ops: Array(10).fill("ConvInteger"),
+    });
+    expect(() =>
+      assertOnnxGraphSignature(noFp32Conv, DEFAULT_DET_SIGNATURE, "det.onnx")
+    ).toThrow(/expected at least 1 FP32 Conv op\(s\)/);
   });
 
   it("rejects empty, truncated, or graphless buffers cleanly", () => {
