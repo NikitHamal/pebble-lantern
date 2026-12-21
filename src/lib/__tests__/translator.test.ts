@@ -278,4 +278,19 @@ describe("Pluggable TranslationProvider with entity protection and offline fallb
     expect(res.usedFallback).toBe(false);
     expect(res.error).toBe("Aborted");
   });
+
+  it("normalizes deterministic area and NPR table cells into clean English without Devanagari or duplicate prefixes", () => {
+    expect(normalizeTableCellOffline("४ आना")).toBe("4 Aana (127.20 sq. m (1369.2 sq. ft))");
+    expect(normalizeTableCellOffline("४ आना २ पैसा")).toBe("4 Aana 2 Paisa (143.10 sq. m (1540.3 sq. ft))");
+    expect(normalizeTableCellOffline("५ कट्ठा १० धुर")).toBe("5 Kattha 10 Dhur (1862.45 sq. m (20047.2 sq. ft))");
+    expect(normalizeTableCellOffline("१० धुर")).toBe("10 Dhur (169.30 sq. m (1822.3 sq. ft))");
+    expect(normalizeTableCellOffline("2 Ropani 3 Paisa")).toBe("2 Ropani 3 Paisa (1041.29 sq. m (11208.3 sq. ft))");
+    expect(normalizeTableCellOffline("रोपनी ०-४-२-०")).toBe("Ropani 0-4-2-0 (143.10 sq. m (1540.3 sq. ft))");
+    expect(normalizeTableCellOffline("१२० वर्ग मिटर")).toBe("120.00 sq. m (1291.7 sq. ft)");
+
+    expect(normalizeTableCellOffline("रु. ४,८५०/-")).toBe("NPR 4,850");
+    expect(normalizeTableCellOffline("रुपैयाँ ५,००,०००")).toBe("NPR 5,00,000");
+    expect(normalizeTableCellOffline("NPR 4,850")).toBe("NPR 4,850");
+    expect(normalizeTableCellOffline("NRs. 4,850/-")).toBe("NPR 4,850");
+  });
 });
