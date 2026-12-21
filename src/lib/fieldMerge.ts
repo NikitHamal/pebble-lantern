@@ -1,4 +1,5 @@
 import type { DocType, ExtractedField } from "./docParsers";
+import { BS_UNAMBIGUOUS_YEAR_MIN } from "./nepaliGazetteer";
 import type { TableResult } from "./ocrClient";
 
 export interface CertificatePageInput {
@@ -51,7 +52,7 @@ function classifyDateValue(raw: string): "both" | "bs" | "ad" | "unknown" {
   if (yearMatch) {
     const year = parseInt(yearMatch[1], 10);
     if (Number.isFinite(year)) {
-      return year >= 2040 ? "bs" : "ad";
+      return year >= BS_UNAMBIGUOUS_YEAR_MIN ? "bs" : "ad";
     }
   }
   return "unknown";
@@ -79,7 +80,7 @@ function combineDualDateOfBirth(candidates: readonly RankedFieldCandidate[]): st
  * of a two-sided Nepali citizenship certificate).
  *
  * Precedence per field value:
- * 1. User-edited non-empty values first (`userEdited` / `englishUserEdited`).
+ * 1. User-edited values first (`userEdited` / `englishUserEdited`), including explicitly cleared values.
  * 2. Higher `sourceConfidence` non-empty values next.
  * 3. Gazetteer-snapped values (`snapped: true`) as tie-breaker, then earliest page number.
  */
@@ -109,11 +110,11 @@ export function mergePageFields(pages: readonly CertificatePageInput[]): Extract
     if (all.length === 0) continue;
 
     const englishCandidates = all
-      .filter((c) => c.field.english.trim().length > 0)
+      .filter((c) => isUserEditedForEnglish(c.field) || c.field.english.trim().length > 0)
       .sort((a, b) => compareCandidates(a, b, isUserEditedForEnglish));
 
     const nepaliCandidates = all
-      .filter((c) => c.field.nepali.trim().length > 0)
+      .filter((c) => isUserEditedForNepali(c.field) || c.field.nepali.trim().length > 0)
       .sort((a, b) => compareCandidates(a, b, isUserEditedForNepali));
 
     const bestEnglishCandidate = englishCandidates[0] ?? null;
@@ -127,11 +128,18 @@ export function mergePageFields(pages: readonly CertificatePageInput[]): Extract
     }
 
     const nepali = bestNepaliCandidate ? bestNepaliCandidate.field.nepali : base.nepali;
-    const userEdited = all.some((c) => Boolean(c.field.userEdited));
-    const englishUserEdited = all.some((c) => Boolean(c.field.englishUserEdited));
+    const {
+      userEdited: _baseUserEdited,
+      englishUserEdited: _baseEnglishUserEdited,
+      ...baseRest
+    } = base;
+    const userEdited = Boolean(
+      bestNepaliCandidate?.field.userEdited || bestEnglishCandidate?.field.userEdited
+    );
+    const englishUserEdited = Boolean(bestEnglishCandidate?.field.englishUserEdited);
 
     merged.push({
-      ...base,
+      ...baseRest,
       nepali,
       english,
       ...(userEdited ? { userEdited: true } : {}),

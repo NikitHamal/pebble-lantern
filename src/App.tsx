@@ -20,9 +20,11 @@ import {
   computeEntitySignature,
   computeTableCellProvenance,
   computeTablesTranslationFingerprint,
+  computeTranslationFingerprint,
   createFrameLineBatcher,
   createTableTranslationController,
   createTranslationController,
+  extractCanonicalProseText,
   isValidHttpUrl,
   mergeTranslatedTables,
   type OutputTab,
@@ -50,7 +52,6 @@ import { nextPageRotation, rotateCanvas90, type PageRotation } from "./lib/pageR
 import {
   ensureTableCells,
   rebuildTableDerived,
-  stripMarkdownTables,
   updateTableCell,
 } from "./lib/table";
 import { ScanCanvas } from "./components/ScanCanvas";
@@ -99,15 +100,42 @@ interface PageCache {
 
 const MAX_CACHED_RAW_CANVASES = 12;
 
-function computeTranslationFingerprint(
-  plainText: string,
-  fields: readonly ExtractedField[],
-  providerId: string
-): string {
-  const entities = collectEntitiesFromFields(fields)
-    .map((e) => `${e.kind}:${e.source}=>${e.replacement}`)
-    .join("|");
-  return `${providerId}::${plainText}::${entities}`;
+function parsePageKey(pageKey: string | null): { docId: string; pageNum: number } | null {
+  if (!pageKey) return null;
+  const sep = pageKey.lastIndexOf(":");
+  if (sep <= 0) return null;
+  const docId = pageKey.slice(0, sep);
+  const pageNum = Number(pageKey.slice(sep + 1));
+  if (!docId || !Number.isInteger(pageNum) || pageNum < 1) return null;
+  return { docId, pageNum };
+}
+
+function needsAllPagesExportPrep(doc: PacketDoc, providerKey: string): boolean {
+  if (Object.keys(doc.pages).length < doc.pageCount) return true;
+  for (const [pageKey, pg] of Object.entries(doc.pages)) {
+    const prose = extractCanonicalProseText(pg);
+    const expectedProseFp = computeTranslationFingerprint(prose, pg.fields, providerKey);
+    if (pg.translatedText === undefined || pg.translationFingerprint !== expectedProseFp) {
+      return true;
+    }
+    if (pg.tables.length > 0) {
+      const distField = pg.fields.find((f) => f.key === "district");
+      const district = distField?.english?.trim() || distField?.nepali?.trim() || undefined;
+      const entitySignature = computeEntitySignature(collectEntitiesFromFields(pg.fields));
+      const expectedTablesFp = computeTablesTranslationFingerprint({
+        docId: doc.id,
+        pageNum: Number(pageKey),
+        tables: pg.tables,
+        providerKey,
+        district,
+        entitySignature,
+      });
+      if (pg.tablesTranslationFingerprint !== expectedTablesFp) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function buildDocExportPages(doc: PacketDoc): ExportPageData[] {
@@ -131,6 +159,7 @@ function buildDocCertificatePages(doc: PacketDoc): CertificatePageInput[] {
       page: Number(pageKey),
       docType: pg.docType,
       fields: pg.fields,
+      tables: pg.tables,
     }))
     .sort((a, b) => a.page - b.page);
 }
@@ -436,6 +465,8 @@ export default function App() {
   const activeProviderRef = useRef<TranslationProvider>(activeProvider);
   activeProviderRef.current = activeProvider;
   const translatorModRef = useRef<typeof import("./lib/translator") | null>(null);
+  const activeProviderKeyRef = useRef<string>(activeProviderKey);
+  activeProviderKeyRef.current = activeProviderKey;
   const batchCancelRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
   const prevBlobUrlsRef = useRef<Set<string>>(new Set());
@@ -522,62 +553,171 @@ export default function App() {
     async (
       docId: string,
       pageNum: number,
-      plainText: string,
+      proseText: string,
       fields: readonly ExtractedField[],
       provider: TranslationProvider,
+      providerKey: string,
       signal?: AbortSignal
-    ): Promise<void> => {
-      const fingerprint = computeTranslationFingerprint(plainText, fields, provider.id);
+    ): Promise<PageCache | null> => {
+      const fingerprint = computeTranslationFingerprint(proseText, fields, providerKey);
       const existing = packetRef.current.find((d) => d.id === docId)?.pages[pageNum];
       if (existing && existing.translationFingerprint === fingerprint && existing.translatedText !== undefined) {
-        return;
+        return existing;
       }
 
-      if (!plainText.trim()) {
+      if (!proseText.trim()) {
+        let updatedPage: PageCache | null = existing
+          ? {
+              ...existing,
+              translatedText: "",
+              translationProviderId: provider.id,
+              translationUsedFallback: false,
+              translationError: undefined,
+              translationFingerprint: fingerprint,
+            }
+          : null;
         updateDoc(docId, (d) => {
           const pg = d.pages[pageNum];
           if (!pg) return d;
+          updatedPage = {
+            ...pg,
+            translatedText: "",
+            translationProviderId: provider.id,
+            translationUsedFallback: false,
+            translationError: undefined,
+            translationFingerprint: fingerprint,
+          };
           return {
             ...d,
             pages: {
               ...d.pages,
-              [pageNum]: {
-                ...pg,
-                translatedText: "",
-                translationProviderId: provider.id,
-                translationUsedFallback: false,
-                translationError: undefined,
-                translationFingerprint: fingerprint,
-              },
+              [pageNum]: updatedPage,
             },
           };
         });
-        return;
+        return updatedPage;
       }
 
       const entities = collectEntitiesFromFields(fields);
       const { translateTextWithProtection } = await import("./lib/translator");
-      const res = await translateTextWithProtection(plainText, provider, { entities, signal });
-      if (signal?.aborted || !mountedRef.current) return;
+      const res = await translateTextWithProtection(proseText, provider, { entities, signal });
+      if (signal?.aborted || !mountedRef.current) return null;
 
+      const latestPg = packetRef.current.find((d) => d.id === docId)?.pages[pageNum];
+      let updatedPage: PageCache | null = latestPg
+        ? {
+            ...latestPg,
+            translatedText: res.text,
+            translationProviderId: res.providerId,
+            translationUsedFallback: res.usedFallback,
+            translationError: res.error,
+            translationFingerprint: fingerprint,
+          }
+        : null;
       updateDoc(docId, (d) => {
         const pg = d.pages[pageNum];
         if (!pg) return d;
+        updatedPage = {
+          ...pg,
+          translatedText: res.text,
+          translationProviderId: res.providerId,
+          translationUsedFallback: res.usedFallback,
+          translationError: res.error,
+          translationFingerprint: fingerprint,
+        };
         return {
           ...d,
           pages: {
             ...d.pages,
-            [pageNum]: {
-              ...pg,
-              translatedText: res.text,
-              translationProviderId: res.providerId,
-              translationUsedFallback: res.usedFallback,
-              translationError: res.error,
-              translationFingerprint: fingerprint,
-            },
+            [pageNum]: updatedPage,
           },
         };
       });
+      return updatedPage;
+    },
+    [updateDoc]
+  );
+
+  const translateAndCachePageTables = useCallback(
+    async (
+      docId: string,
+      pageNum: number,
+      pageSnapshot: PageCache,
+      provider: TranslationProvider,
+      providerKey: string,
+      signal?: AbortSignal
+    ): Promise<PageCache> => {
+      if (!pageSnapshot.tables.length) return pageSnapshot;
+      const distField = pageSnapshot.fields.find((f) => f.key === "district");
+      const district = distField?.english?.trim() || distField?.nepali?.trim() || undefined;
+      const entities = collectEntitiesFromFields(pageSnapshot.fields);
+      const entitySignature = computeEntitySignature(entities);
+      const tablesFingerprint = computeTablesTranslationFingerprint({
+        docId,
+        pageNum,
+        tables: pageSnapshot.tables,
+        providerKey,
+        district,
+        entitySignature,
+      });
+      if (pageSnapshot.tablesTranslationFingerprint === tablesFingerprint) {
+        return pageSnapshot;
+      }
+
+      const mod = translatorModRef.current ?? (await import("./lib/translator"));
+      translatorModRef.current = mod;
+      const res = await mod.translateTables(pageSnapshot.tables, provider, {
+        entities,
+        district,
+        signal,
+      });
+      if (signal?.aborted || !mountedRef.current) return pageSnapshot;
+
+      const mergeProvenance = {
+        providerKey: res.usedFallback ? OFFLINE_PROVIDER_ID : providerKey,
+        district,
+        entitySignature,
+      };
+      const { tables: mergedSnapshotTables } = mergeTranslatedTables(
+        pageSnapshot.tables,
+        res.tables,
+        mergeProvenance
+      );
+      const nextSnapshotFingerprint = !res.usedFallback
+        ? tablesFingerprint
+        : pageSnapshot.tablesTranslationFingerprint;
+      let updatedPage: PageCache = {
+        ...pageSnapshot,
+        tables: mergedSnapshotTables,
+        tablesTranslationFingerprint: nextSnapshotFingerprint,
+      };
+      updateDoc(docId, (d) => {
+        const pg = d.pages[pageNum];
+        if (!pg) return d;
+        const { tables: mergedTables, changed } = mergeTranslatedTables(
+          pg.tables,
+          res.tables,
+          mergeProvenance
+        );
+        const nextFingerprint = !res.usedFallback
+          ? tablesFingerprint
+          : pg.tablesTranslationFingerprint;
+        if (!changed && nextFingerprint === pg.tablesTranslationFingerprint) return d;
+        const nextPg: PageCache = {
+          ...pg,
+          tables: changed ? mergedTables : pg.tables,
+          tablesTranslationFingerprint: nextFingerprint,
+        };
+        updatedPage = nextPg;
+        return {
+          ...d,
+          pages: {
+            ...d.pages,
+            [pageNum]: nextPg,
+          },
+        };
+      });
+      return updatedPage;
     },
     [updateDoc]
   );
@@ -889,9 +1029,10 @@ export default function App() {
           await translateAndCachePage(
             docId,
             clampedPage,
-            pg.plainText,
+            extractCanonicalProseText(pg),
             pg.fields,
-            activeProviderRef.current
+            activeProviderRef.current,
+            activeProviderKeyRef.current
           );
         }
         return storedInPages;
@@ -1013,23 +1154,49 @@ export default function App() {
         if (!doc) return null;
 
         const provider = activeProviderRef.current;
+        const providerKey = activeProviderKeyRef.current;
         const pageNumbers = Object.keys(doc.pages)
           .map(Number)
           .sort((a, b) => a - b);
+        const updatedPages: Record<number, PageCache> = {};
         for (const pageNum of pageNumbers) {
           const pg = packetRef.current.find((d) => d.id === docId)?.pages[pageNum];
           if (!pg) continue;
-          await translateAndCachePage(docId, pageNum, pg.plainText, pg.fields, provider);
+          const afterProse =
+            (await translateAndCachePage(
+              docId,
+              pageNum,
+              extractCanonicalProseText(pg),
+              pg.fields,
+              provider,
+              providerKey
+            )) ?? pg;
+          const afterTables = await translateAndCachePageTables(
+            docId,
+            pageNum,
+            afterProse,
+            provider,
+            providerKey
+          );
+          updatedPages[pageNum] = afterTables;
         }
 
-        return packetRef.current.find((d) => d.id === docId) ?? null;
+        const latestDoc = packetRef.current.find((d) => d.id === docId);
+        if (!latestDoc) return null;
+        return {
+          ...latestDoc,
+          pages: {
+            ...latestDoc.pages,
+            ...updatedPages,
+          },
+        };
       } finally {
         if (mountedRef.current) {
           setIsPreparingExport(false);
         }
       }
     },
-    [isPreparingExport, scanAllRemainingPages, translateAndCachePage]
+    [isPreparingExport, scanAllRemainingPages, translateAndCachePage, translateAndCachePageTables]
   );
 
   const handleFilesAdded = useCallback(
@@ -1212,26 +1379,25 @@ export default function App() {
   const activeDocId = activeDoc?.id ?? null;
   const activePageNum = activeDoc?.currentPage ?? 1;
   const activePageKey = activeDoc ? `${activeDoc.id}:${activeDoc.currentPage}` : null;
+  const activePageKeyRef = useRef<string | null>(activePageKey);
+  activePageKeyRef.current = activePageKey;
   const rawTextOut = useMemo(
     () => activePageCache?.plainText || activeLines.map((l) => l.text).join("\n"),
     [activePageCache?.plainText, activeLines]
   );
   const proseTextOut = useMemo(() => {
     if (activePageCache) {
-      if (activePageCache.proseText !== undefined) {
-        return activeTables.length > 0
-          ? stripMarkdownTables(activePageCache.proseText)
-          : activePageCache.proseText;
-      }
-      return activeTables.length > 0
-        ? stripMarkdownTables(activePageCache.plainText)
-        : activePageCache.plainText;
+      return extractCanonicalProseText({
+        proseText: activePageCache.proseText,
+        plainText: activePageCache.plainText,
+        tables: activeTables,
+      });
     }
     return activeLines
       .filter((l) => !l.isTableCell)
       .map((l) => l.text)
       .join("\n");
-  }, [activePageCache, activeLines, activeTables.length]);
+  }, [activePageCache, activeLines, activeTables]);
 
   const activeDistrictContext = useMemo(() => {
     const distField = activeFields.find((f) => f.key === "district");
@@ -1243,7 +1409,6 @@ export default function App() {
   const entitySignature = useMemo(() => computeEntitySignature(lockedEntities), [lockedEntities]);
   const lockedEntitiesRef = useRef(lockedEntities);
   lockedEntitiesRef.current = lockedEntities;
-
   const handleChangeTableCell = useCallback(
     (tableIndex: number, row: number, col: number, patch: TableCellEditPatch) => {
       if (!activeDocId) return;
@@ -1357,16 +1522,9 @@ export default function App() {
     activeDistrictContext,
     entitySignature,
   ]);
-
-  const activeTargetRef = useRef<{ docId: string | null; pageNum: number; fingerprint: string | null }>({
-    docId: null,
-    pageNum: 1,
-    fingerprint: null,
-  });
   const activePageFingerprint = activePageCache
-    ? computeTranslationFingerprint(proseTextOut, activePageCache.fields, activeProvider.id)
+    ? computeTranslationFingerprint(proseTextOut, activePageCache.fields, activeProviderKey)
     : null;
-  activeTargetRef.current = { docId: activeDocId, pageNum: activePageNum, fingerprint: activePageFingerprint };
 
   const translationControllerRef = useRef<TranslationController | null>(null);
   const tableTranslationControllerRef = useRef<TableTranslationController | null>(null);
@@ -1382,34 +1540,37 @@ export default function App() {
       onCancelLoading: () => {
         setTranslationStatus((prev) => (prev.loading ? { ...prev, loading: false } : prev));
       },
-      onResult: (res) => {
-        const { docId, pageNum, fingerprint } = activeTargetRef.current;
-        if (docId && fingerprint) {
-          updateDoc(docId, (d) => {
-            const pg = d.pages[pageNum];
+      onResult: (res, target) => {
+        const parsed = parsePageKey(target.pageKey);
+        if (parsed && target.fingerprint) {
+          const targetFingerprint = target.fingerprint;
+          updateDoc(parsed.docId, (d) => {
+            const pg = d.pages[parsed.pageNum];
             if (!pg) return d;
             return {
               ...d,
               pages: {
                 ...d.pages,
-                [pageNum]: {
+                [parsed.pageNum]: {
                   ...pg,
                   translatedText: res.text,
                   translationProviderId: res.providerId,
                   translationUsedFallback: res.usedFallback,
                   translationError: res.error,
-                  translationFingerprint: fingerprint,
+                  translationFingerprint: targetFingerprint,
                 },
               },
             };
           });
         }
-        setTranslationStatus({
-          providerId: res.providerId,
-          usedFallback: res.usedFallback,
-          error: res.error,
-          loading: false,
-        });
+        if (target.pageKey === activePageKeyRef.current) {
+          setTranslationStatus({
+            providerId: res.providerId,
+            usedFallback: res.usedFallback,
+            error: res.error,
+            loading: false,
+          });
+        }
       },
     });
     translationControllerRef.current = controller;
@@ -1427,8 +1588,9 @@ export default function App() {
         return mod.translateTables(tables, provider, opts);
       },
       onResult: (res, meta) => {
-        const { docId, pageNum } = activeTargetRef.current;
-        if (!docId || meta.pageKey !== `${docId}:${pageNum}`) return;
+        const parsed = parsePageKey(meta.pageKey);
+        if (!parsed) return;
+        const { docId, pageNum } = parsed;
         const mergeProvenance = res.usedFallback
           ? { ...meta.provenanceContext, providerKey: OFFLINE_PROVIDER_ID }
           : meta.provenanceContext;
@@ -1491,22 +1653,17 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    if (
-      activePageCache &&
-      activePageFingerprint &&
-      activePageCache.translationFingerprint === activePageFingerprint &&
-      activePageCache.translatedText !== undefined
-    ) {
-      setTranslationStatus({
-        providerId: activePageCache.translationProviderId ?? activeProvider.id,
-        usedFallback: Boolean(activePageCache.translationUsedFallback),
-        error: activePageCache.translationError,
-        loading: false,
-      });
-      return;
-    }
+    const isCacheHit = Boolean(
+      !isScanning &&
+        activePageCache &&
+        activePageFingerprint &&
+        activePageCache.translationFingerprint === activePageFingerprint &&
+        activePageCache.translatedText !== undefined
+    );
     translationControllerRef.current?.sync({
       pageKey: activePageKey,
+      fingerprint: activePageFingerprint,
+      isCached: isCacheHit,
       rawText: proseTextOut,
       tab,
       textViewMode,
@@ -1516,6 +1673,14 @@ export default function App() {
       provider: activeProvider,
       providerKey: activeProviderKey,
     });
+    if (isCacheHit && activePageCache) {
+      setTranslationStatus({
+        providerId: activePageCache.translationProviderId ?? activeProvider.id,
+        usedFallback: Boolean(activePageCache.translationUsedFallback),
+        error: activePageCache.translationError,
+        loading: false,
+      });
+    }
   }, [
     activePageCache,
     activePageFingerprint,
@@ -1538,8 +1703,7 @@ export default function App() {
   const [exportMod, setExportMod] = useState<typeof import("./lib/export") | null>(null);
 
   useEffect(() => {
-    const needsExportMod =
-      tab === "markdown" || tab === "json" || (tab === "text" && isMultiPageDoc);
+    const needsExportMod = tab === "markdown" || tab === "json" || tab === "text";
     if (!needsExportMod || exportMod) return;
     let cancelled = false;
     void import("./lib/export").then((mod) => {
@@ -1548,7 +1712,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [tab, isMultiPageDoc, exportMod]);
+  }, [tab, exportMod]);
 
   const activeExportPages = useMemo(
     () => (activeDoc ? buildDocExportPages(activeDoc) : []),
@@ -1600,7 +1764,11 @@ export default function App() {
       const pageTranslated = pageCache?.translatedText ?? "";
 
       if (targetTab === "text") {
-        return textViewMode === "translated" && pageTranslated ? pageTranslated : pageRawText;
+        if (textViewMode === "translated") {
+          const formatted = mod.formatTranslatedPageText(pageTranslated, pageTables);
+          if (formatted) return formatted;
+        }
+        return pageRawText;
       }
       if (targetTab === "markdown") {
         return mod.buildMarkdown(
@@ -1690,31 +1858,33 @@ export default function App() {
     translationStatus.providerId,
   ]);
 
-  const activeTextContent = useMemo(
-    () =>
-      effectiveScope === "all" && activeDoc && activeExportPages.length > 0
-        ? exportMod
-          ? exportMod.buildMultiPageText(activeExportPages, textViewMode)
-          : ""
-        : textViewMode === "translated" && activeTranslatedText
-          ? activeTranslatedText
-          : rawTextOut,
-    [
-      activeDoc,
-      activeExportPages,
-      activeTranslatedText,
-      effectiveScope,
-      exportMod,
-      rawTextOut,
-      textViewMode,
-    ]
-  );
+  const activeTextContent = useMemo(() => {
+    if (effectiveScope === "all" && activeDoc && activeExportPages.length > 0) {
+      return exportMod ? exportMod.buildMultiPageText(activeExportPages, textViewMode) : "";
+    }
+    if (textViewMode === "translated") {
+      const formatted = exportMod
+        ? exportMod.formatTranslatedPageText(activeTranslatedText, activeTables)
+        : activeTranslatedText;
+      if (formatted) return formatted;
+    }
+    return rawTextOut;
+  }, [
+    activeDoc,
+    activeExportPages,
+    activeTables,
+    activeTranslatedText,
+    effectiveScope,
+    exportMod,
+    rawTextOut,
+    textViewMode,
+  ]);
 
   const activeRawContent = tab === "text" ? activeTextContent : tab === "markdown" ? markdownOut : jsonOut;
 
   const copyRaw = async () => {
     let content = activeRawContent;
-    if (effectiveScope === "all" && activeDoc && hasUnscannedPages) {
+    if (effectiveScope === "all" && activeDoc && needsAllPagesExportPrep(activeDoc, activeProviderKey)) {
       const readyDoc = await ensureAllPagesReadyForExport(activeDoc.id);
       if (!readyDoc) return;
       const mod = exportMod ?? (await import("./lib/export"));
@@ -1733,7 +1903,7 @@ export default function App() {
     let targetDoc = activeDoc;
     let content = activeRawContent;
     const mod = exportMod ?? (await import("./lib/export"));
-    if (effectiveScope === "all" && activeDoc && hasUnscannedPages) {
+    if (effectiveScope === "all" && activeDoc && needsAllPagesExportPrep(activeDoc, activeProviderKey)) {
       const readyDoc = await ensureAllPagesReadyForExport(activeDoc.id);
       if (!readyDoc) return;
       targetDoc = readyDoc;
