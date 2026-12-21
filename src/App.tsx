@@ -88,6 +88,7 @@ interface PageCache {
   editDiffs: FieldEditDiff[];
   blurBoost: boolean;
   suppressRedMarks: boolean;
+  suppressStamps: boolean;
   snappedCount: number;
   avgConfidence: number;
   elapsedMs: number;
@@ -377,6 +378,9 @@ export default function App() {
   const [draftFieldsByType, setDraftFieldsByType] = useState<Partial<Record<DocType, ExtractedField[]>>>({});
   const [blurBoost, setBlurBoost] = useState(false);
   const [notebookMode, setNotebookMode] = useState(false);
+  const [suppressStamps, setSuppressStamps] = useState(true);
+  const suppressStampsRef = useRef(suppressStamps);
+  suppressStampsRef.current = suppressStamps;
   const [copiedCode, setCopiedCode] = useState(false);
   const [isExportingDataset, setIsExportingDataset] = useState(false);
   const [showDatasetExportDialog, setShowDatasetExportDialog] = useState(false);
@@ -861,7 +865,7 @@ export default function App() {
               : `${prefix}Recognizing text…`,
         }));
 
-        const suppressRedMarks = notebook;
+        const stamps = suppressStampsRef.current;
         const docParsersPromise = import("./lib/docParsers");
         const translatorPromise = import("./lib/translator");
         let finishedPage: PageCache | null = null;
@@ -1032,7 +1036,8 @@ export default function App() {
                       fields: parsed.fields,
                       editDiffs: [],
                       blurBoost: boost,
-                      suppressRedMarks,
+                      suppressRedMarks: notebook,
+                      suppressStamps: stamps,
                       snappedCount: parsed.snappedCount,
                       avgConfidence: parsed.avgConfidence,
                       elapsedMs: totalMs,
@@ -1059,7 +1064,12 @@ export default function App() {
                 reject(new Error(msg));
               },
             },
-            { denoise: true, suppressRed: notebook, deskew: shouldDeskew, blurBoost: boost }
+            {
+              denoise: true,
+              suppressStamps: stamps,
+              deskew: shouldDeskew,
+              blurBoost: boost,
+            }
           );
         });
 
@@ -2190,6 +2200,7 @@ export default function App() {
             docType: pg.docType,
             blurBoost: pg.blurBoost,
             suppressRedMarks: pg.suppressRedMarks,
+            suppressStamps: pg.suppressStamps,
             fields: pg.fields,
             lines: pg.lines,
             tables: pg.tables,
@@ -2380,6 +2391,13 @@ export default function App() {
               setNotebookMode(next);
               if (activeDoc) {
                 scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, activeRotation, next);
+              }
+            }}
+            suppressStamps={suppressStamps}
+            onToggleStamps={() => {
+              setSuppressStamps((suppressStampsRef.current = !suppressStamps));
+              if (activeDoc) {
+                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, activeRotation, notebookMode);
               }
             }}
             onRotate={handleRotatePage}
