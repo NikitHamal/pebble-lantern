@@ -130,6 +130,14 @@ describe("Shared field normalization consistency across parsing, line assignment
     expect(explicitBs.badge).toBe("B.S. → A.D.");
   });
 
+  it("derives amountWords with paisa for fractional totalPaid amounts", () => {
+    const res = normalizeFieldValue("totalPaid", "रू. ४,८५०.५०");
+    expect(res.derivedPatches?.amountWords?.english).toBe(
+      "Nepalese Rupees Four Thousand Eight Hundred Fifty and Fifty Paisa Only"
+    );
+    expect(res.derivedPatches?.amountWords?.badge).toBe("Auto-Words");
+  });
+
   it("formats partial Devanagari area units and square-meter inputs cleanly without Devanagari leakage", () => {
     const aana = normalizeFieldValue("area", "४ आना").patch;
     expect(aana.english).toBe("4 Aana (127.20 sq. m (1369.2 sq. ft))");
