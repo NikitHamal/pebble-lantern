@@ -5,6 +5,7 @@
    4. Tax Clearance Certificate (कर चुक्ता प्रमाणपत्र)
 */
 
+import { FRONT_MARKS, marksIn, sideOf } from "./cardSides";
 import type { Box } from "./detect";
 import type { LineResult, TableResult } from "./ocrClient";
 import {
@@ -333,6 +334,11 @@ function matchVal(
   return EMPTY_MATCH;
 }
 
+/** Cards print XXX where there is nothing to state. The reader takes some of the letters for O, C or Y. */
+function plainBlank(value: string): string {
+  return /^(?=.*x)[xocyk]{3,5}$/i.test(value.trim()) ? "XXX" : value;
+}
+
 function firstMatch(...cands: MatchedValue[]): MatchedValue {
   for (const c of cands) {
     if (c.value) return c;
@@ -581,17 +587,24 @@ export function parseDocument(
   if (docType === "citizenship") {
     const sorted = firstCertificate(allLines);
     const joined = sorted.map((l) => l.text).join(" ");
+    // A back read on its own names the officer the same way a front names the holder.
+    const onlyBack = sideOf(sorted) === "back" && marksIn(sorted, FRONT_MARKS).length < 2;
+    const nepaliBack = onlyBack ? sorted : [];
 
     // Locate Nepali front vs English back vs Officer block
     const backIdx = sorted.findIndex((l) => ENGLISH_SIDE_RE.test(l.text));
     const frontLines = repairCardLabels(
       // Abbreviation dots are printed as small rings on newer cards.
-      (backIdx >= 0 ? sorted.slice(0, backIdx) : sorted).map((l) =>
+      (onlyBack ? [] : backIdx >= 0 ? sorted.slice(0, backIdx) : sorted).map((l) =>
         /[°॰]/.test(l.text) ? { ...l, text: l.text.replace(/[°॰]/g, ".") } : l
       )
     );
-    const backLines = backIdx >= 0 ? sorted.slice(backIdx) : [];
-    const officerIdx = sorted.findIndex((l) => /जारी\s*ग[र्र]?ने\s*अधिकार|अधिकारिको|प्रशासकीय\s*अधिकृत/.test(l.text));
+    const backLines = onlyBack ? sorted : backIdx >= 0 ? sorted.slice(backIdx) : [];
+    const issuerIdx = nepaliBack.findIndex((l) => /(?:जारी\s*गर्ने|प्रमाण\S*\s*दिने)\s*अधिकारी/.test(l.text));
+    const officerIdx =
+      issuerIdx >= 0
+        ? issuerIdx
+        : sorted.findIndex((l) => /जारी\s*ग[र्र]?ने\s*अधिकार|अधिकारिको|प्रशासकीय\s*अधिकृत/.test(l.text));
     const officerLines = officerIdx >= 0 ? sorted.slice(Math.max(0, officerIdx - 1)) : [];
 
     // Citizenship No. (Nepali front or English back)
@@ -604,21 +617,23 @@ export function parseDocument(
       : frontLines;
     const noMatch = firstMatch(
       matchVal(holderLines, /ना\.?\s*प्र\.?\s*नं?\.?\s*[:：\-/]?/, undefined, hasDigit),
-      matchVal(backLines, /Citizens?\s*hip\s*Certificate\s*No\.?\s*[:：\-]?/i),
+      matchVal(backLines, /Citizens?\s*hip\s*Certificate\s*No\.?\s*[:：\-]?/i, /\s*S[eo][xc]\b.*$/i),
+      matchVal(nepaliBack, /ना\.?\s*प्र\.?\s*प\.?\s*नं?\.?\s*[:：]?\s*-?/, undefined, hasDigit),
       matchRegexInLines(sorted, joined, /[०-९0-9]{1,3}[-/][०-९0-9]{1,3}[-/][०-९0-9]{2,4}[-/][०-९0-9]{2,6}/),
       matchRegexInLines(holderLines, "", /(?<![०-९0-9/-])[०-९0-9]{2,6}\/[०-९0-9]{2,6}(?![०-९0-9/-])/)
     );
     const rawNo = noMatch.value;
 
     // Holder Full Name (Nepali front + English back exact spelling)
-    const nameNeMatch = matchVal(
+    const nameNeMatch = onlyBack ? matchVal(sorted, /बाहक\S*\s*नाम\s*[:：\-]?/) : matchVal(
       frontLines.filter((l) => !/([बव]ा[बव]ु?को|आमाको|पतिको|पत्नी|अधिकार(?!ी(?!को)))/.test(l.text)),
       /नाम\s*,?\s*थर\s*[:：\-;.]?/,
       /लि[ङ्गङग]+.*$/
     );
-    const nameEnMatch = matchVal(backLines, /Full\s*Name\s*[:：.\-]?/i);
+    const nameEnMatch = matchVal(backLines, /Fu\w{1,2}\s*Name\s*[:：.\-]*/i);
     const rawNameNe = nameNeMatch.value;
-    const rawNameEn = nameEnMatch.value;
+    // The reader sometimes sees the first letter twice. Names do start with two vowels, as in "Aarati".
+    const rawNameEn = nameEnMatch.value.replace(/^([b-df-hj-np-tv-z])\1/i, "$1");
     const nameSourceLine = nameNeMatch.line ?? nameEnMatch.line;
 
     // Sex (Nepali front or English back)
@@ -633,10 +648,18 @@ export function parseDocument(
     const dobCand = matchVal(frontLines, /जन्म\s*मिति\s*[:：\-]?/);
     const dobMatch = firstMatch(
       isDateLike(dobCand.value) ? dobCand : EMPTY_MATCH,
-      matchRegexInLines(sorted, joined, /साल\s*[:：]?\s*[०-९0-9]{4}\s*महिना\s*[:：]?\s*\S+\s*गते\s*[:：]?\s*[०-९0-9]{1,2}/),
-      matchRegexInLines(sorted, joined, /(?:२०|१९|20|19)[०-९0-9]{2}[-/.][०-९0-9]{1,2}[-/.][०-९0-9]{1,2}/)
+      onlyBack ? EMPTY_MATCH : matchRegexInLines(sorted, joined, /साल\s*[:：]?\s*[०-९0-9]{4}\s*महिना\s*[:：]?\s*\S+\s*गते\s*[:：]?\s*[०-९0-9]{1,2}/),
+      onlyBack ? EMPTY_MATCH : matchRegexInLines(sorted, joined, /(?:२०|१९|20|19)[०-९0-9]{2}[-/.][०-९0-9]{1,2}[-/.][०-९0-9]{1,2}/)
     );
-    const rawDob = dobMatch.value;
+    // Older cards print "२०४६ साल ०५ महिना १९ गते", with each word after its number.
+    const oldDob = dobMatch.value.match(/^[^०-९0-9]*([०-९0-9]{4})\s*साल[\s.]*([०-९0-9]{1,2})/u);
+    const oldDay = oldDob && dobMatch.line
+      ? frontLines
+          .filter((l) => Math.abs(centerY(l) - centerY(dobMatch.line!)) < dobMatch.line!.box[3])
+          .map((l) => l.text.match(/महिना[\s.]*([०-९0-9]{1,2})(?![०-९0-9])/)?.[1])
+          .find(Boolean)
+      : null;
+    const rawDob = oldDob ? `साल: ${oldDob[1]} महिना: ${oldDob[2]}${oldDay ? ` गते: ${oldDay}` : ""}` : dobMatch.value;
     const backJoined = backLines.map((l) => l.text).join(" ");
     const backDobMatch = backJoined.match(/Ye\s*ar\s*[:.\-\s]*(\d{4}).*?Month\s*[:.\-\s]*([A-Za-z0-9]+).*?Day\s*[:.\-\s]*(\d{1,2})/i);
     const backDobAd = backDobMatch
@@ -659,6 +682,8 @@ export function parseDocument(
     const MUN_LABEL_EN_RE =
       /(?:Sub-?Metropolitan(?:\s*City)?|Metropolitan(?:\s*City)?|Rural\s*Municipality|Municipality|V\.?D\.?C\.?)\s*[:：\-]?/i;
 
+    const WARD_EN_RE = /\s*W{1,2}a[rn]d\b.*$/i;
+
     const birthDistMatch = firstMatch(
       matchVal(birthLines, /जिल्ला\s*[:：\-]?/, /[बव]डा.*$/),
       matchVal(backBirthLines, /District\s*[:：\-]?/i)
@@ -666,11 +691,11 @@ export function parseDocument(
     const rawBirthDist = birthDistMatch.value;
     const birthMunMatch = firstMatch(
       matchVal(birthLines, MUN_LABEL_NE_RE, /[बव]डा.*$/),
-      matchVal(backBirthLines, MUN_LABEL_EN_RE)
+      matchVal(backBirthLines, MUN_LABEL_EN_RE, WARD_EN_RE)
     );
     const rawBirthMun = birthMunMatch.value;
     const birthWardMatch = firstMatch(
-      matchVal(birthLines, /[बव]?डा\s*नं?\.?\s*[:：\-]?/),
+      matchVal(birthLines, /[बव]?डा\s*(?:नं?)?\.?\s*[:：\-]?/),
       matchVal(backBirthLines, /W{1,2}a[rn]d\s*No\.?\s*[:：\-]?/i)
     );
     const rawBirthWard = birthWardMatch.value;
@@ -683,33 +708,33 @@ export function parseDocument(
     const rawDist = distMatch.value;
     const munMatch = firstMatch(
       matchVal(permLines, MUN_LABEL_NE_RE, /[बव]डा.*$/),
-      matchVal(backPermLines, MUN_LABEL_EN_RE),
+      matchVal(backPermLines, MUN_LABEL_EN_RE, WARD_EN_RE),
       matchVal(frontLines, MUN_LABEL_NE_RE, /[बव]डा.*$/)
     );
     const rawMun = munMatch.value;
     const wardMatch = firstMatch(
-      matchVal(permLines, /[बव]डा\s*नं?\.?\s*[:：\-]?/),
+      matchVal(permLines, /[बव]डा\s*(?:नं?)?\.?\s*[:：\-]?/),
       matchVal(backPermLines, /W{1,2}a[rn]d\s*No\.?\s*[:：\-]?/i),
-      matchVal(frontLines, /[बव]डा\s*नं?\.?\s*[:：\-]?/)
+      matchVal(frontLines, /[बव]डा\s*(?:नं?)?\.?\s*[:：\-]?/)
     );
     const rawWard = wardMatch.value;
 
     // Family section (Father + CC No., Mother, Spouse)
     const fatherIdx = frontLines.findIndex((l) => /[बव]ा[बव][ु्]?को\s*नाम/.test(l.text));
     const fatherMatch = matchVal(frontLines, /[बव]ा[बव][ु्]?को\s*नाम\s*(?:थर)?\s*[:：\-]?/);
-    const rawFather = fatherMatch.value;
+    const rawFather = plainBlank(fatherMatch.value);
     const fatherRowLines = fatherIdx >= 0 ? frontLines.slice(fatherIdx, fatherIdx + 3) : [];
     const fatherNoMatch = matchVal(fatherRowLines, /ना\.?\s*प्र\.?\s*नं?\.?\s*[:：\-]?/);
-    const rawFatherNo = fatherNoMatch.value;
+    const rawFatherNo = plainBlank(fatherNoMatch.value);
     const motherMatch = firstMatch(
       matchVal(frontLines, /आमाको\s*नाम\s*(?:थर)?\s*[:：\-]?/),
       fatherIdx >= 0
         ? matchVal(frontLines.slice(fatherIdx + 2, fatherIdx + 9), /को\s*नाम\s*थर\s*[:：.\-]?/)
         : EMPTY_MATCH
     );
-    const rawMother = motherMatch.value;
-    const spouseMatch = matchVal(frontLines, /(?:पति\s*\/?\s*पत्नीको|पतिको|पत्नीको)\s*नाम\s*(?:थर)?\s*[:：\-]?/);
-    const rawSpouse = spouseMatch.value;
+    const rawMother = plainBlank(motherMatch.value);
+    const spouseMatch = matchVal(onlyBack ? sorted : frontLines, /(?:पति\s*\/?\s*पत्नीको|पतिको|पत्नीको)\s*नाम\s*(?:थर)?\s*[:：\-]?/);
+    const rawSpouse = plainBlank(spouseMatch.value);
 
     const typeFallbackLine = sorted.find((l) => /[बव]ंशज|वशज|तशज/.test(l.text)) ?? null;
     const typeMatch = firstMatch(

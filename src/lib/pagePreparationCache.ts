@@ -1,4 +1,5 @@
 import type { PDFDocumentProxy } from "pdfjs-dist";
+import type { Affine } from "./affine";
 import { LIMITS } from "./limits";
 import type { PageRotation } from "./preprocess";
 
@@ -136,6 +137,8 @@ export interface PreparedCanvasEntry {
   rotation: PageRotation;
   deskewAngle: number;
   deskewed: boolean;
+  /** Steps from canvas pixels to fractions of the page in the file. */
+  toPage: readonly Affine[];
 }
 
 export function preparedCanvasKey(docId: string, pageNum: number): string {

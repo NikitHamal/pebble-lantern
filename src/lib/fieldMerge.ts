@@ -31,6 +31,13 @@ function compareCandidates(
   const bEdited = checkUserEdited(b.field) ? 1 : 0;
   if (aEdited !== bEdited) return bEdited - aEdited;
 
+  // The back prints the holder's name in English. That beats a spelling worked out from the Nepali.
+  if (a.field.key === "fullName") {
+    const aPrinted = a.field.nepali.trim() ? 0 : 1;
+    const bPrinted = b.field.nepali.trim() ? 0 : 1;
+    if (aPrinted !== bPrinted) return bPrinted - aPrinted;
+  }
+
   const aConf = typeof a.field.sourceConfidence === "number" ? a.field.sourceConfidence : -1;
   const bConf = typeof b.field.sourceConfidence === "number" ? b.field.sourceConfidence : -1;
   if (aConf !== bConf) return bConf - aConf;

@@ -124,6 +124,7 @@ describe("PreparedCanvasEntry cache reuse and cleanup", () => {
       rotation: 0,
       deskewAngle: 4.2,
       deskewed: true,
+      toPage: [],
     });
 
     // Matching docId + pageNum + rotation -> cache hit (no PDF decode or deskew needed)
@@ -147,6 +148,7 @@ describe("PreparedCanvasEntry cache reuse and cleanup", () => {
       rotation: 90,
       deskewAngle: 0,
       deskewed: false,
+      toPage: [],
     });
     expect(canvas0.width).toBe(0);
     expect(canvas0.height).toBe(0);
@@ -168,6 +170,7 @@ describe("PreparedCanvasEntry cache reuse and cleanup", () => {
       rotation: 0,
       deskewAngle: 0,
       deskewed: true,
+      toPage: [],
     });
     storePreparedCanvasEntry(cache, "doc-a", 2, {
       canvas: c2,
@@ -178,6 +181,7 @@ describe("PreparedCanvasEntry cache reuse and cleanup", () => {
       rotation: 0,
       deskewAngle: 0,
       deskewed: true,
+      toPage: [],
     });
     storePreparedCanvasEntry(cache, "doc-b", 1, {
       canvas: other,
@@ -188,6 +192,7 @@ describe("PreparedCanvasEntry cache reuse and cleanup", () => {
       rotation: 0,
       deskewAngle: 0,
       deskewed: true,
+      toPage: [],
     });
 
     releasePreparedDocCanvases(cache, "doc-a");

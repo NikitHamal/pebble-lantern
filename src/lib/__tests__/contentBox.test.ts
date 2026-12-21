@@ -61,4 +61,19 @@ describe("findContentBox", () => {
   it("keeps a page whose text is far from the card", () => {
     expect(findContentBox(page((rect) => (card(rect), rect(150, 740, 200, 10))), W, H)).toBeNull();
   });
+
+  it("keeps a card's own border and what is printed against it", () => {
+    const framed = page((rect) => {
+      // A thin frame just inside the edge, with a number touching its left side.
+      rect(6, 6, 528, 3);
+      rect(6, 780, 528, 3);
+      rect(6, 6, 3, 777);
+      rect(531, 6, 3, 777);
+      rect(12, 200, 90, 14);
+      for (let y = 300; y < 600; y += 30) rect(200, y, 200, 10);
+    });
+    const box = findContentBox(framed, W, H, true)!;
+    expect(box[0]).toBeLessThanOrEqual(12);
+    expect(box[0] + box[2]).toBeGreaterThanOrEqual(531);
+  });
 });

@@ -5,6 +5,7 @@
    bordered-table detection & gridline erasure, DB text detection, and
    script-aware CTC recognition without ever blocking the browser UI thread. */
 
+import { chain, undoTurn, type Affine } from "./affine";
 import * as ort from "onnxruntime-web/wasm";
 import manifest from "../../models.lock.json";
 import {
@@ -81,6 +82,8 @@ export type RunOptions = {
   deskew?: boolean;
   autoCrop?: boolean;
   autoOrient?: boolean;
+  /** Off for cards: the edges of a plastic sleeve look like the lines of a table. */
+  tables?: boolean;
   blurBoost?: boolean;
   useLm?: boolean;
 };
@@ -126,6 +129,7 @@ type WorkerOut =
       rgba: ArrayBuffer;
       cropped?: boolean;
       coarseRotation?: PageRotation;
+      toSource: Affine;
     }
   | { type: "line"; jobId: number; line: LineResult }
   | { type: "lines"; jobId: number; lines: LineResult[] }
@@ -1470,6 +1474,7 @@ if (typeof self !== "undefined") {
       let cropped = false;
       let coarseRotation: PageRotation = 0;
       let deskewAngle = 0;
+      let toSource: Affine = [1, 0, 0, 1, 0, 0];
 
       if (effectiveMode !== "line") {
         if (enableAutoCrop) {
@@ -1479,6 +1484,7 @@ if (typeof self !== "undefined") {
             workRgba = croppedPage.rgba;
             workW = croppedPage.width;
             workH = croppedPage.height;
+            toSource = [1, 0, 0, 1, Math.round(cropBox[0]), Math.round(cropBox[1])];
             cropped = true;
           }
         }
@@ -1494,6 +1500,7 @@ if (typeof self !== "undefined") {
           if (latestJobId !== jobId) return;
           if (detectedRot !== 0) {
             const rotated = rotateRgbaOrthogonal(workRgba, workW, workH, detectedRot);
+            toSource = chain(undoTurn(detectedRot, workW, workH, rotated.width, rotated.height), toSource);
             workRgba = rotated.rgba;
             workW = rotated.width;
             workH = rotated.height;
@@ -1505,6 +1512,7 @@ if (typeof self !== "undefined") {
           const skew = estimateRgbaSkew(workRgba, workW, workH, 15);
           if (Math.abs(skew) >= 0.5) {
             const rotated = deskewRgbaForWorker(workRgba, workW, workH, -skew);
+            toSource = chain(undoTurn(-skew, workW, workH, rotated.width, rotated.height), toSource);
             workRgba = rotated.rgba;
             workW = rotated.width;
             workH = rotated.height;
@@ -1523,6 +1531,7 @@ if (typeof self !== "undefined") {
               width: workW,
               height: workH,
               rgba: preparedBuffer,
+              toSource,
               ...(cropped ? { cropped: true } : {}),
               ...(coarseRotation !== 0 ? { coarseRotation } : {}),
             },
@@ -1568,7 +1577,7 @@ if (typeof self !== "undefined") {
       } else {
         // 1. Detect bordered tables and erase their gridlines cleanly before recognition
         const { tables: detectedTables, cleanGray } =
-          effectiveMode === "notebook" ? detectTables(rawGray, workW, workH) : { tables: [], cleanGray: rawGray };
+          effectiveMode === "notebook" && options?.tables !== false ? detectTables(rawGray, workW, workH) : { tables: [], cleanGray: rawGray };
 
         const det = await pendingDetector!;
         if (latestJobId !== jobId) return;

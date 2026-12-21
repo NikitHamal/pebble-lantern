@@ -644,7 +644,7 @@ export interface SnapDistrictOptions {
 
 /** Snap a raw OCR district string against all 77 Districts of Nepal. */
 export function snapDistrict(raw: string, options?: SnapDistrictOptions): SnapResult {
-  const clean = raw.replace(/जिल्ला|[:：,.\s]+/g, " ").trim();
+  const clean = raw.replace(/जिल्ला|[:：,.'"’‘|\s]+/g, " ").trim();
   if (!clean) return { original: raw, nepali: "", english: "", snapped: false };
   const cleanLower = clean.toLowerCase();
 
@@ -708,6 +708,19 @@ export function snapDistrict(raw: string, options?: SnapDistrictOptions): SnapRe
       snapped: clean !== bestSub.ne,
       meta: `${bestSub.province} Province`,
     };
+  }
+
+  // Printed in English, as on the back of a card. Only a single nearest name counts.
+  const latin = cleanLower.replace(/[^a-z]/g, "");
+  if (latin.length >= 6 && /^[\x00-\x7f]+$/.test(clean)) {
+    const near = indexedDistricts
+      .map((d) => ({ entry: d.entry, dist: devaDistance(latin, d.enLower, 2) }))
+      .filter((d) => d.dist <= 2)
+      .sort((x, y) => x.dist - y.dist);
+    if (near.length && near[0].dist !== near[1]?.dist) {
+      const { ne, en, province } = near[0].entry;
+      return { original: raw, nepali: ne, english: en, snapped: true, meta: `${province} Province` };
+    }
   }
 
   // Pass 3: Bounded edit-distance fallback across all 77 pre-normalized districts

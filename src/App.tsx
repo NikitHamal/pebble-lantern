@@ -47,6 +47,8 @@ import {
   storePreparedCanvasEntry,
   type PreparedCanvasEntry,
 } from "./lib/pagePreparationCache";
+import type { Affine } from "./lib/affine";
+import type { DocPart, PageSource } from "./lib/pageRender";
 import { nextPageRotation, rotateCanvas90, type PageRotation } from "./lib/pageRotation";
 import type { PageTranslationCoordinator } from "./lib/translationPipeline";
 import {
@@ -85,6 +87,8 @@ const EXTERNAL_PROVIDER_NAME = "Custom Translation Endpoint";
 interface PageCache {
   imageUrl: string;
   imageSize: { w: number; h: number };
+  /** Steps from image pixels to fractions of the page in the file. */
+  toPage: readonly Affine[];
   rotation: PageRotation;
   deskewAngle: number;
   lines: LineResult[];
@@ -197,6 +201,10 @@ interface PacketDoc {
   id: string;
   name: string;
   file: File;
+  /** Set when this document is one part of its file. Page numbers then count the parts. */
+  parts?: readonly DocPart[];
+  /** Holds one person's cards, and is named after them once they are read. */
+  isPerson?: boolean;
   pageCount: number;
   currentPage: number;
   rotations: Record<number, PageRotation>;
@@ -227,12 +235,43 @@ const EXPORT_SCOPES: ReadonlyArray<readonly [ExportScope, string]> = [
 
 const EMPTY_PAGE_SET: ReadonlySet<number> = new Set();
 
+function createDoc(file: File, overrides: Partial<PacketDoc> = {}): PacketDoc {
+  return {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    name: file.name,
+    file,
+    pageCount: 1,
+    currentPage: 1,
+    rotations: { 1: 0 },
+    pages: {},
+    scanningPage: null,
+    statusText: "",
+    scanError: null,
+    liveLines: [],
+    liveTables: [],
+    liveImageUrl: null,
+    liveImageSize: null,
+    liveDeskewAngle: 0,
+    ...overrides,
+  };
+}
+
 function isSupportedFile(file: File): boolean {
   return (
     file.type.startsWith("image/") ||
     file.type === "application/pdf" ||
     file.name.toLowerCase().endsWith(".pdf")
   );
+}
+
+function docName(doc: PacketDoc): string {
+  if (!doc.isPerson) return doc.name;
+  // The back prints the name in English, so later pages come first.
+  const names = Object.values(doc.pages)
+    .reverse()
+    .flatMap((pg) => pg.fields.filter((f) => f.key === "fullName" && f.english.trim()));
+  const best = names.find((f) => f.userEdited || f.englishUserEdited) ?? names[0];
+  return best ? best.english.trim() + (doc.file.name.match(/\.[^.]+$/)?.[0] ?? "") : doc.name;
 }
 
 function hasUserEdits(doc: PacketDoc): boolean {
@@ -246,7 +285,7 @@ function hasUserEdits(doc: PacketDoc): boolean {
 
 function describeFile(doc: PacketDoc, isPreparing: boolean): FileListItem {
   const scanned = Object.keys(doc.pages).length;
-  const base = { id: doc.id, name: doc.name };
+  const base = { id: doc.id, name: docName(doc) };
   if (doc.scanError) return { ...base, status: "Could not read", failed: true };
   if (doc.scanningPage !== null) {
     return { ...base, status: doc.pageCount > 1 ? `Reading page ${doc.scanningPage}` : "Reading" };
@@ -305,53 +344,8 @@ function hydrateTablesOffline(
 const renderPageCanvasOnly: typeof import("./lib/pageRender").renderPage = async (...args) =>
   (await import("./lib/pageRender")).renderPage(...args);
 
-async function renderPageToCanvas(
-  docId: string,
-  file: File,
-  pdfCache: PdfDocumentCache,
-  pageNumber = 1,
-  rotation: PageRotation = 0
-): Promise<{
-  canvas: HTMLCanvasElement;
-  rgba: ArrayBuffer;
-  url: string;
-  w: number;
-  h: number;
-  pageCount: number;
-  rotation: PageRotation;
-}> {
-  const { canvas: rotatedCanvas, pageCount } = await renderPageCanvasOnly(
-    docId,
-    file,
-    pdfCache,
-    pageNumber,
-    rotation
-  );
-  const rotatedCtx = rotatedCanvas.getContext("2d", { willReadFrequently: true });
-  if (!rotatedCtx) {
-    rotatedCanvas.width = 0;
-    rotatedCanvas.height = 0;
-    throw new Error("Failed to acquire 2D canvas context.");
-  }
-  const url = await canvasToBlobUrl(rotatedCanvas, "image/jpeg", 0.9);
-  try {
-    const imgData = rotatedCtx.getImageData(0, 0, rotatedCanvas.width, rotatedCanvas.height);
-    return {
-      canvas: rotatedCanvas,
-      rgba: imgData.data.buffer,
-      url,
-      w: rotatedCanvas.width,
-      h: rotatedCanvas.height,
-      pageCount,
-      rotation,
-    };
-  } catch (err) {
-    URL.revokeObjectURL(url);
-    rotatedCanvas.width = 0;
-    rotatedCanvas.height = 0;
-    throw err;
-  }
-}
+const renderPageToCanvas: typeof import("./lib/pageRender").renderPageForReading = async (...args) =>
+  (await import("./lib/pageRender")).renderPageForReading(...args);
 
 const TRANSLATOR_ENABLED_STORAGE_KEY = "pebble-lantern:externalTranslatorEnabled";
 const TRANSLATOR_ENDPOINT_STORAGE_KEY = "pebble-lantern:externalTranslatorEndpoint";
@@ -376,7 +370,7 @@ function writeStorageItem(storage: Storage | undefined, key: string, value: stri
 }
 
 export default function App() {
-  const [packet, setPacket] = useState<PacketDoc[]>([]);
+  const [packet, showPacket] = useState<PacketDoc[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [tab, setTab] = useState<OutputTab>("fields");
   const [defaultDocType, setDefaultDocType] = useState<DocType>("citizenship");
@@ -483,8 +477,14 @@ export default function App() {
   const rawCanvasesRef = useRef<Map<string, PreparedCanvasEntry>>(new Map());
   const pdfCacheRef = useRef<PdfDocumentCache>(new PdfDocumentCache());
   const scanTokenRef = useRef(0);
+  const stoppedRef = useRef(new Set<string>());
+  const readQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const packetRef = useRef<PacketDoc[]>(packet);
-  packetRef.current = packet;
+  /** The ref changes at once, so work that spans several pages never sees an old packet. */
+  const setPacket = useCallback((change: (prev: PacketDoc[]) => PacketDoc[]) => {
+    packetRef.current = change(packetRef.current);
+    showPacket(packetRef.current);
+  }, []);
   const activeProviderRef = useRef<TranslationProvider>(activeProvider);
   activeProviderRef.current = activeProvider;
   const translatorModRef = useRef<typeof import("./lib/translator") | null>(null);
@@ -765,7 +765,7 @@ export default function App() {
   const scanPage = useCallback(
     async (
       docId: string,
-      file: File,
+      source: PageSource,
       pageNum: number,
       boost: boolean,
       forcedType?: DocType,
@@ -809,6 +809,7 @@ export default function App() {
         let currentDeskewAngle: number;
         let rgba: ArrayBuffer;
         let shouldDeskew: boolean;
+        let toPage: readonly Affine[];
 
         const cachedEntry = getMatchingPreparedCanvas(rawCanvasesRef.current, docId, pageNum, rotation);
         if (cachedEntry) {
@@ -831,8 +832,9 @@ export default function App() {
           clampedPage = Math.max(1, Math.min(pageNum, pageCount));
           currentDeskewAngle = cachedEntry.deskewAngle;
           shouldDeskew = !cachedEntry.deskewed;
+          toPage = cachedEntry.toPage;
         } else {
-          const rendered = await renderPageToCanvas(docId, file, pdfCacheRef.current, pageNum, rotation);
+          const rendered = await renderPageToCanvas(docId, source, pdfCacheRef.current, pageNum, rotation);
           createdUrl = rendered.url;
           if (isStale()) {
             if (rendered.url.startsWith("blob:")) URL.revokeObjectURL(rendered.url);
@@ -848,6 +850,7 @@ export default function App() {
           currentDeskewAngle = 0;
           rgba = rendered.rgba;
           shouldDeskew = true;
+          toPage = [rendered.toPage];
           storeRawCanvas(docId, clampedPage, {
             canvas: rendered.canvas,
             imageUrl: rendered.url,
@@ -857,6 +860,7 @@ export default function App() {
             rotation: rendered.rotation,
             deskewAngle: 0,
             deskewed: false,
+            toPage,
           });
         }
 
@@ -929,6 +933,7 @@ export default function App() {
                   currentW = prepared.width;
                   currentH = prepared.height;
                   currentDeskewAngle = prepared.deskewAngle;
+                  toPage = [prepared.toSource, ...toPage];
                   storeRawCanvas(docId, clampedPage, {
                     canvas: deskewCanvasEl,
                     imageUrl: deskewedUrl,
@@ -938,6 +943,7 @@ export default function App() {
                     rotation,
                     deskewAngle: prepared.deskewAngle,
                     deskewed: true,
+                    toPage,
                   });
                   updateDoc(docId, (d) => ({
                     ...d,
@@ -1025,6 +1031,7 @@ export default function App() {
                     const pageData: PageCache = {
                       imageUrl: currentUrl,
                       imageSize: { w: currentW, h: currentH },
+                      toPage,
                       rotation,
                       deskewAngle: currentDeskewAngle,
                       lines: finalLines,
@@ -1069,6 +1076,8 @@ export default function App() {
               suppressStamps: stamps,
               deskew: shouldDeskew,
               blurBoost: boost,
+              // A card cut out of its page is already upright and holds no tables.
+              ...(source.parts?.[clampedPage - 1]?.box ? { autoOrient: false, tables: false } : {}),
             }
           );
         });
@@ -1109,6 +1118,7 @@ export default function App() {
 
   const handleCancelBatchScan = useCallback(
     (docId: string) => {
+      stoppedRef.current.add(docId);
       batchCancelRef.current.add(docId);
       batchAbortControllersRef.current.get(docId)?.abort();
       updateDoc(docId, (d) => ({
@@ -1162,7 +1172,7 @@ export default function App() {
           const rot = currentDoc.rotations[pageNum] ?? 0;
           const ok = await scanPage(
             docId,
-            currentDoc.file,
+            currentDoc,
             pageNum,
             blurBoost,
             undefined,
@@ -1368,6 +1378,60 @@ export default function App() {
     [isPreparingExport, scanAllRemainingPages, translateAndCachePage, translateAndCachePageTables]
   );
 
+  /** Gives each person in a file of citizenship cards their own document. */
+  const separatePeople = useCallback(
+    async (docId: string) => {
+      const find = () => packetRef.current.find((d) => d.id === docId);
+      const first = find();
+      if (!first || first.parts || first.pages[first.currentPage]?.docType !== "citizenship") return;
+      // Who a card belongs to can depend on any other page.
+      if (!stoppedRef.current.has(docId)) await scanAllRemainingPages(docId);
+      const doc = find();
+      if (!doc || Object.keys(doc.pages).length < doc.pageCount) return;
+      const { separate } = await import("./lib/splitCards");
+      const parts = separate(doc);
+      if (!parts || !find()) return;
+      const created = parts.map((part) => createDoc(doc.file, part));
+
+      // Edits made while the pages were being read stay in the original, which is not separated again.
+      const keep = hasUserEdits(doc);
+      const original = { parts: Array.from({ length: doc.pageCount }, (_, i) => ({ page: i + 1 })) };
+      setPacket((prev) =>
+        prev.flatMap((d) => (d.id !== docId ? [d] : keep ? [...created, { ...d, ...original }] : created))
+      );
+      if (!keep) {
+        setActiveId((id) => (id === docId ? created[0].id : id));
+        releaseDocCanvases(docId);
+        void pdfCacheRef.current.release(docId);
+      }
+      for (const person of created) {
+        if (!person.pages[1]) await scanPage(person.id, person, 1, blurBoost, undefined, person.rotations[1], notebookMode);
+        await scanAllRemainingPages(person.id);
+      }
+    },
+    [blurBoost, notebookMode, releaseDocCanvases, scanAllRemainingPages, scanPage]
+  );
+
+  const readPage = useCallback(
+    async (
+      doc: PacketDoc,
+      page: number,
+      options: { type?: DocType; rotation?: PageRotation; blurBoost?: boolean; notebookMode?: boolean } = {}
+    ) => {
+      const done = await scanPage(
+        doc.id,
+        doc,
+        page,
+        options.blurBoost ?? blurBoost,
+        options.type,
+        options.rotation ?? doc.rotations[page] ?? 0,
+        options.notebookMode ?? notebookMode
+      );
+      if (done) await separatePeople(doc.id);
+    },
+    [blurBoost, notebookMode, scanPage, separatePeople]
+  );
+
   const handleFilesAdded = useCallback(
     async (fileList: FileList | File[]) => {
       const all = Array.from(fileList);
@@ -1378,33 +1442,23 @@ export default function App() {
       );
       if (!files.length) return;
 
-      const created: PacketDoc[] = files.map((file) => ({
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        name: file.name,
-        file,
-        pageCount: 1,
-        currentPage: 1,
-        rotations: { 1: 0 },
-        pages: {},
-        scanningPage: null,
-        statusText: "",
-        scanError: null,
-        liveLines: [],
-        liveTables: [],
-        liveImageUrl: null,
-        liveImageSize: null,
-        liveDeskewAngle: 0,
-      }));
+      const created = files.map((file) => createDoc(file));
 
       setPacket((prev) => [...created, ...prev]);
       setActiveId(created[0].id);
       setShowScanPane(true);
 
-      for (const doc of created) {
-        await scanPage(doc.id, doc.file, 1, blurBoost, undefined, 0, notebookMode);
-      }
+      // Files opened while others are being read wait for their turn.
+      readQueueRef.current = readQueueRef.current.then(async () => {
+        for (const doc of created) {
+          await readPage(doc, 1).catch(() =>
+            setNotice(`${doc.name} was not read to the end. Close it and open it again.`)
+          );
+        }
+      });
+      await readQueueRef.current;
     },
-    [blurBoost, notebookMode, scanPage]
+    [readPage]
   );
 
   // Instant 0ms switch for already-scanned pages; only scans if not in page cache!
@@ -1417,15 +1471,14 @@ export default function App() {
         scanError: null,
       }));
     } else {
-      const rot = activeDoc.rotations[nextPage] ?? 0;
-      scanPage(activeDoc.id, activeDoc.file, nextPage, blurBoost, undefined, rot, notebookMode);
+      void readPage(activeDoc, nextPage);
     }
   };
 
   const handleRotatePage = () => {
     if (!activeDoc || isScanning) return;
     const nextRot = nextPageRotation(activeRotation);
-    scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activePageCache?.docType, nextRot, notebookMode);
+    void readPage(activeDoc, activeDoc.currentPage, { type: activePageCache?.docType, rotation: nextRot });
   };
 
   const handleSwitchDocType = async (newType: DocType) => {
@@ -1935,10 +1988,10 @@ export default function App() {
             return mod.buildMultiPageText(exportPages, textViewMode);
           }
           if (targetTab === "markdown") {
-            return mod.buildMultiPageMarkdown(doc.name, doc.pageCount, exportPages);
+            return mod.buildMultiPageMarkdown(docName(doc), doc.pageCount, exportPages);
           }
           return mod.buildMultiPageExportJson({
-            file: doc.name,
+            file: docName(doc),
             pageCount: doc.pageCount,
             pages: exportPages,
             translationProvider: activeProviderRef.current.id,
@@ -1970,7 +2023,7 @@ export default function App() {
       }
       if (targetTab === "markdown") {
         return mod.buildMarkdown(
-          doc?.name || "Document",
+          doc ? docName(doc) : "Document",
           doc?.currentPage || 1,
           pageDocType,
           pageFields,
@@ -1980,7 +2033,7 @@ export default function App() {
         );
       }
       return mod.buildExportJson({
-        file: doc?.name || null,
+        file: doc ? docName(doc) : null,
         page: doc?.currentPage || 1,
         pageCount: doc?.pageCount || 1,
         documentType: pageDocType,
@@ -1997,9 +2050,9 @@ export default function App() {
   const markdownOut = useMemo(() => {
     if (tab !== "markdown" || !exportMod) return "";
     return effectiveScope === "all" && activeDoc && activeExportPages.length > 0
-      ? exportMod.buildMultiPageMarkdown(activeDoc.name, activeDoc.pageCount, activeExportPages)
+      ? exportMod.buildMultiPageMarkdown(docName(activeDoc), activeDoc.pageCount, activeExportPages)
       : exportMod.buildMarkdown(
-          activeDoc?.name || "Document",
+          activeDoc ? docName(activeDoc) : "Document",
           activeDoc?.currentPage || 1,
           activeDocType,
           activeFields,
@@ -2024,13 +2077,13 @@ export default function App() {
     if (tab !== "json" || !exportMod) return "";
     return effectiveScope === "all" && activeDoc && activeExportPages.length > 0
       ? exportMod.buildMultiPageExportJson({
-          file: activeDoc.name,
+          file: docName(activeDoc),
           pageCount: activeDoc.pageCount,
           pages: activeExportPages,
           translationProvider: activeProvider.id,
         })
       : exportMod.buildExportJson({
-          file: activeDoc?.name || null,
+          file: activeDoc ? docName(activeDoc) : null,
           page: activeDoc?.currentPage || 1,
           pageCount: activeDoc?.pageCount || 1,
           documentType: activeDocType,
@@ -2119,7 +2172,7 @@ export default function App() {
     const a = document.createElement("a");
     a.href = url;
     a.download = mod.buildExportFilename(
-      targetDoc?.name,
+      targetDoc && docName(targetDoc),
       ext,
       effectiveScope,
       targetDoc?.currentPage || 1
@@ -2189,7 +2242,7 @@ export default function App() {
     const a = document.createElement("a");
     a.href = url;
     a.download = activeDoc
-      ? buildExportFilename(activeDoc.name, "doc", effectiveScope, ready.currentPage)
+      ? buildExportFilename(docName(activeDoc), "doc", effectiveScope, ready.currentPage)
       : `${activeDocType}-translation.doc`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
@@ -2264,7 +2317,7 @@ export default function App() {
             cached !== null && Math.abs(cached.deskewAngle - pg.deskewAngle) < 0.01;
           pageInputs.push({
             docId: doc.id,
-            docName: doc.name,
+            docName: docName(doc),
             pageNumber,
             docType: pg.docType,
             blurBoost: pg.blurBoost,
@@ -2292,7 +2345,7 @@ export default function App() {
               );
               const rendered = await renderPageCanvasOnly(
                 doc.id,
-                doc.file,
+                doc,
                 pdfCacheRef.current,
                 pageNumber,
                 pg.rotation
@@ -2361,7 +2414,7 @@ export default function App() {
   }, [handleFilesAdded]);
 
   const removeDoc = (doc: PacketDoc) => {
-    if (hasUserEdits(doc) && !window.confirm(`Close ${doc.name}? Your edits will be lost.`)) return;
+    if (hasUserEdits(doc) && !window.confirm(`Close ${docName(doc)}? Your edits will be lost.`)) return;
     batchCancelRef.current.add(doc.id);
     batchAbortControllersRef.current.get(doc.id)?.abort();
     batchAbortControllersRef.current.delete(doc.id);
@@ -2396,16 +2449,8 @@ export default function App() {
     options: { blurBoost?: boolean; notebookMode?: boolean } = {}
   ) => {
     if (!activeDoc) return;
-    void scanPage(
-      activeDoc.id,
-      activeDoc.file,
-      activeDoc.currentPage,
-      options.blurBoost ?? blurBoost,
-      // A page that was never read has no type yet; let the reader detect it.
-      activePageCache?.docType,
-      activeRotation,
-      options.notebookMode ?? notebookMode
-    );
+    // A page that was never read has no type yet; let the reader detect it.
+    void readPage(activeDoc, activeDoc.currentPage, { type: activePageCache?.docType, ...options });
   };
 
   const openFilePicker = () => fileInputRef.current?.click();

@@ -757,6 +757,7 @@ describe("buildActiveLearningBundle", () => {
         rotation: 0,
         deskewAngle: 0,
         deskewed: true,
+        toPage: [],
       });
       evictOldestPreparedCanvases(rawCanvases, MAX_CACHED, `packet-15:${p}`);
     }

@@ -1,7 +1,9 @@
 /* Draws one page of a PDF or image onto a canvas for reading and preview. */
 
 import type { PDFPageProxy } from "pdfjs-dist";
+import { canvasToPage, type Affine } from "./affine";
 import { findContentBox } from "./contentBox";
+import { canvasToBlobUrl } from "./blobPreview";
 import type { Box } from "./detect";
 import { boundedSize, LIMITS, validateFile } from "./limits";
 import type { PdfDocumentCache } from "./pagePreparationCache";
@@ -12,13 +14,38 @@ const PAGE_SCALE = 2.2;
 const MAX_CONTENT_SCALE = 5;
 const PROBE_SIDE = 800;
 
+/** One page of a document: a page of its file, or the area of that page holding one card. */
+export interface DocPart {
+  page: number;
+  /** In fractions of the page. */
+  box?: Box;
+  /** The turn that sets the card in this box upright. */
+  turn?: PageRotation;
+}
+
+export interface PageSource {
+  file: File;
+  /** Set when the document is only part of its file. */
+  parts?: readonly DocPart[];
+}
+
 export interface RenderedPage {
   canvas: HTMLCanvasElement;
   w: number;
   h: number;
   pageCount: number;
   rotation: PageRotation;
+  /** From canvas pixels to fractions of the page in the file. */
+  toPage: Affine;
 }
+
+interface Drawn {
+  canvas: HTMLCanvasElement;
+  /** What was drawn, in fractions of the page. */
+  area: Box;
+}
+
+const WHOLE_PAGE: Box = [0, 0, 1, 1];
 
 function createCanvas(width: number, height: number, failure: string) {
   const canvas = document.createElement("canvas");
@@ -34,22 +61,32 @@ function release(canvas: HTMLCanvasElement) {
   canvas.height = 0;
 }
 
-/** Looks for a small document on a shrunken copy of the page. The box is in the page's own pixels. */
-function probeContent(page: HTMLCanvasElement): Box | null {
-  const scale = Math.min(1, PROBE_SIDE / Math.max(page.width, page.height));
-  const { canvas, ctx } = createCanvas(page.width * scale, page.height * scale, "Unable to read this page.");
+/** Looks for a small document in an area of the page, on a shrunken copy. Boxes are fractions of the page. */
+function probeContent(page: HTMLCanvasElement, within: Box): Box {
+  const [ax, ay, aw, ah] = [
+    within[0] * page.width,
+    within[1] * page.height,
+    Math.max(1, within[2] * page.width),
+    Math.max(1, within[3] * page.height),
+  ];
+  const scale = Math.min(1, PROBE_SIDE / Math.max(aw, ah));
+  const { canvas, ctx } = createCanvas(aw * scale, ah * scale, "Unable to read this page.");
   ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(page, 0, 0, canvas.width, canvas.height);
+  ctx.drawImage(page, ax, ay, aw, ah, 0, 0, canvas.width, canvas.height);
   const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height);
   release(canvas);
-  const box = findContentBox(data, width, height);
-  if (!box) return null;
-  const sx = page.width / width;
-  const sy = page.height / height;
-  return [box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy];
+  // An area already cut out for one card is drawn again in any case, so any trimming helps.
+  const box = findContentBox(data, width, height, within !== WHOLE_PAGE);
+  if (!box) return within;
+  return [
+    within[0] + (box[0] / width) * within[2],
+    within[1] + (box[1] / height) * within[3],
+    (box[2] / width) * within[2],
+    (box[3] / height) * within[3],
+  ];
 }
 
-async function renderPdfPage(page: PDFPageProxy): Promise<HTMLCanvasElement> {
+async function renderPdfPage(page: PDFPageProxy, within: Box): Promise<Drawn> {
   const failure = "Unable to render this PDF page.";
   const base = page.getViewport({ scale: 1 });
   const desired = boundedSize(base.width * PAGE_SCALE, base.height * PAGE_SCALE);
@@ -62,9 +99,9 @@ async function renderPdfPage(page: PDFPageProxy): Promise<HTMLCanvasElement> {
   );
   await page.render({ canvasContext: whole.ctx, viewport }).promise;
 
-  const box = probeContent(whole.canvas);
-  if (!box) return whole.canvas;
-  const [x, y, w, h] = box.map((v) => v / scale);
+  const area = probeContent(whole.canvas, within);
+  if (area === WHOLE_PAGE) return { canvas: whole.canvas, area };
+  const [x, y, w, h] = [area[0] * base.width, area[1] * base.height, area[2] * base.width, area[3] * base.height];
   const size = boundedSize(w * MAX_CONTENT_SCALE, h * MAX_CONTENT_SCALE);
   const zoom = Math.min(size.width / w, size.height / h);
   release(whole.canvas);
@@ -73,10 +110,10 @@ async function renderPdfPage(page: PDFPageProxy): Promise<HTMLCanvasElement> {
     canvasContext: part.ctx,
     viewport: page.getViewport({ scale: zoom, offsetX: -x * zoom, offsetY: -y * zoom }),
   }).promise;
-  return part.canvas;
+  return { canvas: part.canvas, area };
 }
 
-async function renderImage(file: File): Promise<HTMLCanvasElement> {
+async function renderImage(file: File, within: Box): Promise<Drawn> {
   const failure = "Unable to render this image.";
   const bmp = await createImageBitmap(file).catch(() => {
     throw new Error("This image could not be opened. Save it as JPG or PNG and open it again.");
@@ -89,16 +126,14 @@ async function renderImage(file: File): Promise<HTMLCanvasElement> {
     const whole = createCanvas(target.width, target.height, failure);
     whole.ctx.drawImage(bmp, 0, 0, whole.canvas.width, whole.canvas.height);
 
-    const box = probeContent(whole.canvas);
-    if (!box) return whole.canvas;
-    const sx = bmp.width / whole.canvas.width;
-    const sy = bmp.height / whole.canvas.height;
-    const [x, y, w, h] = [box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy];
+    const area = probeContent(whole.canvas, within);
+    if (area === WHOLE_PAGE) return { canvas: whole.canvas, area };
+    const [x, y, w, h] = [area[0] * bmp.width, area[1] * bmp.height, area[2] * bmp.width, area[3] * bmp.height];
     const size = boundedSize(w, h);
     release(whole.canvas);
     const part = createCanvas(size.width, size.height, failure);
     part.ctx.drawImage(bmp, x, y, w, h, 0, 0, part.canvas.width, part.canvas.height);
-    return part.canvas;
+    return { canvas: part.canvas, area };
   } finally {
     bmp.close();
   }
@@ -106,14 +141,16 @@ async function renderImage(file: File): Promise<HTMLCanvasElement> {
 
 export async function renderPage(
   docId: string,
-  file: File,
+  { file, parts }: PageSource,
   pdfCache: PdfDocumentCache,
   pageNumber = 1,
   rotation: PageRotation = 0
 ): Promise<RenderedPage> {
   validateFile(file);
 
-  let source: HTMLCanvasElement;
+  const part = parts?.[Math.max(1, Math.min(pageNumber, parts.length)) - 1];
+  const within = part?.box ?? WHOLE_PAGE;
+  let drawn: Drawn;
   let pageCount = 1;
   if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
     const pdf = await pdfCache.getDocument(docId, file);
@@ -121,17 +158,76 @@ export async function renderPage(
     if (pageCount > LIMITS.pages) {
       throw new Error(`This PDF exceeds ${LIMITS.pages} pages. Split it into smaller documents.`);
     }
-    const page = await pdf.getPage(Math.max(1, Math.min(pageNumber, pageCount)));
+    const page = await pdf.getPage(Math.max(1, Math.min(part?.page ?? pageNumber, pageCount)));
     try {
-      source = await renderPdfPage(page);
+      drawn = await renderPdfPage(page, within);
     } finally {
       page.cleanup();
     }
   } else {
-    source = await renderImage(file);
+    drawn = await renderImage(file, within);
   }
 
-  const canvas = rotateCanvas90(source, rotation);
-  if (canvas !== source) release(source);
-  return { canvas, w: canvas.width, h: canvas.height, pageCount, rotation };
+  const canvas = rotateCanvas90(drawn.canvas, rotation);
+  if (canvas !== drawn.canvas) release(drawn.canvas);
+  const { width: w, height: h } = canvas;
+  return {
+    canvas,
+    w,
+    h,
+    pageCount: parts?.length ?? pageCount,
+    rotation,
+    toPage: canvasToPage(drawn.area, rotation, w, h),
+  };
+}
+
+/** Also gives the pixels to read and a preview address. */
+export async function renderPageForReading(
+  docId: string,
+  source: PageSource,
+  pdfCache: PdfDocumentCache,
+  pageNumber = 1,
+  rotation: PageRotation = 0
+): Promise<{
+  canvas: HTMLCanvasElement;
+  rgba: ArrayBuffer;
+  url: string;
+  w: number;
+  h: number;
+  pageCount: number;
+  rotation: PageRotation;
+  toPage: Affine;
+}> {
+  const { canvas: rotatedCanvas, pageCount, toPage } = await renderPage(
+    docId,
+    source,
+    pdfCache,
+    pageNumber,
+    rotation
+  );
+  const rotatedCtx = rotatedCanvas.getContext("2d", { willReadFrequently: true });
+  if (!rotatedCtx) {
+    rotatedCanvas.width = 0;
+    rotatedCanvas.height = 0;
+    throw new Error("Failed to acquire 2D canvas context.");
+  }
+  const url = await canvasToBlobUrl(rotatedCanvas, "image/jpeg", 0.9);
+  try {
+    const imgData = rotatedCtx.getImageData(0, 0, rotatedCanvas.width, rotatedCanvas.height);
+    return {
+      canvas: rotatedCanvas,
+      rgba: imgData.data.buffer,
+      url,
+      w: rotatedCanvas.width,
+      h: rotatedCanvas.height,
+      pageCount,
+      rotation,
+      toPage,
+    };
+  } catch (err) {
+    URL.revokeObjectURL(url);
+    rotatedCanvas.width = 0;
+    rotatedCanvas.height = 0;
+    throw err;
+  }
 }

@@ -1,3 +1,4 @@
+import type { Affine } from "./affine";
 import type { LayoutMode, LineResult, RunOptions, TableCellResult, TableResult } from "./ocr.worker";
 import type { PageRotation } from "./pageRotation";
 
@@ -10,6 +11,8 @@ export interface PreparedPageResult {
   rgba: ArrayBuffer;
   cropped?: boolean;
   coarseRotation?: PageRotation;
+  /** From this image's pixels to those of the image that was sent. */
+  toSource: Affine;
 }
 
 export interface RunCallbacks {
@@ -68,6 +71,7 @@ export class OcrClient {
             width: msg.width,
             height: msg.height,
             rgba: msg.rgba,
+            toSource: msg.toSource,
             ...(msg.cropped !== undefined ? { cropped: Boolean(msg.cropped) } : {}),
             ...(msg.coarseRotation !== undefined ? { coarseRotation: msg.coarseRotation } : {}),
           });
@@ -134,7 +138,7 @@ export class OcrClient {
     const w = this.ensureWorker();
     const jobId = ++this.jobCounter;
     this.activeJobId = jobId;
-    this.activeCallbacks = callbacks;
+    this.replaceCallbacks(callbacks);
 
     w.postMessage(
       {
@@ -158,7 +162,14 @@ export class OcrClient {
       this.worker.postMessage({ type: "cancel", jobId: this.activeJobId });
     }
     this.activeJobId = ++this.jobCounter;
-    this.activeCallbacks = null;
+    this.replaceCallbacks(null);
+  }
+
+  /** Ends the job in progress, so that whoever is waiting for it can carry on. */
+  private replaceCallbacks(next: RunCallbacks | null) {
+    const previous = this.activeCallbacks;
+    this.activeCallbacks = next;
+    previous?.onError("Reading was stopped.");
   }
 }
 

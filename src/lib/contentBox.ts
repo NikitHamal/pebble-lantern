@@ -17,8 +17,15 @@ interface Blob {
 
 /** Finds a small document (such as a card) on a mostly blank page and returns its box with a margin,
  *  or null when the page should be used whole. Only dust, faint smudges and the thin dark lines
- *  scanners leave along the page edge are ever left out; any other mark widens the box. */
-export function findContentBox(rgba: Uint8ClampedArray, w: number, h: number): Box | null {
+ *  scanners leave along the page edge are ever left out; any other mark widens the box.
+ *  With `isCard` the image is an area holding one card. Its border can run along the edge, so only
+ *  dust is left out, and the box may be as large as the area. */
+export function findContentBox(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  isCard = false
+): Box | null {
   const long = Math.max(w, h);
   const tile = Math.max(2, Math.round(long / TILES_ALONG_PAGE));
   const tw = Math.ceil(w / tile);
@@ -86,6 +93,7 @@ export function findContentBox(rgba: Uint8ClampedArray, w: number, h: number): B
   const kept = blobs.filter((b) => {
     if (!b.strong) return false;
     if (b.x1 - b.x0 <= dust && b.y1 - b.y0 <= dust) return false;
+    if (isCard) return true;
     // Long and thin along a border: the shadow of the scanner lid or the sheet's edge.
     const besideEdge = b.x1 <= edge || b.x0 >= tw - edge || b.y1 <= edge || b.y0 >= th - edge;
     const spansSide = b.x1 - b.x0 > 0.3 * tw || b.y1 - b.y0 > 0.3 * th;
@@ -100,7 +108,8 @@ export function findContentBox(rgba: Uint8ClampedArray, w: number, h: number): B
   const y0 = Math.max(0, Math.min(...kept.map((b) => b.y0)) * tile - margin);
   const x1 = Math.min(w, Math.max(...kept.map((b) => b.x1)) * tile + margin);
   const y1 = Math.min(h, Math.max(...kept.map((b) => b.y1)) * tile + margin);
-  if (x1 - x0 > MAX_CONTENT_SIDE * w || y1 - y0 > MAX_CONTENT_SIDE * h) return null;
+  const maxSide = isCard ? 1 : MAX_CONTENT_SIDE;
+  if (x1 - x0 > maxSide * w || y1 - y0 > maxSide * h) return null;
   if (x1 - x0 < 0.12 * w || y1 - y0 < 0.06 * h) return null;
   return [x0, y0, x1 - x0, y1 - y0];
 }

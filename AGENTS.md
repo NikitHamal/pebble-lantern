@@ -15,7 +15,7 @@ Browser app that reads scanned Nepali documents and produces an English translat
 - `src/components/ui.tsx`: Button, IconButton, Segmented, Checkbox, Dialog. Use these before writing a new control.
 - `src/components/`: `FileList` (open files), `ScanCanvas` (scan and text outlines), `OutputTabs`, `FieldEditor`, `TablePreview`, `CertificatePreview` (the English document), two dialogs.
 - `src/index.css`: colour and type tokens, the `.workspace` grid, print rules.
-- `src/lib/`: OCR, parsing, translation and export logic. No UI here. `pageRender` draws and enlarges a page, `docParsers` and `cardLabels` fill fields, `nepaliLegalGlossary` holds phrases used anywhere, `tableTerms` holds words translated only as whole table cells.
+- `src/lib/`: OCR, parsing, translation and export logic. No UI here. `pageRender` draws and enlarges a page, `splitCards` gives each person in a file of cards their own document (`cardSides` tells front from back), `docParsers` and `cardLabels` fill fields, `nepaliLegalGlossary` holds phrases used anywhere, `tableTerms` holds words translated only as whole table cells.
 
 ## Interface rules
 
@@ -31,4 +31,5 @@ Browser app that reads scanned Nepali documents and produces an English translat
 - `CertificatePreview.tsx` holds both the on-screen document and the Word HTML. Change them together.
 - Printing uses the page itself. Every scrolling ancestor of the document needs `print-flow`, or print stops after one page.
 - `\b` and `\D` misbehave next to Devanagari: use `(?![\u0900-\u0963])` and `[^०-९0-9]`.
+- A document can be part of a file (`parts` in `App.tsx`): page numbers count its parts, so render through `renderPage` with the whole document, never `doc.file` alone.
 - Heavy modules load lazily; `bundleBudget.test.ts` caps the entry chunk.
