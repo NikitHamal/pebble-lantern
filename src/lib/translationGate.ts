@@ -1,5 +1,6 @@
 import type { ExtractedField } from "./docMeta";
-import type { LineResult } from "./ocrClient";
+import type { LineResult, TableResult } from "./ocrClient";
+import { ensureTableCells, stripMarkdownTables } from "./table";
 import type {
   ProtectedEntity,
   ProtectedEntityKind,
@@ -94,8 +95,61 @@ export function computeEntitySignature(entities: readonly ProtectedEntity[]): st
   return entities.map((e) => `${e.kind}\0${e.source}\0${e.replacement}`).join("\n");
 }
 
+/**
+ * Extracts canonical prose text for translation and fingerprinting so batch scans,
+ * active page views, and multi-page exports never send raw Markdown pipe tables to prose translation.
+ */
+export function extractCanonicalProseText(page: {
+  proseText?: string;
+  plainText: string;
+  tables: readonly unknown[];
+}): string {
+  const base = page.proseText !== undefined ? page.proseText : page.plainText;
+  return page.tables.length > 0 ? stripMarkdownTables(base) : base;
+}
+
+/**
+ * Computes the in-memory cache fingerprint for a page's prose translation.
+ * Accepts the full `activeProviderKey` (including endpoint/API key for external HTTP providers)
+ * so credential fixes invalidate stale fallback results.
+ */
+export function computeTranslationFingerprint(
+  proseText: string,
+  fields: readonly ExtractedField[],
+  providerKey: string
+): string {
+  const entities = collectEntitiesFromFields(fields)
+    .map((e) => `${e.kind}:${e.source}=>${e.replacement}`)
+    .join("|");
+  return `${providerKey}::${proseText}::${entities}`;
+}
+
+/**
+ * Computes the in-memory cache key for a page's table translations, incorporating
+ * `activeProviderKey` (including external endpoint and API key), district context, and cell state.
+ */
+export function computeTablesTranslationKey(
+  tables: readonly TableResult[],
+  fields: readonly ExtractedField[],
+  providerKey: string
+): string {
+  if (!tables.length) return "";
+  const distField = fields.find((f) => f.key === "district");
+  const district = distField?.english?.trim() || distField?.nepali?.trim() || "";
+  const cellSig = tables
+    .map((t, ti) =>
+      ensureTableCells(t)
+        .map((c) => `${ti}:${c.row}:${c.col}:${c.text}:${c.englishOverridden ? 1 : 0}`)
+        .join("|")
+    )
+    .join("||");
+  return `${providerKey}#${district}#${cellSig}`;
+}
+
 export interface TranslationSyncState {
   pageKey: string | null;
+  fingerprint?: string | null;
+  isCached?: boolean;
   rawText: string;
   tab: OutputTab;
   textViewMode: TextViewMode;
@@ -104,6 +158,11 @@ export interface TranslationSyncState {
   entitySignature: string;
   provider: TranslationProvider;
   providerKey: string;
+}
+
+export interface TranslationResultTarget {
+  pageKey: string | null;
+  fingerprint: string | null;
 }
 
 export interface TranslationControllerOptions {
@@ -116,7 +175,7 @@ export interface TranslationControllerOptions {
   onReset: (providerId: string) => void;
   onLoading: () => void;
   onCancelLoading?: () => void;
-  onResult: (result: TranslationResult) => void;
+  onResult: (result: TranslationResult, target: TranslationResultTarget) => void;
 }
 
 export interface TranslationController {
@@ -165,6 +224,20 @@ export function createTranslationController(options: TranslationControllerOption
 
     const pageChanged = prevPageKey !== undefined && state.pageKey !== prevPageKey;
     prevPageKey = state.pageKey;
+
+    if (state.isCached && !state.isScanning) {
+      const hadPending = timer !== null || activeController !== null;
+      cancelPending();
+      if (hadPending && !pageChanged) {
+        options.onCancelLoading?.();
+      }
+      lastCompletedKey = `${state.pageKey ?? ""}\0${state.rawText}\0${state.entitySignature}\0${state.providerKey}`;
+      prevWasActive = needsTranslatedOutput(state.tab, state.textViewMode);
+      prevRawText = state.rawText;
+      prevEntitySignature = state.entitySignature;
+      prevProviderKey = state.providerKey;
+      return;
+    }
 
     if (pageChanged) {
       cancelPending();
@@ -247,6 +320,10 @@ export function createTranslationController(options: TranslationControllerOption
     activePendingKey = requestKey;
     const controller = new AbortController();
     activeController = controller;
+    const target: TranslationResultTarget = {
+      pageKey: state.pageKey,
+      fingerprint: state.fingerprint ?? null,
+    };
     options.onLoading();
 
     const execute = () => {
@@ -260,7 +337,7 @@ export function createTranslationController(options: TranslationControllerOption
         lastCompletedKey = requestKey;
         activePendingKey = null;
         activeController = null;
-        options.onResult(res);
+        options.onResult(res, target);
       });
     };
 
