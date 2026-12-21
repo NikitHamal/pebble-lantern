@@ -12,16 +12,18 @@ import type {
   ExportPageInput,
   FieldEditDiff,
 } from "./lib/datasetExport";
-import { countDatasetExportItems } from "./lib/datasetCounts";
+import type { DatasetItemCounts } from "./lib/datasetCounts";
 import type { TranslationProvider } from "./lib/translator";
 import {
   collectEntitiesFromFields,
   computeEntitySignature,
   computeTableCellProvenance,
   computeTablesTranslationFingerprint,
+  computeTranslationFingerprint,
   createFrameLineBatcher,
   createTableTranslationController,
   createTranslationController,
+  extractCanonicalProseText,
   isValidHttpUrl,
   mergeTranslatedTables,
   type OutputTab,
@@ -46,15 +48,7 @@ import {
   type PreparedCanvasEntry,
 } from "./lib/pagePreparationCache";
 import { nextPageRotation, rotateCanvas90, type PageRotation } from "./lib/pageRotation";
-import {
-  DEFAULT_TRANSLATION_CONCURRENCY,
-  computeTranslationFingerprint,
-  createBoundedTaskPool,
-  createPageTranslationCoordinator,
-  extractCanonicalProseText,
-  runWithConcurrency,
-  type PageTranslationCoordinator,
-} from "./lib/translationPipeline";
+import type { PageTranslationCoordinator } from "./lib/translationPipeline";
 import {
   ensureTableCells,
   rebuildTableDerived,
@@ -482,9 +476,20 @@ export default function App() {
   const activeProviderKeyRef = useRef<string>(activeProviderKey);
   activeProviderKeyRef.current = activeProviderKey;
   const translationCoordinatorRef = useRef<PageTranslationCoordinator | null>(null);
-  if (!translationCoordinatorRef.current) {
-    translationCoordinatorRef.current = createPageTranslationCoordinator();
-  }
+  const translationCoordinatorPromiseRef = useRef<Promise<PageTranslationCoordinator> | null>(null);
+  const getTranslationCoordinator = useCallback((): Promise<PageTranslationCoordinator> => {
+    if (translationCoordinatorRef.current) {
+      return Promise.resolve(translationCoordinatorRef.current);
+    }
+    if (!translationCoordinatorPromiseRef.current) {
+      translationCoordinatorPromiseRef.current = import("./lib/translationPipeline").then((mod) => {
+        const coord = mod.createPageTranslationCoordinator();
+        translationCoordinatorRef.current = coord;
+        return coord;
+      });
+    }
+    return translationCoordinatorPromiseRef.current;
+  }, []);
   const batchCancelRef = useRef<Set<string>>(new Set());
   const batchAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
   const exportAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
@@ -525,14 +530,13 @@ export default function App() {
     const pdfCache = pdfCacheRef.current;
     const batchControllers = batchAbortControllersRef.current;
     const exportControllers = exportAbortControllersRef.current;
-    const coordinator = translationCoordinatorRef.current;
     return () => {
       ocrClient.cancel();
       for (const ctrl of batchControllers.values()) ctrl.abort();
       batchControllers.clear();
       for (const ctrl of exportControllers.values()) ctrl.abort();
       exportControllers.clear();
-      coordinator?.abortAll();
+      translationCoordinatorRef.current?.abortAll();
       releaseAllPreparedCanvases(canvases);
       void pdfCache.releaseAll();
     };
@@ -625,7 +629,7 @@ export default function App() {
       }
 
       const entities = collectEntitiesFromFields(fields);
-      const coordinator = translationCoordinatorRef.current!;
+      const coordinator = await getTranslationCoordinator();
       const res = await coordinator.translate({
         docId,
         pageNum,
@@ -1110,6 +1114,9 @@ export default function App() {
       batchAbortControllersRef.current.get(docId)?.abort();
       const batchController = new AbortController();
       batchAbortControllersRef.current.set(docId, batchController);
+      const { DEFAULT_TRANSLATION_CONCURRENCY, createBoundedTaskPool } = await import(
+        "./lib/translationPipeline"
+      );
       const translationConcurrency = activeProviderRef.current.isOffline
         ? 1
         : DEFAULT_TRANSLATION_CONCURRENCY;
@@ -1281,6 +1288,9 @@ export default function App() {
 
         const updatedPages: Record<number, PageCache> = {};
         if (tasks.length > 0) {
+          const { DEFAULT_TRANSLATION_CONCURRENCY, runWithConcurrency } = await import(
+            "./lib/translationPipeline"
+          );
           const concurrency = provider.isOffline ? 1 : DEFAULT_TRANSLATION_CONCURRENCY;
           const results = await runWithConcurrency(
             tasks,
@@ -1683,8 +1693,8 @@ export default function App() {
     const controller = createTranslationController({
       translate: async (text, provider, options) => {
         const { docId, pageNum, fingerprint } = activeTargetRef.current;
-        const coordinator = translationCoordinatorRef.current;
-        if (docId && fingerprint && coordinator) {
+        if (docId && fingerprint) {
+          const coordinator = await getTranslationCoordinator();
           return coordinator.translate({
             docId,
             pageNum,
@@ -2099,13 +2109,45 @@ export default function App() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const datasetItemCounts = useMemo(
-    () =>
-      countDatasetExportItems(
-        packet.flatMap((doc) => Object.values(doc.pages))
-      ),
-    [packet]
-  );
+  const [datasetItemCounts, setDatasetItemCounts] = useState<DatasetItemCounts>({
+    verified: 0,
+    hard: 0,
+    verifiedFields: 0,
+    verifiedTableCells: 0,
+    ambiguousEdits: 0,
+    droppedLines: 0,
+    reviewLines: 0,
+  });
+  const datasetCountsModRef = useRef<typeof import("./lib/datasetCounts") | null>(null);
+  useEffect(() => {
+    const pages = packet.flatMap((doc) => Object.values(doc.pages));
+    if (pages.length === 0) {
+      setDatasetItemCounts({
+        verified: 0,
+        hard: 0,
+        verifiedFields: 0,
+        verifiedTableCells: 0,
+        ambiguousEdits: 0,
+        droppedLines: 0,
+        reviewLines: 0,
+      });
+      return;
+    }
+    if (datasetCountsModRef.current) {
+      setDatasetItemCounts(datasetCountsModRef.current.countDatasetExportItems(pages));
+      return;
+    }
+    let cancelled = false;
+    void import("./lib/datasetCounts").then((mod) => {
+      datasetCountsModRef.current = mod;
+      if (!cancelled) {
+        setDatasetItemCounts(mod.countDatasetExportItems(pages));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [packet]);
   const totalExportItems = datasetItemCounts.verified + datasetItemCounts.hard;
 
   const handleExportDataset = async (selection: DatasetExportSelection) => {

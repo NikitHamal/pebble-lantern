@@ -1,9 +1,10 @@
 /* Bounded concurrent translation pipeline, canonical prose fingerprinting, and in-flight deduplication.
    - Kept free of static imports from `./translator` so the entry bundle stays within budget. */
 
-import type { ExtractedField } from "./docMeta";
-import { stripMarkdownTables } from "./table";
-import { collectEntitiesFromFields } from "./translationGate";
+import {
+  computeTranslationFingerprint,
+  extractCanonicalProseText,
+} from "./translationGate";
 import type {
   ProtectedEntity,
   TranslationOptions,
@@ -19,29 +20,7 @@ export interface CanonicalProsePageInput {
   tables: readonly unknown[];
 }
 
-/**
- * Extracts the canonical prose text for a page by stripping GitHub-Flavored Markdown tables
- * whenever `tables.length > 0`, matching the active page view (`proseTextOut`).
- */
-export function extractCanonicalProseText(page: CanonicalProsePageInput): string {
-  const raw = page.proseText !== undefined ? page.proseText : page.plainText;
-  return page.tables.length > 0 ? stripMarkdownTables(raw) : raw;
-}
-
-/**
- * Computes a deterministic cache key for a page's prose translation using its canonical
- * prose text, locked field entities, and active translation provider key.
- */
-export function computeTranslationFingerprint(
-  canonicalProseText: string,
-  fields: readonly ExtractedField[],
-  providerKey: string
-): string {
-  const entities = collectEntitiesFromFields(fields)
-    .map((e) => `${e.kind}:${e.source}=>${e.replacement}`)
-    .join("|");
-  return `${providerKey}::${canonicalProseText}::${entities}`;
-}
+export { computeTranslationFingerprint, extractCanonicalProseText };
 
 /**
  * Executes an async worker over `items` with bounded concurrency, stopping new dequeues if
