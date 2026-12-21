@@ -42,5 +42,4 @@ This product includes software and model artifacts developed by third parties:
 
 5. Self-Hosted Web Fonts (SIL Open Font License, Version 1.1 / OFL-1.1)
    - Crimson Pro (`@fontsource/crimson-pro`, SIL OFL-1.1) — see `licenses/OFL-crimson-pro.txt`
-   - Noto Sans Devanagari (`@fontsource/noto-sans-devanagari`, SIL OFL-1.1) — see `licenses/OFL-noto-sans-devanagari.txt`
-   - Poppins (`@fontsource/poppins`, SIL OFL-1.1) — see `licenses/OFL-poppins.txt`
+   - Mukta (`@fontsource/mukta`, SIL OFL-1.1) — see `licenses/OFL-mukta.txt`

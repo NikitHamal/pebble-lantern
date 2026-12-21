@@ -1,9 +1,8 @@
-import React, { useMemo, useState } from "react";
-import { Check, Copy, Download, Printer } from "lucide-react";
+import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { DOC_META, type DocType, type ExtractedField } from "../lib/docMeta";
 import type { TableResult } from "../lib/ocrClient";
 import { ensureTableCells } from "../lib/table";
-import { buildExportFilename, type ExportScope } from "../lib/export";
+import type { ExportScope } from "../lib/export";
 import {
   mergePageFields,
   resolveDocumentType,
@@ -19,12 +18,7 @@ interface CertificatePreviewProps {
   tables?: TableResult[];
   pages?: CertificatePageInput[];
   pageCount?: number;
-  currentPage?: number;
-  docName?: string;
   exportScope?: ExportScope;
-  hasUnscannedPages?: boolean;
-  isPreparingExport?: boolean;
-  onPrepareAllPages?: () => Promise<CertificatePageInput[] | null>;
 }
 
 export function escapeHtml(value: string): string {
@@ -456,6 +450,27 @@ export function buildCertificatePlainText(
     .join("\n\n");
 }
 
+const SHEET_WIDTH = 680;
+const SHEET_GUTTER = 32;
+
+/** Scales the fixed-width sheet down to the pane so the whole line is visible, like a PDF viewer. */
+function useFitZoom() {
+  const ref = useRef<HTMLDivElement>(null);
+  const [zoom, setZoom] = useState(1);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const fit = () => {
+      if (el.clientWidth > 0) setZoom(Math.min(1, (el.clientWidth - SHEET_GUTTER) / SHEET_WIDTH));
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  return { ref, zoom };
+}
+
 interface CertificateScheduleTablesProps {
   docType: DocType;
   tables: readonly TableResult[];
@@ -493,7 +508,7 @@ const CertificateScheduleTables: React.FC<CertificateScheduleTablesProps> = ({
                     .sort((a, b) => a.col - b.col);
                   if (!rowCells.length) return null;
                   return (
-                    <tr key={r} className={isHeader ? "bg-[#F3EFE8] font-bold" : undefined}>
+                    <tr key={r} className={isHeader ? "bg-[#f3f3f3] font-bold" : undefined}>
                       {rowCells.map((cell) => {
                         const Tag = isHeader ? "th" : "td";
                         return (
@@ -527,15 +542,9 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
   tables = [],
   pages,
   pageCount = 1,
-  currentPage = 1,
-  docName,
   exportScope = "all",
-  hasUnscannedPages = false,
-  isPreparingExport = false,
-  onPrepareAllPages,
 }) => {
-  const [copied, setCopied] = useState(false);
-
+  const { ref: paneRef, zoom } = useFitZoom();
   const sortedPages = useMemo(
     () => (pages ? [...pages].sort((a, b) => a.page - b.page) : []),
     [pages]
@@ -580,115 +589,11 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
     .filter(Boolean)
     .join(", ");
 
-  const resolvePagesForExport = async (): Promise<CertificatePageInput[] | null> => {
-    if (isAllPagesActive && hasUnscannedPages && onPrepareAllPages) {
-      return await onPrepareAllPages();
-    }
-    return sortedPages;
-  };
-
-  const handleCopy = async () => {
-    const readyPages = await resolvePagesForExport();
-    if (readyPages === null) return;
-    const text = buildCertificatePlainText(
-      docType,
-      fields,
-      readyPages.length > 0 ? readyPages : undefined,
-      isAllPagesActive ? "all" : "current",
-      tables,
-      currentPage
-    );
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1400);
-    } catch {
-      // Clipboard write may be blocked if user gesture expired after a long batch scan.
-    }
-  };
-
-  const handleDownloadDoc = async () => {
-    const readyPages = await resolvePagesForExport();
-    if (readyPages === null) return;
-    const html = buildMultiPageCertificateDocHtml(
-      readyPages,
-      docType,
-      fields,
-      isAllPagesActive ? "all" : "current",
-      tables,
-      currentPage
-    );
-
-    const blob = new Blob([html], { type: "application/msword" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = docName
-      ? buildExportFilename(docName, "doc", isAllPagesActive ? "all" : "current", currentPage)
-      : `${resolvedDocType}-translation.doc`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
-
-  const handlePrint = async () => {
-    const readyPages = await resolvePagesForExport();
-    if (readyPages === null) return;
-    if (isAllPagesActive && hasUnscannedPages) {
-      await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
-    }
-    window.print();
-  };
-
   return (
-    <div className="flex flex-col h-full overflow-hidden">
-      <div className="no-print px-3 py-2 bg-[#EBE5DC] border-b border-[#DFD8CC] flex flex-wrap items-center justify-between gap-1.5">
-        <div className="text-[11px] font-medium text-[#4E5563]">
-          {isMultiPageCitizenship && (
-            <span>Merged from {sortedPages.length} pages</span>
-          )}
-          {isMultiPageGeneric && (
-            <span>Showing {sortedPages.length} of {pageCount} pages</span>
-          )}
-          {isAllPagesActive && hasUnscannedPages && (
-            <span className={isMultiPageCitizenship || isMultiPageGeneric ? "ml-2 text-[#7A2311]" : "text-[#7A2311]"}>
-              Export scans remaining pages
-            </span>
-          )}
-        </div>
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            disabled={isPreparingExport}
-            onClick={handleCopy}
-            className="m3-flat inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-xs font-medium text-[#1B365D] hover:bg-white disabled:opacity-45 cursor-pointer"
-          >
-            {copied ? <Check className="w-3.5 h-3.5 text-[#146C43]" /> : <Copy className="w-3.5 h-3.5" />}
-            <span>{copied ? "Copied" : "Copy"}</span>
-          </button>
-          <button
-            type="button"
-            disabled={isPreparingExport}
-            onClick={handleDownloadDoc}
-            className="m3-flat inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[#DCE5F2] text-xs font-semibold text-[#1B365D] hover:bg-[#CBD8EC] disabled:opacity-45 cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Word .doc</span>
-          </button>
-          <button
-            type="button"
-            disabled={isPreparingExport}
-            onClick={handlePrint}
-            className="m3-flat inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[#1B365D] text-xs font-semibold text-white hover:bg-[#142847] disabled:opacity-45 cursor-pointer"
-          >
-            <Printer className="w-3.5 h-3.5" />
-            <span>Print / PDF</span>
-          </button>
-        </div>
-      </div>
-
-      <div className="flex-1 overflow-y-auto p-3 sm:p-4 bg-[#FAF8F5]">
+    <div ref={paneRef} className="print-flow min-h-full bg-desk p-4">
+      <div className="print-flow" style={{ zoom }}>
         {resolvedDocType === "citizenship" ? (
-          <div className="print-only-sheet font-cert mx-auto max-w-[680px] bg-white border border-[#DFD8CC] p-6 sm:p-8 text-[#000] text-[13px] leading-[1.48]">
+          <div className="print-only-sheet font-cert mx-auto w-[680px] bg-white p-6 sm:p-8 text-[#000] text-[13px] leading-[1.48]">
             {/* Official Header with Circular Coat of Arms Seal */}
             <div className="flex items-center justify-between mb-4">
               <div className="w-[72px] h-[72px] rounded-full border border-black flex items-center justify-center text-center text-[10px] leading-tight shrink-0">
@@ -882,17 +787,17 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
             <CertificateScheduleTables docType={resolvedDocType} tables={nonEmptyTables} compact />
           </div>
         ) : isMultiPageGeneric ? (
-          <div className="space-y-4">
+          <div className="print-flow space-y-4">
             {sortedPages.map((pg, idx) => {
               const pageMeta = DOC_META[pg.docType];
               return (
                 <div
                   key={pg.page}
-                  className={`print-only-sheet font-cert mx-auto max-w-[680px] bg-white border border-[#DFD8CC] p-6 text-[#000] text-[13px] ${
+                  className={`print-only-sheet font-cert mx-auto w-[680px] bg-white p-6 text-[#000] text-[13px] ${
                     idx > 0 ? "print-page-break" : ""
                   }`}
                 >
-                  <div className="text-right text-[11px] font-semibold text-[#4E5563] mb-2">
+                  <div className="text-right text-[11px] mb-2">
                     Page {pg.page} of {sortedPages.length}
                   </div>
                   <div className="text-center border-b-2 border-black pb-3 mb-4">
@@ -923,7 +828,7 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
             })}
           </div>
         ) : (
-          <div className="print-only-sheet font-cert mx-auto max-w-[680px] bg-white border border-[#DFD8CC] p-6 text-[#000] text-[13px]">
+          <div className="print-only-sheet font-cert mx-auto w-[680px] bg-white p-6 text-[#000] text-[13px]">
             <div className="text-center border-b-2 border-black pb-3 mb-4">
               <div className="font-bold text-[15px]">{meta.headerTop}</div>
               <div className="text-[13px]">{meta.headerSub}</div>

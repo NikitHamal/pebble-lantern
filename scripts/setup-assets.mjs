@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import {
   assertOnnxGraphSignature,
@@ -83,4 +83,13 @@ for (const asset of manifest.assets) {
   } else {
     console.log(`Verified ${asset.name}`);
   }
+}
+
+// The OCR worker loads ONNX Runtime from <base>/ort/, so local dev needs the same files as Pages.
+if (!verifyOnly) {
+  await mkdir(`${target}/ort`, { recursive: true });
+  for (const name of ["ort.wasm.min.js", "ort-wasm-simd-threaded.wasm", "ort-wasm-simd-threaded.mjs"]) {
+    await copyFile(new URL(`../node_modules/onnxruntime-web/dist/${name}`, import.meta.url), `${target}/ort/${name}`);
+  }
+  console.log("Copied ONNX Runtime");
 }

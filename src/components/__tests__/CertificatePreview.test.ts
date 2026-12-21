@@ -419,7 +419,6 @@ describe("CertificatePreview multi-page table rendering", () => {
         tables: pages[0].tables,
         pages,
         pageCount: 2,
-        currentPage: 1,
         exportScope: "all",
       })
     );
@@ -468,7 +467,6 @@ describe("CertificatePreview multi-page table rendering", () => {
         tables: [frontTable],
         pages,
         pageCount: 2,
-        currentPage: 1,
         exportScope: "all",
       })
     );

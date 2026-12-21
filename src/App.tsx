@@ -1,5 +1,5 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Archive, Check, Copy, Download, FileText, Languages, Plus, Trash2 } from "lucide-react";
+import { Printer, Settings, X } from "lucide-react";
 import {
   DOC_META,
   createEmptyFields,
@@ -55,7 +55,10 @@ import {
   resolveColumnHeaderContext,
   updateTableCell,
 } from "./lib/table";
+import { FileList, type FileListItem } from "./components/FileList";
+import { OutputTabs, viewForTab, type WorkspaceView } from "./components/OutputTabs";
 import { ScanCanvas } from "./components/ScanCanvas";
+import { Button, IconButton, Segmented } from "./components/ui";
 import type { TableCellEditPatch } from "./components/TablePreview";
 
 const FieldEditor = React.lazy(() =>
@@ -69,6 +72,10 @@ const TablePreview = React.lazy(() =>
 );
 const DatasetExportDialog = React.lazy(() =>
   import("./components/DatasetExportDialog").then((m) => ({ default: m.DatasetExportDialog }))
+);
+
+const SettingsDialog = React.lazy(() =>
+  import("./components/SettingsDialog").then((m) => ({ default: m.SettingsDialog }))
 );
 
 const OFFLINE_PROVIDER_ID = "offline-glossary";
@@ -196,6 +203,7 @@ interface PacketDoc {
   pages: Record<number, PageCache>;
   scanningPage: number | null;
   statusText: string;
+  scanError: string | null;
   liveLines: LineResult[];
   liveTables: TableResult[];
   liveImageUrl: string | null;
@@ -203,7 +211,64 @@ interface PacketDoc {
   liveDeskewAngle: number;
 }
 
-const DOC_TYPES: DocType[] = ["citizenship", "lalpurja", "tax_receipt", "tax_clearance"];
+type TextFormat = "translated" | "raw" | "markdown" | "json";
+
+const TEXT_FORMATS: ReadonlyArray<readonly [TextFormat, string]> = [
+  ["translated", "English"],
+  ["raw", "Original"],
+  ["markdown", "Markdown"],
+  ["json", "JSON"],
+];
+
+const EXPORT_SCOPES: ReadonlyArray<readonly [ExportScope, string]> = [
+  ["all", "All pages"],
+  ["current", "This page"],
+];
+
+const EMPTY_PAGE_SET: ReadonlySet<number> = new Set();
+
+function isSupportedFile(file: File): boolean {
+  return (
+    file.type.startsWith("image/") ||
+    file.type === "application/pdf" ||
+    file.name.toLowerCase().endsWith(".pdf")
+  );
+}
+
+function hasUserEdits(doc: PacketDoc): boolean {
+  return Object.values(doc.pages).some(
+    (pg) =>
+      pg.editDiffs.length > 0 ||
+      pg.fields.some((f) => f.userEdited || f.englishUserEdited) ||
+      pg.tables.some((t) => t.cells?.some((c) => c.userEdited || c.englishOverridden))
+  );
+}
+
+function describeFile(doc: PacketDoc, isPreparing: boolean): FileListItem {
+  const scanned = Object.keys(doc.pages).length;
+  const base = { id: doc.id, name: doc.name };
+  if (doc.scanError) return { ...base, status: "Could not read", failed: true };
+  if (doc.scanningPage !== null) {
+    return { ...base, status: doc.pageCount > 1 ? `Reading page ${doc.scanningPage}` : "Reading" };
+  }
+  if (isPreparing) return { ...base, status: "Preparing" };
+  if (scanned === 0) return { ...base, status: "Waiting" };
+  if (scanned < doc.pageCount) return { ...base, status: `${scanned} of ${doc.pageCount} pages` };
+  return base;
+}
+
+/** True from the width where the scan and the result fit side by side. */
+function useIsWide(): boolean {
+  const [isWide, setIsWide] = useState(() => window.matchMedia("(width >= 1024px)").matches);
+  useEffect(() => {
+    const query = window.matchMedia("(width >= 1024px)");
+    const update = () => setIsWide(query.matches);
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  return isWide;
+}
 
 function hydrateTablesOffline(
   tables: TableResult[],
@@ -281,7 +346,9 @@ async function renderPageCanvasOnly(
       page?.cleanup();
     }
   } else {
-    const bmp = await createImageBitmap(file);
+    const bmp = await createImageBitmap(file).catch(() => {
+      throw new Error("This image could not be opened. Save it as JPG or PNG and open it again.");
+    });
     try {
       if (bmp.width * bmp.height > LIMITS.sourcePixels) {
         throw new Error("This image exceeds 50 megapixels. Resize it before importing.");
@@ -393,16 +460,22 @@ export default function App() {
   const [suppressStamps, setSuppressStamps] = useState(true);
   const suppressStampsRef = useRef(suppressStamps);
   suppressStampsRef.current = suppressStamps;
-  const [copiedCode, setCopiedCode] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [isExportingDataset, setIsExportingDataset] = useState(false);
   const [showDatasetExportDialog, setShowDatasetExportDialog] = useState(false);
   const [exportFailedPages, setExportFailedPages] = useState<ExportPageFailure[]>([]);
   const [exportScope, setExportScope] = useState<ExportScope>("all");
   const [batchScanningDocId, setBatchScanningDocId] = useState<string | null>(null);
   const [isPreparingExport, setIsPreparingExport] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [showBlankForm, setShowBlankForm] = useState(false);
+  const [showScanPane, setShowScanPane] = useState(true);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [focusedFieldKey, setFocusedFieldKey] = useState<string | null>(null);
+  const isWide = useIsWide();
 
   // Optional external translator configuration (disabled by default -> 100% offline, zero PII leaves browser).
-  const [showTranslatorConfig, setShowTranslatorConfig] = useState(false);
   const [externalEnabled, setExternalEnabled] = useState<boolean>(() =>
     readStorageItem(typeof window !== "undefined" ? window.localStorage : undefined, TRANSLATOR_ENABLED_STORAGE_KEY) ===
     "true"
@@ -780,7 +853,7 @@ export default function App() {
       }
     ): Promise<boolean> => {
       const preserveCurrentPage = Boolean(options?.preserveCurrentPage);
-      const prefix = options?.statusPrefix ? `${options.statusPrefix} · ` : "";
+      const prefix = options?.statusPrefix ? `${options.statusPrefix}: ` : "";
       const myToken = ++scanTokenRef.current;
       const isStale = () =>
         !mountedRef.current ||
@@ -792,7 +865,8 @@ export default function App() {
         currentPage: preserveCurrentPage ? d.currentPage : pageNum,
         scanningPage: pageNum,
         rotations: { ...d.rotations, [pageNum]: rotation },
-        statusText: `${prefix}Preparing page ${pageNum}…`,
+        statusText: `${prefix}Preparing page…`,
+        scanError: null,
         ...(preserveCurrentPage && d.currentPage !== pageNum
           ? {}
           : { liveLines: [], liveTables: [] }),
@@ -871,10 +945,7 @@ export default function App() {
                 liveImageSize: { w: currentW, h: currentH },
                 liveDeskewAngle: currentDeskewAngle,
               }),
-          statusText:
-            Math.abs(currentDeskewAngle) >= 0.5
-              ? `${prefix}Deskewed ${currentDeskewAngle > 0 ? "-" : "+"}${Math.abs(currentDeskewAngle).toFixed(1)}° · Recognizing text…`
-              : `${prefix}Recognizing text…`,
+          statusText: `${prefix}Finding text…`,
         }));
 
         const stamps = suppressStampsRef.current;
@@ -942,15 +1013,6 @@ export default function App() {
                     deskewAngle: prepared.deskewAngle,
                     deskewed: true,
                   });
-                  const prepParts: string[] = [];
-                  if (prepared.cropped) prepParts.push("Cropped sheet");
-                  if (prepared.coarseRotation) prepParts.push(`Rotated ${prepared.coarseRotation}°`);
-                  if (Math.abs(prepared.deskewAngle) >= 0.5) {
-                    prepParts.push(
-                      `Deskewed ${prepared.deskewAngle > 0 ? "-" : "+"}${Math.abs(prepared.deskewAngle).toFixed(1)}°`
-                    );
-                  }
-                  const prepSummary = prepParts.length > 0 ? `${prepParts.join(" · ")} · ` : "";
                   updateDoc(docId, (d) => ({
                     ...d,
                     ...(preserveCurrentPage && d.currentPage !== clampedPage
@@ -960,7 +1022,7 @@ export default function App() {
                           liveImageSize: { w: prepared.width, h: prepared.height },
                           liveDeskewAngle: prepared.deskewAngle,
                         }),
-                    statusText: `${prefix}${prepSummary}Recognizing text…`,
+                    statusText: `${prefix}Finding text…`,
                   }));
                 });
               },
@@ -1061,7 +1123,7 @@ export default function App() {
                       ...d,
                       pages: { ...d.pages, [clampedPage]: pageData },
                       scanningPage: null,
-                      statusText: `${prefix}${finalLines.length} lines${finalTables.length ? ` · ${finalTables.length} ${finalTables.length === 1 ? "table" : "tables"}` : ""} · ${(totalMs / 1000).toFixed(1)}s`,
+                      statusText: "",
                     }));
                     resolve();
                   })
@@ -1110,7 +1172,8 @@ export default function App() {
           ...d,
           scanningPage: null,
           liveImageUrl: d.pages[d.currentPage]?.imageUrl ?? d.liveImageUrl,
-          statusText: msg,
+          statusText: "",
+          scanError: msg,
         }));
         return false;
       }
@@ -1124,7 +1187,7 @@ export default function App() {
       batchAbortControllersRef.current.get(docId)?.abort();
       updateDoc(docId, (d) => ({
         ...d,
-        statusText: "Cancelling after current page…",
+        statusText: "Stopping after this page…",
       }));
     },
     [updateDoc]
@@ -1182,7 +1245,7 @@ export default function App() {
             {
               preserveCurrentPage: true,
               skipTranslation: true,
-              statusPrefix: `Scanning page ${pageNum}/${currentDoc.pageCount}`,
+              statusPrefix: `Page ${pageNum} of ${currentDoc.pageCount}`,
               onPageScanned: (scannedPageNum, pg) => {
                 if (batchController.signal.aborted || batchCancelRef.current.has(docId)) return;
                 const provider = activeProviderRef.current;
@@ -1237,18 +1300,7 @@ export default function App() {
         batchCancelRef.current.delete(docId);
         if (mountedRef.current) {
           setBatchScanningDocId((prev) => (prev === docId ? null : prev));
-          const latest = packetRef.current.find((d) => d.id === docId);
-          if (latest) {
-            const scannedCount = Object.keys(latest.pages).length;
-            updateDoc(docId, (d) => ({
-              ...d,
-              statusText: cancelled
-                ? `Scan cancelled · ${scannedCount}/${d.pageCount} pages scanned`
-                : failed
-                  ? d.statusText
-                  : `All ${d.pageCount} pages scanned`,
-            }));
-          }
+          updateDoc(docId, (d) => ({ ...d, statusText: "" }));
         }
       }
 
@@ -1392,8 +1444,11 @@ export default function App() {
 
   const handleFilesAdded = useCallback(
     async (fileList: FileList | File[]) => {
-      const files = Array.from(fileList).filter(
-        (f) => f.type.startsWith("image/") || f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf")
+      const all = Array.from(fileList);
+      const files = all.filter(isSupportedFile);
+      const rejected = all.filter((f) => !isSupportedFile(f)).map((f) => f.name);
+      setNotice(
+        rejected.length ? `Not opened: ${rejected.join(", ")}. Choose an image or a PDF.` : null
       );
       if (!files.length) return;
 
@@ -1407,6 +1462,7 @@ export default function App() {
         pages: {},
         scanningPage: null,
         statusText: "",
+        scanError: null,
         liveLines: [],
         liveTables: [],
         liveImageUrl: null,
@@ -1416,6 +1472,7 @@ export default function App() {
 
       setPacket((prev) => [...created, ...prev]);
       setActiveId(created[0].id);
+      setShowScanPane(true);
 
       for (const doc of created) {
         await scanPage(doc.id, doc.file, 1, blurBoost, undefined, 0, notebookMode);
@@ -1428,11 +1485,10 @@ export default function App() {
   const handlePageChange = (nextPage: number) => {
     if (!activeDoc) return;
     if (activeDoc.pages[nextPage]) {
-      const cached = activeDoc.pages[nextPage];
       updateDoc(activeDoc.id, (d) => ({
         ...d,
         currentPage: nextPage,
-        statusText: `${cached.lines.length} lines${cached.tables.length ? ` · ${cached.tables.length} ${cached.tables.length === 1 ? "table" : "tables"}` : ""} (cached)`,
+        scanError: null,
       }));
     } else {
       const rot = activeDoc.rotations[nextPage] ?? 0;
@@ -1443,7 +1499,7 @@ export default function App() {
   const handleRotatePage = () => {
     if (!activeDoc || isScanning) return;
     const nextRot = nextPageRotation(activeRotation);
-    scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, nextRot, notebookMode);
+    scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activePageCache?.docType, nextRot, notebookMode);
   };
 
   const handleSwitchDocType = async (newType: DocType) => {
@@ -1909,15 +1965,11 @@ export default function App() {
   const scannedPageCount = activeDocPages ? Object.keys(activeDocPages).length : 0;
   const isMultiPageDoc = (activeDoc?.pageCount ?? 1) > 1;
   const hasUnscannedPages = Boolean(activeDoc && scannedPageCount < activeDoc.pageCount);
-  const hasUntranslatedPages = useMemo(() => {
-    if (!activeDocPages) return false;
-    return Object.values(activeDocPages).some((pg) => {
-      const canonicalProse = extractCanonicalProseText(pg);
-      const fingerprint = computeTranslationFingerprint(canonicalProse, pg.fields, activeProviderKey);
-      return pg.translationFingerprint !== fingerprint || pg.translatedText === undefined;
-    });
-  }, [activeDocPages, activeProviderKey]);
   const effectiveScope: ExportScope = isMultiPageDoc ? exportScope : "current";
+  const scannedPages = useMemo(
+    () => (activeDocPages ? new Set(Object.keys(activeDocPages).map(Number)) : EMPTY_PAGE_SET),
+    [activeDocPages]
+  );
   const isBatchScanningActive = Boolean(activeDoc && batchScanningDocId === activeDoc.id);
 
   const [exportMod, setExportMod] = useState<typeof import("./lib/export") | null>(null);
@@ -2102,6 +2154,17 @@ export default function App() {
 
   const activeRawContent = tab === "text" ? activeTextContent : tab === "markdown" ? markdownOut : jsonOut;
 
+  const writeClipboard = async (content: string) => {
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1400);
+    } catch {
+      // The browser drops clipboard permission when reading the remaining pages outlasts the click.
+      setNotice("The browser blocked copying. Choose Copy again.");
+    }
+  };
+
   const copyRaw = async () => {
     let content = activeRawContent;
     if (effectiveScope === "all" && activeDoc && needsAllPagesExportPrep(activeDoc, activeProviderKey)) {
@@ -2110,13 +2173,7 @@ export default function App() {
       const mod = exportMod ?? (await import("./lib/export"));
       content = computeRawOutput(tab, readyDoc, "all", mod);
     }
-    try {
-      await navigator.clipboard.writeText(content);
-      setCopiedCode(true);
-      setTimeout(() => setCopiedCode(false), 1400);
-    } catch {
-      // Clipboard write may be blocked if user gesture expired after batch scanning.
-    }
+    await writeClipboard(content);
   };
 
   const downloadRaw = async () => {
@@ -2143,6 +2200,86 @@ export default function App() {
     );
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  /** Certificate input for the chosen scope, reading and translating whatever is still missing. */
+  const prepareCertificate = async () => {
+    const mod = await import("./components/CertificatePreview");
+    let doc = activeDoc;
+    let tables = activeTables;
+    if (doc && effectiveScope === "all") {
+      if (needsAllPagesExportPrep(doc, activeProviderKey)) {
+        const readyDoc = await ensureAllPagesReadyForExport(doc.id);
+        if (!readyDoc) return null;
+        doc = readyDoc;
+      }
+    } else if (doc && activePageCache) {
+      const page = await translateAndCachePageTables(
+        doc.id,
+        doc.currentPage,
+        activePageCache,
+        activeProvider,
+        activeProviderKey
+      );
+      doc = { ...doc, pages: { ...doc.pages, [doc.currentPage]: page } };
+    }
+    if (doc) tables = doc.pages[doc.currentPage]?.tables ?? tables;
+    return {
+      mod,
+      tables,
+      pages: doc ? buildDocCertificatePages(doc.pages) : [],
+      currentPage: doc?.currentPage ?? 1,
+    };
+  };
+
+  const copyCertificate = async () => {
+    const ready = await prepareCertificate();
+    if (!ready) return;
+    await writeClipboard(
+      ready.mod.buildCertificatePlainText(
+        activeDocType,
+        activeFields,
+        ready.pages.length > 0 ? ready.pages : undefined,
+        effectiveScope,
+        ready.tables,
+        ready.currentPage
+      )
+    );
+  };
+
+  const downloadWord = async () => {
+    const ready = await prepareCertificate();
+    if (!ready) return;
+    const html = ready.mod.buildMultiPageCertificateDocHtml(
+      ready.pages,
+      activeDocType,
+      activeFields,
+      effectiveScope,
+      ready.tables,
+      ready.currentPage
+    );
+    const { buildExportFilename } = await import("./lib/export");
+    const url = URL.createObjectURL(new Blob([html], { type: "application/msword" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = activeDoc
+      ? buildExportFilename(activeDoc.name, "doc", effectiveScope, ready.currentPage)
+      : `${activeDocType}-translation.doc`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const printCertificate = async () => {
+    const ready = await prepareCertificate();
+    if (!ready) return;
+    setTab("certificate");
+    setShowScanPane(false);
+    // The browser prints what is on screen, so wait for the document view to be painted.
+    for (let frame = 0; frame < 60; frame++) {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      if (frame > 1 && document.querySelector(".print-only-sheet")) break;
+    }
+    window.print();
   };
 
   const [datasetItemCounts, setDatasetItemCounts] = useState<DatasetItemCounts>(
@@ -2266,435 +2403,401 @@ export default function App() {
     }
   };
 
+  const reviewKeys = useMemo(() => {
+    const uncertain = new Set(activeLines.filter((l) => l.review).map((l) => l.box.join()));
+    return new Set(
+      activeFields
+        .filter((f) => f.sourceBox && !f.userEdited && uncertain.has(f.sourceBox.join()))
+        .map((f) => f.key)
+    );
+  }, [activeFields, activeLines]);
+  const focusedField = activeFields.find((f) => f.key === focusedFieldKey) ?? null;
+  useEffect(() => setFocusedFieldKey(null), [activePageKey]);
+
+  // Edits live in memory only, so leaving the page would lose them.
+  const hasUnsavedEdits = useMemo(() => packet.some(hasUserEdits), [packet]);
+  useEffect(() => {
+    if (!hasUnsavedEdits) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [hasUnsavedEdits]);
+
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const files = e.clipboardData?.files;
+      if (!files?.length) return;
+      e.preventDefault();
+      void handleFilesAdded(files);
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [handleFilesAdded]);
+
+  const removeDoc = (doc: PacketDoc) => {
+    if (hasUserEdits(doc) && !window.confirm(`Close ${doc.name}? Your edits will be lost.`)) return;
+    batchCancelRef.current.add(doc.id);
+    batchAbortControllersRef.current.get(doc.id)?.abort();
+    batchAbortControllersRef.current.delete(doc.id);
+    exportAbortControllersRef.current.get(doc.id)?.abort();
+    exportAbortControllersRef.current.delete(doc.id);
+    translationCoordinatorRef.current?.abortDoc(doc.id);
+    if (doc.scanningPage !== null) {
+      scanTokenRef.current += 1;
+      ocrClient.cancel();
+    }
+    releaseDocCanvases(doc.id);
+    void pdfCacheRef.current.release(doc.id);
+    setPacket((prev) => {
+      const next = prev.filter((x) => x.id !== doc.id);
+      if (activeId === doc.id) setActiveId(next[0]?.id ?? null);
+      return next;
+    });
+  };
+
+  const changeDocType = (type: DocType) => {
+    const pageEdited =
+      activePageCache !== null &&
+      (activePageCache.editDiffs.length > 0 ||
+        activePageCache.fields.some((f) => f.userEdited || f.englishUserEdited));
+    if (pageEdited && !window.confirm("Change the document type? Field edits on this page will be lost.")) {
+      return;
+    }
+    void handleSwitchDocType(type);
+  };
+
+  const rescanActivePage = (
+    options: { blurBoost?: boolean; notebookMode?: boolean } = {}
+  ) => {
+    if (!activeDoc) return;
+    void scanPage(
+      activeDoc.id,
+      activeDoc.file,
+      activeDoc.currentPage,
+      options.blurBoost ?? blurBoost,
+      // A page that was never read has no type yet; let the reader detect it.
+      activePageCache?.docType,
+      activeRotation,
+      options.notebookMode ?? notebookMode
+    );
+  };
+
+  const openFilePicker = () => fileInputRef.current?.click();
+  const hasWorkspace = packet.length > 0 || showBlankForm;
+  const isBusy = packet.some((d) => d.scanningPage !== null) || batchScanningDocId !== null;
+  const view: WorkspaceView = !isWide && showScanPane ? "scan" : viewForTab(tab);
+  const showsAllPages = effectiveScope === "all" && scannedPageCount > 1;
+  const canExport = activeDoc
+    ? (activePageCache !== null || showsAllPages) && !isBusy && !isPreparingExport
+    : showBlankForm;
+  const isPageMissing =
+    activeDoc !== null &&
+    activePageCache === null &&
+    !(showsAllPages && (view === "certificate" || view === "text"));
+  const textFormat: TextFormat = tab === "markdown" || tab === "json" ? tab : textViewMode;
+
+  const changeView = (next: WorkspaceView) => {
+    setShowScanPane(next === "scan");
+    if (next === "scan") return;
+    // Returning to Text keeps the format that was open.
+    if (next !== viewForTab(tab)) setTab(next);
+  };
+
+  const changeTextFormat = (format: TextFormat) => {
+    if (format === "markdown" || format === "json") {
+      setTab(format);
+      return;
+    }
+    setTab("text");
+    setTextViewMode(format);
+  };
+
   return (
-    <div className="h-screen flex flex-col bg-[#FAF8F5] text-[#191C20] overflow-hidden">
+    <div
+      className="print-flow flex h-dvh flex-col overflow-hidden"
+      onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes("Files")) return;
+        e.preventDefault();
+        setIsDraggingFiles(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setIsDraggingFiles(false);
+      }}
+      onDrop={(e) => {
+        if (!e.dataTransfer.files.length) return;
+        e.preventDefault();
+        setIsDraggingFiles(false);
+        void handleFilesAdded(e.dataTransfer.files);
+      }}
+    >
       <input
         ref={fileInputRef}
         type="file"
         multiple
         accept="image/*,application/pdf"
+        aria-label="Open files"
         className="hidden"
         onChange={(e) => {
-          if (e.target.files?.length) handleFilesAdded(e.target.files);
+          if (e.target.files?.length) void handleFilesAdded(e.target.files);
           e.target.value = "";
         }}
       />
 
-      {/* COMPACT TOP BAR — zero taglines, zero shadows, zero status badges */}
-      <header className="no-print shrink-0 px-3 py-2 bg-[#F3EFE8] border-b border-[#DFD8CC] flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="text-sm font-bold tracking-tight text-[#1B365D] shrink-0">
-            Pebble Lantern
-          </span>
-
-          {/* Compact Packet File Strip */}
-          {packet.length > 0 && (
-            <div className="flex items-center gap-1 overflow-x-auto max-w-[46vw]">
-              {packet.map((doc) => {
-                const active = doc.id === activeDoc?.id;
-                return (
-                  <div
-                    key={doc.id}
-                    onClick={() => setActiveId(doc.id)}
-                    className={`m3-flat inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-full text-xs font-medium cursor-pointer shrink-0 border ${
-                      active
-                        ? "bg-[#1B365D] border-[#1B365D] text-white"
-                        : "bg-[#FAF8F5] border-[#D8D0C5] text-[#3F4552] hover:bg-white"
-                    }`}
-                  >
-                    <FileText className="w-3 h-3 shrink-0" />
-                    <span className="truncate max-w-[120px]">{doc.name}</span>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        batchCancelRef.current.add(doc.id);
-                        batchAbortControllersRef.current.get(doc.id)?.abort();
-                        batchAbortControllersRef.current.delete(doc.id);
-                        exportAbortControllersRef.current.get(doc.id)?.abort();
-                        exportAbortControllersRef.current.delete(doc.id);
-                        translationCoordinatorRef.current?.abortDoc(doc.id);
-                        if (doc.scanningPage !== null) {
-                          scanTokenRef.current += 1;
-                          ocrClient.cancel();
-                        }
-                        releaseDocCanvases(doc.id);
-                        void pdfCacheRef.current.release(doc.id);
-                        setPacket((prev) => {
-                          const next = prev.filter((x) => x.id !== doc.id);
-                          if (activeId === doc.id) setActiveId(next[0]?.id ?? null);
-                          return next;
-                        });
-                      }}
-                      className="p-0.5 rounded-full hover:bg-black/15 cursor-pointer"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          <div className="hidden sm:flex items-center gap-0.5 p-0.5 rounded-full bg-[#EBE5DC] border border-[#DFD8CC]">
-            {DOC_TYPES.map((dt) => (
-              <button
-                key={dt}
-                type="button"
-                onClick={() => handleSwitchDocType(dt)}
-                className={`m3-flat px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer ${
-                  activeDocType === dt
-                    ? "bg-[#1B365D] text-white"
-                    : "text-[#4E5563] hover:bg-[#E2DBD0]"
-                }`}
-              >
-                {DOC_META[dt].short}
-              </button>
-            ))}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="m3-flat inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#B84228] text-white text-xs font-semibold hover:bg-[#9D351E] cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Open</span>
-          </button>
-        </div>
+      <header className="no-print flex h-13 shrink-0 items-center gap-1 border-b border-rule pr-2 pl-3">
+        <h1 className="mr-auto text-lg font-semibold">Pebble Lantern</h1>
+        <IconButton label="Settings" onClick={() => setShowSettings(true)}>
+          <Settings className="size-4" />
+        </IconButton>
+        {hasWorkspace && (
+          <>
+            <IconButton
+              label="Print or save as PDF"
+              disabled={!canExport}
+              onClick={() => void printCertificate()}
+            >
+              <Printer className="size-4" />
+            </IconButton>
+            <Button
+              variant="primary"
+              className="ml-1"
+              disabled={!canExport}
+              onClick={() => void downloadWord()}
+            >
+              Download Word
+            </Button>
+          </>
+        )}
       </header>
 
-      {/* SIDE-BY-SIDE COMPACT WORKSPACE: Scan Left | OCR Output Right */}
-      <main className="flex-1 min-h-0 p-2.5 grid grid-cols-1 lg:grid-cols-12 gap-2.5 overflow-y-auto lg:overflow-hidden">
-        {/* LEFT PANE: Scan & Interactive Boxes */}
-        <section className="no-print lg:col-span-5 min-h-[44vh] lg:min-h-0 lg:h-full">
-          <ScanCanvas
-            imageUrl={activeImageUrl}
-            imageSize={activeImageSize}
-            lines={activeLines}
-            tables={activeTables}
-            fields={activeFields}
-            pageCount={activeDoc?.pageCount ?? 1}
-            currentPage={activeDoc?.currentPage ?? 1}
-            scannedPageCount={scannedPageCount}
-            isBatchScanning={isBatchScanningActive}
-            rotation={activeRotation}
-            deskewAngle={activeDeskewAngle}
-            isRunning={isScanning}
-            statusText={activeDoc?.statusText ?? ""}
-            blurBoost={blurBoost}
-            onToggleBlurBoost={() => {
-              const next = !blurBoost;
-              setBlurBoost(next);
-              if (activeDoc) {
-                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, next, activeDocType, activeRotation, notebookMode);
-              }
-            }}
-            notebookMode={notebookMode}
-            onToggleNotebookMode={() => {
-              const next = !notebookMode;
-              setNotebookMode(next);
-              if (activeDoc) {
-                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, activeRotation, next);
-              }
-            }}
-            suppressStamps={suppressStamps}
-            onToggleStamps={() => {
-              setSuppressStamps((suppressStampsRef.current = !suppressStamps));
-              if (activeDoc) {
-                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, activeRotation, notebookMode);
-              }
-            }}
-            onRotate={handleRotatePage}
-            onFileSelected={(file) => handleFilesAdded([file])}
-            onPageChange={handlePageChange}
-            onScanAll={() => {
-              if (activeDoc) {
-                void scanAllRemainingPages(activeDoc.id);
-              }
-            }}
-            onCancelBatchScan={() => {
-              if (activeDoc) {
-                handleCancelBatchScan(activeDoc.id);
-              }
-            }}
-            onAssignLineToField={handleAssignLineToField}
-            onRescan={() => {
-              if (activeDoc) {
-                scanPage(activeDoc.id, activeDoc.file, activeDoc.currentPage, blurBoost, activeDocType, activeRotation, notebookMode);
-              }
+      {notice && (
+        <div
+          role="alert"
+          className="no-print flex shrink-0 items-center gap-2 border-b border-rule bg-tint py-1 pr-2 pl-3"
+        >
+          <span className="min-w-0 flex-1">{notice}</span>
+          <IconButton label="Dismiss" onClick={() => setNotice(null)}>
+            <X className="size-4" />
+          </IconButton>
+        </div>
+      )}
+
+      {!hasWorkspace ? (
+        <main className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-desk p-4">
+          {/* A blank A4 sheet: the page lands where the scan will be. */}
+          <div
+            className={`flex aspect-[210/297] max-h-full w-full max-w-md flex-col items-center justify-center gap-3 border-2 bg-paper p-6 text-center ${
+              isDraggingFiles ? "border-action" : "border-transparent"
+            }`}
+          >
+            <p className="text-xl font-semibold pointer-coarse:hidden">Drop scans or PDFs here</p>
+            <p className="hidden text-xl font-semibold pointer-coarse:block">Open a scan or PDF</p>
+            <Button variant="primary" onClick={openFilePicker}>
+              Open files
+            </Button>
+            <Button variant="quiet" onClick={() => setShowBlankForm(true)}>
+              Fill in a blank form
+            </Button>
+          </div>
+        </main>
+      ) : (
+        <main
+          className={`print-flow workspace min-h-0 flex-1 ${
+            isDraggingFiles ? "outline-3 -outline-offset-3 outline-action" : ""
+          }`}
+        >
+          <FileList
+            files={packet.map((doc) => describeFile(doc, isPreparingExport && doc.id === activeDocId))}
+            activeId={activeDocId}
+            onOpen={openFilePicker}
+            onSelect={setActiveId}
+            onRemove={(id) => {
+              const doc = packet.find((d) => d.id === id);
+              if (doc) removeDoc(doc);
             }}
           />
-        </section>
 
-        {/* RIGHT PANE: Side OCR Output (Fields | Tables | Text | Markdown | JSON | Certificate) */}
-        <section className="lg:col-span-7 min-h-[52vh] lg:min-h-0 lg:h-full flex flex-col bg-[#F3EFE8] rounded-2xl border border-[#DFD8CC] overflow-hidden">
-          {/* Segmented Output Tabs */}
-          <div className="no-print shrink-0 px-2.5 py-2 bg-[#EBE5DC] border-b border-[#DFD8CC] flex flex-wrap items-center justify-between gap-1.5">
-            <div className="flex items-center gap-1 overflow-x-auto">
-              {(
-                [
-                  ["fields", "Fields"],
-                  ["tables", activeTables.length ? `Tables (${activeTables.length})` : "Tables"],
-                  ["text", "Text"],
-                  ["markdown", "Markdown"],
-                  ["json", "JSON"],
-                  ["certificate", "Certificate"],
-                ] as [OutputTab, string][]
-              ).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setTab(id)}
-                  className={`m3-flat px-3 py-1 rounded-full text-xs font-semibold cursor-pointer shrink-0 ${
-                    tab === id
-                      ? "bg-[#1B365D] text-white"
-                      : "bg-[#FAF8F5] text-[#4E5563] border border-[#D8D0C5] hover:bg-white"
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+          <section
+            id="scan-pane"
+            aria-label="Scan"
+            className={`no-print area-scan min-h-0 min-w-0 ${isWide || view === "scan" ? "" : "hidden"}`}
+          >
+            <ScanCanvas
+              imageUrl={activeImageUrl}
+              imageSize={activeImageSize}
+              lines={activeLines}
+              tables={activeTables}
+              fields={activeFields}
+              focusedField={focusedField}
+              hasFile={activeDoc !== null}
+              pageCount={activeDoc?.pageCount ?? 1}
+              currentPage={activePageNum}
+              scannedPages={scannedPages}
+              isBatchScanning={isBatchScanningActive}
+              isRunning={isScanning || isBatchScanningActive}
+              isBusy={isBusy}
+              statusText={activeDoc?.statusText ?? ""}
+              error={activeDoc?.scanError ?? null}
+              blurBoost={blurBoost}
+              onToggleBlurBoost={() => {
+                setBlurBoost(!blurBoost);
+                rescanActivePage({ blurBoost: !blurBoost });
+              }}
+              notebookMode={notebookMode}
+              onToggleNotebookMode={() => {
+                setNotebookMode(!notebookMode);
+                rescanActivePage({ notebookMode: !notebookMode });
+              }}
+              suppressStamps={suppressStamps}
+              onToggleStamps={() => {
+                setSuppressStamps((suppressStampsRef.current = !suppressStamps));
+                rescanActivePage();
+              }}
+              onRotate={handleRotatePage}
+              onOpenFiles={openFilePicker}
+              onPageChange={handlePageChange}
+              onScanAll={() => {
+                if (activeDoc) void scanAllRemainingPages(activeDoc.id);
+              }}
+              onCancelBatchScan={() => {
+                if (activeDoc) handleCancelBatchScan(activeDoc.id);
+              }}
+              onAssignLineToField={(key, line) => void handleAssignLineToField(key, line)}
+              onRescan={() => rescanActivePage()}
+            />
+          </section>
 
-            <div className="flex items-center gap-1">
-              {tab === "text" && rawTextOut && (
-                <div className="flex items-center gap-0.5 p-0.5 rounded-full bg-[#DFD8CC]">
-                  <button
-                    type="button"
-                    onClick={() => setTextViewMode("translated")}
-                    className={`m3-flat px-2 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer ${
-                      textViewMode === "translated" ? "bg-[#1B365D] text-white" : "text-[#4E5563]"
-                    }`}
-                  >
-                    English
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTextViewMode("raw")}
-                    className={`m3-flat px-2 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer ${
-                      textViewMode === "raw" ? "bg-[#1B365D] text-white" : "text-[#4E5563]"
-                    }`}
-                  >
-                    Raw OCR
-                  </button>
-                </div>
-              )}
+          <OutputTabs
+            view={view}
+            showScan={!isWide}
+            tableCount={activeTables.length}
+            docType={activeDocType}
+            onViewChange={changeView}
+            onDocTypeChange={changeDocType}
+          />
 
-              <button
-                type="button"
-                onClick={() => setShowTranslatorConfig((v) => !v)}
-                title={
-                  activeProvider.isOffline
-                    ? "Offline Legal Glossary & 753-Level Gazetteer (click to configure optional external translator)"
-                    : `External translator: ${activeProvider.name}`
-                }
-                className={`m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer border ${
-                  !activeProvider.isOffline
-                    ? "bg-[#DCE5F2] border-[#1B365D]/30 text-[#1B365D]"
-                    : "bg-[#FAF8F5] border-[#D8D0C5] text-[#4E5563] hover:bg-white"
-                }`}
-              >
-                <Languages className="w-3.5 h-3.5" />
-                <span>{activeProvider.isOffline ? "Offline" : "External"}</span>
-              </button>
-              {isMultiPageDoc &&
-                (tab === "text" || tab === "markdown" || tab === "json" || tab === "certificate") && (
-                  <div
-                    className="flex items-center gap-0.5 p-0.5 rounded-full bg-[#DFD8CC]"
-                    role="group"
-                    aria-label="Export scope"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setExportScope("all")}
-                      className={`m3-flat px-2 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer ${
-                        exportScope === "all" ? "bg-[#1B365D] text-white" : "text-[#4E5563]"
-                      }`}
-                    >
-                      All pages
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setExportScope("current")}
-                      className={`m3-flat px-2 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer ${
-                        exportScope === "current" ? "bg-[#1B365D] text-white" : "text-[#4E5563]"
-                      }`}
-                    >
-                      Current page
-                    </button>
-                  </div>
-                )}
-
-              {(tab === "text" || tab === "markdown" || tab === "json") && (
-                <>
-                  <button
-                    type="button"
-                    disabled={isPreparingExport}
-                    onClick={copyRaw}
-                    className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-xs font-medium text-[#1B365D] hover:bg-white disabled:opacity-45 cursor-pointer"
-                  >
-                    {copiedCode ? <Check className="w-3.5 h-3.5 text-[#146C43]" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copiedCode ? "Copied" : "Copy"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isPreparingExport}
-                    onClick={downloadRaw}
-                    className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#DCE5F2] text-xs font-semibold text-[#1B365D] disabled:opacity-45 cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Save</span>
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                disabled={isExportingDataset || packet.length === 0}
-                onClick={() => {
-                  setExportFailedPages([]);
-                  setShowDatasetExportDialog(true);
-                }}
-                title={
-                  packet.length === 0
-                    ? "Open and edit a document to export an active-learning dataset bundle"
-                    : `Export ZIP (${datasetItemCounts.verified} verified edits [${datasetItemCounts.verifiedFields} fields, ${datasetItemCounts.verifiedTableCells} table cells], ${datasetItemCounts.hard} hard crops [${datasetItemCounts.reviewLines} review lines, ${datasetItemCounts.droppedLines} dropped lines${datasetItemCounts.ambiguousEdits > 0 ? `, ${datasetItemCounts.ambiguousEdits} ambiguous edits` : ""}])`
-                }
-                className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-xs font-semibold text-[#1B365D] hover:bg-white disabled:opacity-45 cursor-pointer"
-              >
-                <Archive className="w-3.5 h-3.5" />
-                <span>{isExportingDataset ? "Exporting…" : "Export Dataset"}</span>
-                {totalExportItems > 0 && (
-                  <span className="px-1.5 py-0.2 rounded-full bg-[#1B365D] text-white text-[10px] tabular-nums">
-                    {totalExportItems}
-                  </span>
-                )}
-              </button>
-            </div>
-          </div>
-
-          {showTranslatorConfig && (
-            <div className="no-print shrink-0 px-3 py-2 bg-[#F3EFE8] border-b border-[#DFD8CC] text-xs space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="inline-flex items-center gap-2 font-medium text-[#1B365D] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={externalEnabled}
-                    onChange={(e) => setExternalEnabled(e.target.checked)}
-                    className="accent-[#1B365D]"
+          <section
+            id="output-pane"
+            role="tabpanel"
+            aria-labelledby={`tab-${viewForTab(tab)}`}
+            className={`print-flow area-output flex min-h-0 min-w-0 flex-col lg:border-l lg:border-rule ${
+              view === "scan" ? "hidden" : ""
+            }`}
+          >
+            {(view === "certificate" || view === "text") && !isPageMissing && (
+              <div className="no-print flex shrink-0 flex-wrap items-center gap-2 border-b border-rule px-3 py-1.5">
+                {view === "text" && (
+                  <Segmented
+                    label="Text format"
+                    options={TEXT_FORMATS}
+                    value={textFormat}
+                    onChange={changeTextFormat}
                   />
-                  <span>Enable optional external prose translator (entity-locked)</span>
-                </label>
-                <span className="text-[11px] text-[#5C6370]">
-                  {externalEnabled && hasValidExternalEndpoint
-                    ? translationStatus.usedFallback
-                      ? `Fallback to offline glossary (${translationStatus.error || "provider error"})`
-                      : "Snapped places, names, B.S. dates & NPR amounts are locked before sending"
-                    : externalEnabled && externalEndpoint.trim()
-                    ? "Enter a complete http:// or https:// URL (offline glossary active)"
-                    : "100% offline · No document text leaves your browser"}
-                </span>
+                )}
+                {isMultiPageDoc && (
+                  <Segmented
+                    label="Pages"
+                    options={EXPORT_SCOPES}
+                    value={exportScope}
+                    onChange={setExportScope}
+                  />
+                )}
+                <div className="ml-auto flex gap-2">
+                  <Button
+                    disabled={!canExport}
+                    onClick={() => void (view === "text" ? copyRaw() : copyCertificate())}
+                  >
+                    {copied ? "Copied" : "Copy"}
+                  </Button>
+                  {view === "text" && (
+                    <Button disabled={!canExport} onClick={() => void downloadRaw()}>
+                      Download
+                    </Button>
+                  )}
+                </div>
+                {effectiveScope === "all" && hasUnscannedPages && (
+                  <p className="w-full text-review">
+                    {scannedPageCount} of {activeDoc?.pageCount} pages read. Downloading reads the rest first.
+                  </p>
+                )}
+                {translationStatus.usedFallback && (
+                  <p role="alert" className="w-full text-danger">
+                    The translation service failed, so the built-in glossary was used.
+                  </p>
+                )}
               </div>
-              {externalEnabled && (
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                  <input
-                    type="url"
-                    value={externalEndpoint}
-                    onChange={(e) => setExternalEndpoint(e.target.value)}
-                    placeholder="https://libretranslate.example/translate"
-                    className="sm:col-span-8 px-2.5 py-1 rounded-lg bg-white border border-[#DED7CC] text-xs text-[#191C20] focus:outline-none focus:border-[#1B365D]"
-                  />
-                  <input
-                    type="password"
-                    value={externalApiKey}
-                    onChange={(e) => setExternalApiKey(e.target.value)}
-                    placeholder="Optional API key"
-                    className="sm:col-span-4 px-2.5 py-1 rounded-lg bg-white border border-[#DED7CC] text-xs text-[#191C20] focus:outline-none focus:border-[#1B365D]"
-                  />
-                </div>
-              )}
-            </div>
-          )}
+            )}
 
-          {/* Active Output Content */}
-          <div className="flex-1 min-h-0 overflow-hidden bg-[#FAF8F5]">
-            {tab === "fields" && (
-              <div className="h-full overflow-y-auto">
+            <div className="print-flow min-h-0 flex-1 overflow-auto">
+              {isPageMissing ? (
+                <p className="p-4 text-muted">
+                  {activeDoc?.scanError
+                    ? "This page could not be read"
+                    : isScanning
+                      ? "Reading this page"
+                      : "Waiting to be read"}
+                </p>
+              ) : (
                 <Suspense fallback={null}>
-                  <FieldEditor fields={activeFields} onChangeField={handleChangeField} />
+                  {tab === "fields" && (
+                    <FieldEditor
+                      key={activePageKey}
+                      fields={activeFields}
+                      reviewKeys={reviewKeys}
+                      onChangeField={handleChangeField}
+                      onFocusField={setFocusedFieldKey}
+                    />
+                  )}
+                  {tab === "tables" && (
+                    <TablePreview tables={activeTables} onChangeTableCell={handleChangeTableCell} />
+                  )}
+                  {viewForTab(tab) === "text" && (
+                    <pre
+                      tabIndex={0}
+                      className={`min-h-full p-4 break-words whitespace-pre-wrap ${
+                        tab === "json" ? "font-mono text-sm" : "font-sans"
+                      }`}
+                    >
+                      {activeRawContent}
+                    </pre>
+                  )}
+                  {tab === "certificate" && (
+                    <CertificatePreview
+                      docType={activeDocType}
+                      fields={activeFields}
+                      tables={activeTables}
+                      pages={activeCertificatePages}
+                      pageCount={activeDoc?.pageCount ?? 1}
+                      exportScope={effectiveScope}
+                    />
+                  )}
                 </Suspense>
-                {activeTables.length > 0 && (
-                  <div className="px-3 pb-3">
-                    <div className="px-2 pb-1.5 text-[10px] font-bold uppercase tracking-wider text-[#B84228]">
-                      Detected Tables ({activeTables.length})
-                    </div>
-                    <Suspense fallback={null}>
-                      <TablePreview
-                        tables={activeTables}
-                        compact
-                        onChangeTableCell={handleChangeTableCell}
-                      />
-                    </Suspense>
-                  </div>
-                )}
-              </div>
-            )}
+              )}
+            </div>
+          </section>
+        </main>
+      )}
 
-            {tab === "tables" && (
-              <Suspense
-                fallback={
-                  <div className="h-full flex items-center justify-center p-8 text-xs text-[#5A606D]">
-                    Loading tables…
-                  </div>
-                }
-              >
-                <TablePreview tables={activeTables} onChangeTableCell={handleChangeTableCell} />
-              </Suspense>
-            )}
-
-            {(tab === "text" || tab === "markdown" || tab === "json") && (
-              <pre className="h-full overflow-auto p-3.5 text-xs leading-relaxed font-mono text-[#191C20] whitespace-pre-wrap break-words select-all">
-                {activeRawContent || "Open an image or PDF to extract text."}
-              </pre>
-            )}
-
-            {tab === "certificate" && (
-              <Suspense
-                fallback={
-                  <div className="h-full flex items-center justify-center p-8 text-xs text-[#5A606D]">
-                    Loading certificate preview…
-                  </div>
-                }
-              >
-                <CertificatePreview
-                  docType={activeDocType}
-                  fields={activeFields}
-                  tables={activeTables}
-                  pages={activeCertificatePages}
-                  pageCount={activeDoc?.pageCount ?? 1}
-                  currentPage={activeDoc?.currentPage ?? 1}
-                  docName={activeDoc?.name}
-                  exportScope={effectiveScope}
-                  hasUnscannedPages={hasUnscannedPages}
-                  isPreparingExport={isPreparingExport}
-                  onPrepareAllPages={
-                    activeDoc
-                      ? async () => {
-                          const readyDoc = await ensureAllPagesReadyForExport(activeDoc.id);
-                          return readyDoc ? buildDocCertificatePages(readyDoc.pages) : null;
-                        }
-                      : undefined
-                  }
-                />
-              </Suspense>
-            )}
-          </div>
-        </section>
-      </main>
-      {showDatasetExportDialog && (
-        <Suspense fallback={null}>
+      <Suspense fallback={null}>
+        {showSettings && (
+          <SettingsDialog
+            externalEnabled={externalEnabled}
+            onExternalEnabledChange={setExternalEnabled}
+            endpoint={externalEndpoint}
+            onEndpointChange={setExternalEndpoint}
+            isEndpointValid={hasValidExternalEndpoint}
+            apiKey={externalApiKey}
+            onApiKeyChange={setExternalApiKey}
+            correctionCount={totalExportItems}
+            canExportCorrections={packet.length > 0 && !isExportingDataset}
+            onExportCorrections={() => {
+              setExportFailedPages([]);
+              setShowSettings(false);
+              setShowDatasetExportDialog(true);
+            }}
+            onClose={() => setShowSettings(false)}
+          />
+        )}
+        {showDatasetExportDialog && (
           <DatasetExportDialog
             open={showDatasetExportDialog}
             verifiedCount={datasetItemCounts.verified}
@@ -2706,8 +2809,8 @@ export default function App() {
               void handleExportDataset(selection);
             }}
           />
-        </Suspense>
-      )}
+        )}
+      </Suspense>
     </div>
   );
 }

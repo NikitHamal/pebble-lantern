@@ -1,51 +1,133 @@
 @import "tailwindcss";
 
-@layer base {
-  :root {
-    --md-surface: #faf8f5;
-    --md-surface-low: #f3efe8;
-    --md-surface-container: #ebe5dc;
-    --md-surface-high: #e2dbd0;
-    --md-primary: #1b365d;
-    --md-primary-container: #dce5f2;
-    --md-tertiary: #b84228;
-    --md-tertiary-container: #f8ddd6;
-    --md-outline: #d8d0c5;
-  }
+/* Design tokens. Use these names in components instead of raw hex values. */
+@theme {
+  /* Shadow utilities are removed on purpose: depth comes from borders and surface colour. */
+  --shadow-*: initial;
+  --inset-shadow-*: initial;
+  --drop-shadow-*: initial;
 
-  html,
+  --font-sans: "Mukta", system-ui, sans-serif;
+  --font-cert: "Crimson Pro", "Mukta", Georgia, "Times New Roman", serif;
+
+  --color-desk: #e6eae8; /* behind scans and document previews */
+  --color-paper: #ffffff; /* working surfaces */
+  --color-tint: #f3f5f4; /* hover and secondary rows */
+  --color-rule: #ccd3d0; /* dividers */
+  --color-field: #87938e; /* control outlines */
+  --color-ink: #1b2421;
+  --color-muted: #56635e;
+  --color-action: #17594a; /* primary actions and selection */
+  --color-action-strong: #0f4337;
+  --color-marker: #ffd83d; /* the source of the field being edited */
+  --color-review: #9a5700; /* low-confidence text */
+  --color-danger: #a3261b;
+}
+
+@layer base {
+  html {
+    color-scheme: light;
+  }
   body {
-    font-family: "Poppins", "Noto Sans Devanagari", system-ui, -apple-system, sans-serif;
-    background-color: var(--md-surface);
-    color: #191c20;
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.45;
+    color: var(--color-ink);
+    background: var(--color-paper);
     -webkit-font-smoothing: antialiased;
     overscroll-behavior-y: none;
   }
+  button:not(:disabled),
+  select:not(:disabled),
+  summary {
+    cursor: pointer;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-action);
+    outline-offset: 1px;
+  }
 }
 
-.font-ne {
-  font-family: "Noto Sans Devanagari", "Poppins", sans-serif;
+@layer components {
+  .control-input {
+    width: 100%;
+    min-height: 36px;
+    padding: 6px 10px;
+    border: 1px solid var(--color-field);
+    border-radius: 4px;
+    background: var(--color-paper);
+    color: var(--color-ink);
+    line-height: 1.45;
+  }
+  select.control-input {
+    height: 36px;
+    padding-block: 0;
+  }
+  .control-input:focus {
+    outline: 2px solid var(--color-action);
+    outline-offset: -1px;
+  }
+  .control-input:disabled {
+    background: var(--color-tint);
+    color: var(--color-muted);
+  }
+
+  /* One pane at a time on phones, scan beside result from 1024px, file rail from 1280px. */
+  .workspace {
+    display: grid;
+    grid-template: "files" auto "tabs" auto "pane" minmax(0, 1fr) / minmax(0, 1fr);
+  }
+  .area-files {
+    grid-area: files;
+  }
+  .area-tabs {
+    grid-area: tabs;
+  }
+  .area-scan,
+  .area-output {
+    grid-area: pane;
+  }
+  @media (width >= 1024px) {
+    .workspace {
+      grid-template:
+        "files files" auto
+        "scan tabs" auto
+        "scan output" minmax(0, 1fr) / minmax(0, 5fr) minmax(0, 6fr);
+    }
+    .area-scan {
+      grid-area: scan;
+    }
+    .area-output {
+      grid-area: output;
+    }
+  }
+  @media (width >= 1280px) {
+    .workspace {
+      grid-template:
+        "files scan tabs" auto
+        "files scan output" minmax(0, 1fr) / 13.5rem minmax(0, 5fr) minmax(0, 6fr);
+    }
+  }
 }
 
-.font-cert {
-  font-family: "Crimson Pro", Georgia, "Times New Roman", serif;
+/* iOS zooms the page when a focused control is smaller than 16px. */
+@media (pointer: coarse) {
+  input,
+  select,
+  textarea {
+    font-size: 16px;
+  }
 }
 
-/* Crisp flat transitions — zero bounce, zero shadows */
-.m3-flat {
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
-}
-
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-::-webkit-scrollbar-thumb {
-  background: #cfc6b9;
-  border-radius: 999px;
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 @media print {
@@ -60,14 +142,24 @@
   .no-print {
     display: none !important;
   }
+  /* Scroll containers must grow in print, or everything after the first screen is cut off. */
+  .print-flow {
+    zoom: 1 !important;
+    display: block !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    background: none !important;
+  }
   .print-only-sheet {
     display: block !important;
     border: none !important;
     padding: 0 !important;
     margin: 0 !important;
     width: 100% !important;
+    min-width: 0 !important;
     max-width: none !important;
-    border-radius: 0 !important;
   }
   .print-page-break {
     page-break-before: always;

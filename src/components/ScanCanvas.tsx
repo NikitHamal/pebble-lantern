@@ -1,410 +1,326 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  BookOpen,
   ChevronLeft,
   ChevronRight,
-  Eye,
-  EyeOff,
-  Layers,
-  RefreshCw,
+  LoaderCircle,
   RotateCw,
-  Upload,
-  Wand2,
+  SlidersHorizontal,
   X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import type { LineResult, TableResult } from "../lib/ocrClient";
 import type { ExtractedField } from "../lib/docMeta";
-import type { PageRotation } from "../lib/pageRotation";
+import { Button, Checkbox, IconButton } from "./ui";
 
 interface ScanCanvasProps {
   imageUrl: string | null;
   imageSize: { w: number; h: number } | null;
   lines: LineResult[];
-  tables?: TableResult[];
+  tables: TableResult[];
   fields: ExtractedField[];
+  /** The field being edited: its source is marked and it is the default target for a chosen line. */
+  focusedField: ExtractedField | null;
+  hasFile: boolean;
   pageCount: number;
   currentPage: number;
-  scannedPageCount?: number;
-  isBatchScanning?: boolean;
-  rotation: PageRotation;
-  deskewAngle?: number;
+  scannedPages: ReadonlySet<number>;
+  isBatchScanning: boolean;
+  /** This file is being read. */
   isRunning: boolean;
+  /** Any file is being read, so a new scan cannot start. */
+  isBusy: boolean;
   statusText: string;
+  error: string | null;
   blurBoost: boolean;
   onToggleBlurBoost: () => void;
-  onRotate: () => void;
   notebookMode: boolean;
   onToggleNotebookMode: () => void;
   suppressStamps: boolean;
   onToggleStamps: () => void;
-  onFileSelected: (file: File) => void;
+  onRotate: () => void;
+  onOpenFiles: () => void;
   onPageChange: (page: number) => void;
-  onScanAll?: () => void;
-  onCancelBatchScan?: () => void;
+  onScanAll: () => void;
+  onCancelBatchScan: () => void;
   onAssignLineToField: (fieldKey: string, line: LineResult) => void;
   onRescan: () => void;
 }
+
+const MIN_ZOOM = 0.5;
+const MAX_ZOOM = 3;
 
 export const ScanCanvas: React.FC<ScanCanvasProps> = ({
   imageUrl,
   imageSize,
   lines,
-  tables = [],
+  tables,
   fields,
+  focusedField,
+  hasFile,
   pageCount,
   currentPage,
-  scannedPageCount = 0,
-  isBatchScanning = false,
-  rotation,
-  deskewAngle = 0,
+  scannedPages,
+  isBatchScanning,
   isRunning,
+  isBusy,
   statusText,
+  error,
   blurBoost,
   onToggleBlurBoost,
-  onRotate,
   notebookMode,
   onToggleNotebookMode,
   suppressStamps,
   onToggleStamps,
-  onFileSelected,
+  onRotate,
+  onOpenFiles,
   onPageChange,
   onScanAll,
   onCancelBatchScan,
   onAssignLineToField,
   onRescan,
 }) => {
-  const fileRef = useRef<HTMLInputElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const pageRef = useRef<HTMLDivElement>(null);
   const [showBoxes, setShowBoxes] = useState(true);
+  const [showOptions, setShowOptions] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
-  const [assignKey, setAssignKey] = useState<string>("");
+  const [assignKey, setAssignKey] = useState("");
+  const sourceBox = focusedField?.sourceBox ?? null;
+  const focusedKey = focusedField?.key;
+
+  useEffect(() => {
+    if (focusedKey) setAssignKey(focusedKey);
+  }, [focusedKey]);
 
   useEffect(() => {
     setSelectedIdx(null);
   }, [imageUrl, currentPage]);
 
+  // Bring the source of the focused field into view without moving the rest of the page.
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    const page = pageRef.current;
+    if (!viewport || !page || !sourceBox || !imageSize) return;
+    const scale = page.clientWidth / imageSize.w;
+    const [x, y, w, h] = sourceBox;
+    const left = page.offsetLeft + x * scale;
+    const top = page.offsetTop + y * scale;
+    const visible =
+      top >= viewport.scrollTop &&
+      top + h * scale <= viewport.scrollTop + viewport.clientHeight &&
+      left >= viewport.scrollLeft &&
+      left + w * scale <= viewport.scrollLeft + viewport.clientWidth;
+    if (visible) return;
+    viewport.scrollTo({
+      left: left + (w * scale) / 2 - viewport.clientWidth / 2,
+      top: top + (h * scale) / 2 - viewport.clientHeight / 2,
+      behavior: "smooth",
+    });
+  }, [sourceBox, imageSize]);
+
   const selectedLine = selectedIdx !== null ? lines[selectedIdx] ?? null : null;
+  const assignTarget = fields.some((f) => f.key === assignKey) ? assignKey : fields[0]?.key ?? "";
+  // While a batch runs, finished pages can be checked; unread pages would start a competing scan.
+  const canGoTo = (page: number) =>
+    page >= 1 && page <= pageCount && (!isBusy || (isBatchScanning && scannedPages.has(page)));
 
   return (
-    <div className="flex flex-col h-full bg-[#F3EFE8] rounded-2xl border border-[#DFD8CC] overflow-hidden">
-      <input
-        ref={fileRef}
-        type="file"
-        accept="image/*,application/pdf"
-        className="hidden"
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) onFileSelected(f);
-          e.target.value = "";
-        }}
-      />
-
-      {/* Compact single-row toolbar */}
-      <div className="px-2.5 py-2 bg-[#EBE5DC] border-b border-[#DFD8CC] flex flex-wrap items-center justify-between gap-1.5">
-        <div className="flex items-center gap-1">
-          {pageCount > 1 && (
-            <>
-              <div className="inline-flex items-center rounded-full bg-[#FAF8F5] border border-[#D8D0C5] px-1 py-0.5 text-xs font-semibold text-[#1B365D]">
-                <button
-                  type="button"
-                  disabled={currentPage <= 1 || isRunning}
-                  onClick={() => onPageChange(currentPage - 1)}
-                  className="p-0.5 rounded-full hover:bg-[#EBE5DC] disabled:opacity-35 cursor-pointer"
-                  title="Previous page"
-                >
-                  <ChevronLeft className="w-3.5 h-3.5" />
-                </button>
-                <span className="px-1.5 tabular-nums">
-                  {currentPage}/{pageCount}
-                </span>
-                <button
-                  type="button"
-                  disabled={currentPage >= pageCount || isRunning}
-                  onClick={() => onPageChange(currentPage + 1)}
-                  className="p-0.5 rounded-full hover:bg-[#EBE5DC] disabled:opacity-35 cursor-pointer"
-                  title="Next page"
-                >
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-
-              <span
-                className="px-2 py-0.5 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-[11px] font-medium text-[#4E5563] tabular-nums"
-                title={`${scannedPageCount} of ${pageCount} pages scanned`}
-              >
-                {scannedPageCount}/{pageCount} scanned
-              </span>
-
-              {isBatchScanning ? (
-                onCancelBatchScan && (
-                  <button
-                    type="button"
-                    onClick={onCancelBatchScan}
-                    className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#F8DDD6] border border-[#EBC4BA] text-xs font-semibold text-[#7A2311] hover:bg-[#F3CFC5] cursor-pointer"
-                    title="Stop batch scan after the current page finishes"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                    <span>Cancel</span>
-                  </button>
-                )
-              ) : (
-                scannedPageCount < pageCount &&
-                onScanAll && (
-                  <button
-                    type="button"
-                    disabled={isRunning}
-                    onClick={onScanAll}
-                    className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#1B365D] text-white text-xs font-semibold hover:bg-[#142847] disabled:opacity-40 cursor-pointer"
-                    title="Scan all remaining unscanned pages sequentially"
-                  >
-                    <Layers className="w-3.5 h-3.5" />
-                    <span>Scan All</span>
-                  </button>
-                )
-              )}
-            </>
-          )}
-
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="flex min-h-13 shrink-0 flex-wrap items-center gap-x-2 border-b border-rule px-2 py-1.5">
+        {pageCount > 1 && (
+          <div className="flex items-center">
+            <IconButton
+              label="Previous page"
+              disabled={!canGoTo(currentPage - 1)}
+              onClick={() => onPageChange(currentPage - 1)}
+            >
+              <ChevronLeft className="size-4" />
+            </IconButton>
+            <span className="tabular-nums whitespace-nowrap">
+              {currentPage} of {pageCount}
+            </span>
+            <IconButton
+              label="Next page"
+              disabled={!canGoTo(currentPage + 1)}
+              onClick={() => onPageChange(currentPage + 1)}
+            >
+              <ChevronRight className="size-4" />
+            </IconButton>
+          </div>
+        )}
+        {!isBatchScanning && scannedPages.size < pageCount && pageCount > 1 && (
+          <Button disabled={isBusy} onClick={onScanAll}>
+            Read all
+          </Button>
+        )}
+        <div className="ml-auto flex items-center">
+          <IconButton
+            label="Zoom out"
+            disabled={!imageUrl || zoom <= MIN_ZOOM}
+            onClick={() => setZoom((z) => Math.max(MIN_ZOOM, z - 0.25))}
+          >
+            <ZoomOut className="size-4" />
+          </IconButton>
           <button
             type="button"
-            onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))}
-            className="p-1.5 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-[#1B365D] hover:bg-white cursor-pointer"
-            title="Zoom out"
+            disabled={!imageUrl}
+            title="Reset zoom"
+            onClick={() => setZoom(1)}
+            className="hidden h-9 w-12 rounded sm:block text-center tabular-nums enabled:hover:bg-tint disabled:opacity-45"
           >
-            <ZoomOut className="w-3.5 h-3.5" />
-          </button>
-          <span className="text-[11px] font-semibold text-[#4E5563] tabular-nums w-9 text-center">
             {Math.round(zoom * 100)}%
-          </span>
-          <button
-            type="button"
-            onClick={() => setZoom((z) => Math.min(2.5, +(z + 0.25).toFixed(2)))}
-            className="p-1.5 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-[#1B365D] hover:bg-white cursor-pointer"
-            title="Zoom in"
-          >
-            <ZoomIn className="w-3.5 h-3.5" />
           </button>
-        </div>
-
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setShowBoxes((v) => !v)}
-            className={`m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer border ${
-              showBoxes
-                ? "bg-[#DCE5F2] border-[#C4D3E8] text-[#1B365D]"
-                : "bg-[#FAF8F5] border-[#D8D0C5] text-[#4E5563]"
-            }`}
+          <IconButton
+            label="Zoom in"
+            disabled={!imageUrl || zoom >= MAX_ZOOM}
+            onClick={() => setZoom((z) => Math.min(MAX_ZOOM, z + 0.25))}
           >
-            {showBoxes ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-            <span>Boxes</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleBlurBoost}
-            aria-pressed={blurBoost}
-            title="Opt-in soft contrast boost for low-contrast blurry scans"
-            className={`m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer border ${
-              blurBoost
-                ? "bg-[#F8DDD6] border-[#EBC4BA] text-[#7A2311]"
-                : "bg-[#FAF8F5] border-[#D8D0C5] text-[#4E5563]"
-            }`}
+            <ZoomIn className="size-4" />
+          </IconButton>
+          <IconButton label="Rotate page" disabled={!imageUrl || isBusy} onClick={onRotate}>
+            <RotateCw className="size-4" />
+          </IconButton>
+          <IconButton
+            label="Scan options"
+            aria-expanded={showOptions}
+            aria-controls="scan-options"
+            className={showOptions ? "bg-desk" : ""}
+            onClick={() => setShowOptions((v) => !v)}
           >
-            <Wand2 className="w-3.5 h-3.5" />
-            <span>Boost</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleNotebookMode}
-            aria-pressed={notebookMode}
-            title="Notebook red-line mode: suppress red margin lines and red-ink annotations"
-            className={`m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer border ${
-              notebookMode
-                ? "bg-[#F8DDD6] border-[#EBC4BA] text-[#7A2311]"
-                : "bg-[#FAF8F5] border-[#D8D0C5] text-[#4E5563]"
-            }`}
-          >
-            <BookOpen className="w-3.5 h-3.5" />
-            <span>Notebook</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleStamps}
-            aria-pressed={suppressStamps}
-            title="Suppress stamps"
-            className={`m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer border ${
-              suppressStamps
-                ? "bg-[#DCE5F2] border-[#C4D3E8] text-[#1B365D]"
-                : "bg-[#FAF8F5] border-[#D8D0C5] text-[#4E5563]"
-            }`}
-          >
-            <Layers className="w-3.5 h-3.5" />
-            <span>Stamps</span>
-          </button>
-
-          {imageUrl && (
-            <button
-              type="button"
-              disabled={isRunning}
-              onClick={onRotate}
-              title={`Rotate page 90° clockwise (current: ${rotation}°)`}
-              className={`m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer border disabled:opacity-40 ${
-                rotation !== 0
-                  ? "bg-[#DCE5F2] border-[#C4D3E8] text-[#1B365D]"
-                  : "bg-[#FAF8F5] border-[#D8D0C5] text-[#1B365D] hover:bg-white"
-              }`}
-            >
-              <RotateCw className="w-3.5 h-3.5" />
-              <span>{rotation !== 0 ? `${rotation}°` : "Rotate"}</span>
-            </button>
-          )}
-
-          {imageUrl && (
-            <button
-              type="button"
-              disabled={isRunning}
-              onClick={onRescan}
-              title={
-                Math.abs(deskewAngle) >= 0.5
-                  ? `Rescan page (auto-deskewed ${deskewAngle > 0 ? "-" : "+"}${Math.abs(deskewAngle).toFixed(1)}°)`
-                  : "Rescan page"
-              }
-              className="m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#FAF8F5] border border-[#D8D0C5] text-xs font-medium text-[#1B365D] hover:bg-white disabled:opacity-40 cursor-pointer"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isRunning ? "animate-spin" : ""}`} />
-              <span>Rescan</span>
-            </button>
-          )}
+            <SlidersHorizontal className="size-4" />
+          </IconButton>
         </div>
       </div>
 
-      {/* Canvas Viewport */}
-      <div className="flex-1 overflow-auto relative bg-[#FAF8F5] flex items-start justify-center p-3">
-        {!imageUrl ? (
-          <div
-            onClick={() => fileRef.current?.click()}
-            className="m-auto w-full max-w-sm rounded-2xl border-2 border-dashed border-[#CFC6B8] bg-[#F3EFE8] hover:border-[#1B365D] p-8 text-center space-y-3 cursor-pointer m3-flat"
-          >
-            <div className="mx-auto h-11 w-11 rounded-2xl bg-[#DCE5F2] text-[#1B365D] flex items-center justify-center">
-              <Upload className="w-5 h-5" />
-            </div>
-            <div className="text-sm font-semibold text-[#1B365D]">Open Image or PDF</div>
-            {!isRunning && statusText && (
-              <div className="text-xs font-medium text-[#B84228]" role="alert">
-                {statusText}
+      {showOptions && (
+        <div
+          id="scan-options"
+          className="flex shrink-0 flex-wrap items-center gap-x-5 border-b border-rule px-3 py-1.5"
+        >
+          <Checkbox checked={showBoxes} onChange={setShowBoxes}>
+            Outline text
+          </Checkbox>
+          <Checkbox checked={suppressStamps} disabled={isBusy} onChange={onToggleStamps}>
+            Ignore stamps
+          </Checkbox>
+          <Checkbox checked={notebookMode} disabled={isBusy} onChange={onToggleNotebookMode}>
+            Ignore red ink
+          </Checkbox>
+          <Checkbox checked={blurBoost} disabled={isBusy} onChange={onToggleBlurBoost}>
+            Darken faint text
+          </Checkbox>
+          <Button className="ml-auto" disabled={!hasFile || isBusy} onClick={onRescan}>
+            Read again
+          </Button>
+        </div>
+      )}
+
+      <div ref={viewportRef} className="relative min-h-0 flex-1 overflow-auto bg-desk">
+        {imageUrl ? (
+          <div className="min-w-fit p-3" style={{ width: `${zoom * 100}%` }}>
+            <div ref={pageRef}>
+              <div className="relative">
+                <img
+                  src={imageUrl}
+                  alt={`Page ${currentPage}`}
+                  className="block h-auto w-full"
+                  style={blurBoost ? { filter: "contrast(1.32) brightness(1.03)" } : undefined}
+                />
+                {imageSize && imageSize.w > 0 && (
+                  <svg
+                    viewBox={`0 0 ${imageSize.w} ${imageSize.h}`}
+                    className="absolute inset-0 h-full w-full mix-blend-multiply"
+                  >
+                    {sourceBox && (
+                      <rect
+                        x={sourceBox[0] - 6}
+                        y={sourceBox[1] - 4}
+                        width={sourceBox[2] + 12}
+                        height={sourceBox[3] + 8}
+                        className="pointer-events-none fill-marker"
+                      />
+                    )}
+                    {showBoxes &&
+                      tables.map((tbl, idx) => (
+                        <rect
+                          key={`table-${idx}`}
+                          x={tbl.box[0]}
+                          y={tbl.box[1]}
+                          width={tbl.box[2]}
+                          height={tbl.box[3]}
+                          strokeWidth={2.5}
+                          vectorEffect="non-scaling-stroke"
+                          className="pointer-events-none fill-none stroke-action"
+                        />
+                      ))}
+                    {showBoxes &&
+                      lines.map((line, idx) => {
+                        const selected = selectedIdx === idx;
+                        return (
+                          <rect
+                            key={idx}
+                            x={line.box[0]}
+                            y={line.box[1]}
+                            width={line.box[2]}
+                            height={line.box[3]}
+                            strokeWidth={selected ? 2.5 : line.review ? 2 : 1}
+                            strokeDasharray={line.review && !selected ? "5 3" : undefined}
+                            vectorEffect="non-scaling-stroke"
+                            className={`cursor-pointer ${
+                              selected
+                                ? "fill-action/20 stroke-action"
+                                : `fill-transparent hover:fill-action/15 ${
+                                    line.review ? "stroke-review" : "stroke-action/60"
+                                  }`
+                            }`}
+                            onClick={() => setSelectedIdx(selected ? null : idx)}
+                          />
+                        );
+                      })}
+                  </svg>
+                )}
               </div>
-            )}
+            </div>
           </div>
         ) : (
-          <div
-            className="relative inline-block origin-top-left"
-            style={{ width: `${Math.round(zoom * 100)}%`, maxWidth: zoom === 1 ? "100%" : "none" }}
-          >
-            <img
-              src={imageUrl}
-              alt="Scan"
-              className="block w-full h-auto rounded-lg border border-[#E2DBD0]"
-              style={blurBoost ? { filter: "contrast(1.32) brightness(1.03)" } : undefined}
-            />
-            {showBoxes && imageSize && imageSize.w > 0 && (
-              <svg
-                viewBox={`0 0 ${imageSize.w} ${imageSize.h}`}
-                className="absolute inset-0 w-full h-full"
-              >
-                {tables.map((tbl, tidx) => {
-                  const [tx, ty, tw, th] = tbl.box;
-                  return (
-                    <rect
-                      key={`tbl-${tidx}`}
-                      x={tx}
-                      y={ty}
-                      width={tw}
-                      height={th}
-                      rx={4}
-                      fill="rgba(20, 108, 67, 0.05)"
-                      stroke="#146C43"
-                      strokeDasharray="8 4"
-                      strokeWidth={Math.max(2.5, imageSize.w / 600)}
-                      className="pointer-events-none"
-                    />
-                  );
-                })}
-                {lines.map((ln, idx) => {
-                  const [x, y, w, h] = ln.box;
-                  const active = selectedIdx === idx;
-                  const needsReview = Boolean(ln.review);
-                  return (
-                    <rect
-                      key={idx}
-                      x={x}
-                      y={y}
-                      width={w}
-                      height={h}
-                      rx={3}
-                      fill={
-                        active
-                          ? "rgba(184, 66, 40, 0.22)"
-                          : needsReview
-                            ? "rgba(217, 119, 6, 0.14)"
-                            : "rgba(27, 54, 93, 0.08)"
-                      }
-                      stroke={active ? "#B84228" : needsReview ? "#D97706" : "#1B365D"}
-                      strokeDasharray={needsReview && !active ? "6 3" : undefined}
-                      strokeWidth={Math.max(2, imageSize.w / 700)}
-                      className="cursor-pointer"
-                      onClick={() => {
-                        setSelectedIdx(idx);
-                        if (!assignKey && fields.length) setAssignKey(fields[0].key);
-                      }}
-                    />
-                  );
-                })}
-              </svg>
-            )}
-          </div>
-        )}
-
-        {isRunning && (
-          <div className="absolute bottom-3 left-3 right-3 rounded-xl bg-[#1B365D] text-white px-3 py-2 text-xs font-medium flex items-center justify-between gap-2">
-            <span className="truncate">{statusText}</span>
-            <div className="flex items-center gap-2 shrink-0">
-              <span>
-                {lines.length} lines{tables.length ? ` · ${tables.length} ${tables.length === 1 ? "table" : "tables"}` : ""}
-              </span>
-              {isBatchScanning && onCancelBatchScan && (
-                <button
-                  type="button"
-                  onClick={onCancelBatchScan}
-                  className="px-2 py-0.5 rounded-full bg-white/15 hover:bg-white/25 text-[11px] font-semibold cursor-pointer"
-                >
-                  Cancel
-                </button>
-              )}
+          !error &&
+          !isRunning && (
+            <div className="flex h-full items-center justify-center p-6">
+              {hasFile ? "Waiting to be read" : <Button onClick={onOpenFiles}>Open files</Button>}
             </div>
-          </div>
+          )
         )}
       </div>
 
-      {/* Compact Line Assign Bar (only shown when a box is clicked) */}
-      {selectedLine && (
-        <div className="px-3 py-2 bg-[#EBE5DC] border-t border-[#DFD8CC] flex flex-wrap items-center gap-2">
-          <span className="font-ne text-xs font-medium text-[#191C20] truncate max-w-[220px]">
+      {error && !isRunning && (
+        <div role="alert" className="flex shrink-0 items-center gap-3 border-t border-rule px-3 py-2">
+          <span className="min-w-0 flex-1 text-danger">{error}</span>
+          <Button disabled={isBusy} onClick={onRescan}>
+            Try again
+          </Button>
+        </div>
+      )}
+
+      {isRunning && (
+        <div role="status" className="flex shrink-0 items-center gap-2 border-t border-rule px-3 py-2">
+          <LoaderCircle className="size-4 shrink-0 animate-spin" />
+          <span className="min-w-0 flex-1 truncate">{statusText}</span>
+          {isBatchScanning && <Button onClick={onCancelBatchScan}>Stop</Button>}
+        </div>
+      )}
+
+      {selectedLine && !isRunning && (
+        <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-rule px-3 py-2">
+          <span className="min-w-0 flex-1 basis-40 truncate" title={selectedLine.text}>
             {selectedLine.text}
           </span>
-          {selectedLine.review && (
-            <span className="px-1.5 py-0.5 rounded-full bg-[#FEF3C7] border border-[#F59E0B] text-[10px] font-semibold text-[#92400E]">
-              Review ({Math.round(selectedLine.confidence * 100)}%)
-            </span>
-          )}
           <select
-            value={assignKey}
+            aria-label="Field to fill"
+            value={assignTarget}
             onChange={(e) => setAssignKey(e.target.value)}
-            className="px-2 py-1 rounded-lg bg-white border border-[#D8D0C5] text-xs text-[#1B365D]"
+            className="control-input w-auto max-w-48"
           >
             {fields.map((f) => (
               <option key={f.key} value={f.key}>
@@ -412,25 +328,19 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
               </option>
             ))}
           </select>
-          <button
-            type="button"
+          <Button
+            variant="primary"
+            disabled={!assignTarget}
             onClick={() => {
-              if (assignKey) {
-                onAssignLineToField(assignKey, selectedLine);
-                setSelectedIdx(null);
-              }
+              onAssignLineToField(assignTarget, selectedLine);
+              setSelectedIdx(null);
             }}
-            className="px-3 py-1 rounded-full bg-[#1B365D] text-white text-xs font-semibold cursor-pointer"
           >
-            Assign
-          </button>
-          <button
-            type="button"
-            onClick={() => setSelectedIdx(null)}
-            className="px-2 py-1 text-xs text-[#5A606D] cursor-pointer"
-          >
-            Close
-          </button>
+            Fill field
+          </Button>
+          <IconButton label="Deselect line" onClick={() => setSelectedIdx(null)}>
+            <X className="size-4" />
+          </IconButton>
         </div>
       )}
     </div>

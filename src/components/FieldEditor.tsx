@@ -23,19 +23,29 @@ function loadFieldNormalizer(): Promise<FieldNormalizerModule> {
 
 interface FieldEditorProps {
   fields: ExtractedField[];
+  /** Fields read from low-confidence text. */
+  reviewKeys: ReadonlySet<string>;
   onChangeField: (key: string, patch: Partial<ExtractedField>) => void;
+  onFocusField: (key: string) => void;
 }
+
+const ROW_GRID = "grid grid-cols-2 gap-x-2 @xl:grid-cols-[minmax(0,11rem)_minmax(0,1fr)_minmax(0,1fr)]";
 
 const GROUP_LABELS: Record<ExtractedField["group"], string> = {
   identity: "Identity",
   address: "Address",
   family: "Family",
   property: "Property",
-  financial: "Tax & Valuation",
+  financial: "Tax",
   office: "Authority",
 };
 
-export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField }) => {
+export const FieldEditor: React.FC<FieldEditorProps> = ({
+  fields,
+  reviewKeys,
+  onChangeField,
+  onFocusField,
+}) => {
   const groups = Array.from(new Set(fields.map((f) => f.group)));
   const editSeqRef = useRef<Map<string, number>>(new Map());
   const dirtyFieldsRef = useRef<Set<string>>(new Set());
@@ -118,7 +128,7 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField 
   };
 
   return (
-    <div className="px-3 py-2.5 space-y-3">
+    <div className="@container">
       <datalist id="nepal-districts-list">
         {districts.map((d) => (
           <option key={d.ne} value={d.ne}>
@@ -127,83 +137,85 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({ fields, onChangeField 
         ))}
       </datalist>
 
-      {/* Column Headers */}
-      <div className="grid grid-cols-12 gap-2 px-2 text-[11px] font-semibold uppercase tracking-wide text-[#6A707C]">
-        <div className="col-span-4">Field</div>
-        <div className="col-span-4">Nepali</div>
-        <div className="col-span-4">English</div>
+      <div className={`${ROW_GRID} sticky top-0 z-10 border-b border-rule bg-paper px-4 py-1.5 text-muted`}>
+        <span className="hidden @xl:block" />
+        <span>Nepali</span>
+        <span>English</span>
       </div>
 
-      {groups.map((grp) => (
-        <div key={grp} className="space-y-1">
-          <div className="px-2 pt-1 text-[10px] font-bold uppercase tracking-wider text-[#B84228]">
-            {GROUP_LABELS[grp]}
-          </div>
-
-          <div className="rounded-2xl bg-[#F3EFE8] border border-[#E2DBD0] divide-y divide-[#E5DFD5] overflow-hidden">
+      {groups.map((group) => (
+        <section key={group} className="border-b border-rule px-4 pt-3 pb-4 last:border-b-0">
+          <h3 className="mb-1.5 text-base font-semibold">{GROUP_LABELS[group]}</h3>
+          <div className="space-y-2.5 @xl:space-y-1.5">
             {fields
-              .filter((f) => f.group === grp)
-              .map((f) => (
-                <div
-                  key={f.key}
-                  className="grid grid-cols-12 gap-2 items-center px-2.5 py-1.5 bg-[#FAF8F5] hover:bg-white m3-flat"
-                >
-                  <div className="col-span-4 min-w-0 flex items-center gap-1">
-                    <span className="text-xs font-medium text-[#1B365D] truncate" title={f.label}>
-                      {f.label}
-                    </span>
-                    {f.badge && /mismatch/i.test(f.badge) && (
-                      <span
-                        title="Converted B.S. date differs from printed English A.D. date"
-                        className="shrink-0 px-1.5 py-0.5 rounded-full bg-[#FDE8E8] border border-[#F5B5B5] text-[10px] font-semibold text-[#9B1C1C]"
-                      >
-                        {f.badge}
-                      </span>
-                    )}
-                    {f.snapped && f.rawOcr && (
-                      <button
-                        type="button"
-                        onMouseDown={() => dirtyFieldsRef.current.delete(f.key)}
-                        onClick={() => handleNepaliEdit(f, f.rawOcr || "", true)}
-                        title={`Revert auto-fix (${f.rawOcr})`}
-                        className="shrink-0 p-0.5 rounded text-[#146C43] hover:bg-[#DCE5F2] cursor-pointer"
-                      >
-                        <RotateCcw className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
+              .filter((f) => f.group === group)
+              .map((f) => {
+                const isDistrict = f.key === "district" || f.key === "birthDistrict";
+                const needsReview = reviewKeys.has(f.key);
+                return (
+                  <div key={f.key} className={`${ROW_GRID} gap-y-0.5`} onFocus={() => onFocusField(f.key)}>
+                    <div className="col-span-2 flex min-w-0 items-center gap-1.5 @xl:col-span-1 @xl:min-h-9">
+                      <span className="min-w-0 leading-tight">{f.label}</span>
+                      {needsReview && <span className="shrink-0 font-medium text-review">Check</span>}
+                      {f.badge && /mismatch/i.test(f.badge) && (
+                        <span
+                          title="The converted B.S. date differs from the printed A.D. date"
+                          className="shrink-0 font-medium text-danger"
+                        >
+                          {f.badge}
+                        </span>
+                      )}
+                      {f.snapped && f.rawOcr && (
+                        <button
+                          type="button"
+                          aria-label={`Restore scanned text: ${f.rawOcr}`}
+                          title={`Restore scanned text: ${f.rawOcr}`}
+                          onMouseDown={() => dirtyFieldsRef.current.delete(f.key)}
+                          onClick={() => handleNepaliEdit(f, f.rawOcr || "", true)}
+                          className="ml-auto flex size-7 shrink-0 items-center justify-center rounded text-muted hover:bg-tint hover:text-ink"
+                        >
+                          <RotateCcw className="size-3.5" />
+                        </button>
+                      )}
+                    </div>
 
-                  {f.key !== "amountWords" ? (
-                    <input
-                      type="text"
-                      list={f.key === "district" || f.key === "birthDistrict" ? "nepal-districts-list" : undefined}
-                      value={f.nepali}
-                      onFocus={f.key === "district" || f.key === "birthDistrict" ? ensureDistrictsLoaded : undefined}
-                      onChange={(e) => handleNepaliEdit(f, e.target.value)}
-                      onBlur={() => handleNepaliCommit(f)}
+                    {f.key !== "amountWords" && (
+                      <input
+                        type="text"
+                        lang="ne"
+                        aria-label={`${f.label}, Nepali`}
+                        list={isDistrict ? "nepal-districts-list" : undefined}
+                        value={f.nepali}
+                        onFocus={isDistrict ? ensureDistrictsLoaded : undefined}
+                        onChange={(e) => handleNepaliEdit(f, e.target.value)}
+                        onBlur={() => handleNepaliCommit(f)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                            handleNepaliCommit(f);
+                          }
+                        }}
+                        className={`control-input ${needsReview ? "border-review" : ""}`}
+                      />
+                    )}
+
+                    {/* Grows with long offices, dates and amounts so nothing is hidden while checking. */}
+                    <textarea
+                      rows={1}
+                      aria-label={`${f.label}, English`}
+                      value={f.english}
+                      onChange={(e) => handleEnglishEdit(f, e.target.value.replace(/\s*\n\s*/g, " "))}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                          handleNepaliCommit(f);
-                        }
+                        if (e.key === "Enter") e.preventDefault();
                       }}
-                      placeholder={f.labelNe}
-                      className="col-span-4 font-ne px-2 py-1 rounded-lg bg-white border border-[#DED7CC] text-xs text-[#191C20] focus:outline-none focus:border-[#1B365D]"
+                      className={`control-input field-sizing-content resize-none ${
+                        f.key === "amountWords" ? "col-span-2" : ""
+                      }`}
                     />
-                  ) : (
-                    <div className="col-span-4" />
-                  )}
-
-                  <input
-                    type="text"
-                    value={f.english}
-                    onChange={(e) => handleEnglishEdit(f, e.target.value)}
-                    placeholder={f.label}
-                    className="col-span-4 px-2 py-1 rounded-lg bg-white border border-[#DED7CC] text-xs font-medium text-[#1B365D] focus:outline-none focus:border-[#1B365D]"
-                  />
-                </div>
-              ))}
+                  </div>
+                );
+              })}
           </div>
-        </div>
+        </section>
       ))}
     </div>
   );
