@@ -179,6 +179,7 @@ export interface DatasetMetadataEntry {
   usedPadTta: boolean;
   blurBoost: boolean;
   suppressRedMarks: boolean;
+  suppressStamps: boolean;
   docType: DocType;
   splitHint: SplitHint;
   modelVersion: string;
@@ -213,6 +214,7 @@ export interface ExportPageInput {
   docType: DocType;
   blurBoost: boolean;
   suppressRedMarks: boolean;
+  suppressStamps?: boolean;
   fields: ExtractedField[];
   lines?: LineResult[];
   tables?: TableResult[];
@@ -445,6 +447,7 @@ export async function buildActiveLearningBundle(
 
     const splitHint = computeSplitHint(`${page.docId}:${page.docName}`);
     const docSlug = sanitizeSlug(page.docName);
+    const suppressStamps = page.suppressStamps ?? page.suppressRedMarks;
     const exportedBoxes = new Set<string>();
 
     try {
@@ -493,6 +496,7 @@ export async function buildActiveLearningBundle(
             usedPadTta: Boolean(field.sourceUsedPadTta),
             blurBoost: page.blurBoost,
             suppressRedMarks: page.suppressRedMarks,
+            suppressStamps,
             docType: page.docType,
             splitHint,
             modelVersion,
@@ -537,6 +541,7 @@ export async function buildActiveLearningBundle(
           usedPadTta: Boolean(field.sourceUsedPadTta),
           blurBoost: page.blurBoost,
           suppressRedMarks: page.suppressRedMarks,
+          suppressStamps,
           docType: page.docType,
           splitHint,
           modelVersion,
@@ -605,6 +610,7 @@ export async function buildActiveLearningBundle(
               usedPadTta: Boolean(cell.usedPadTta),
               blurBoost: page.blurBoost,
               suppressRedMarks: page.suppressRedMarks,
+              suppressStamps,
               docType: page.docType,
               splitHint,
               modelVersion,
@@ -646,6 +652,7 @@ export async function buildActiveLearningBundle(
             usedPadTta: Boolean(cell.usedPadTta),
             blurBoost: page.blurBoost,
             suppressRedMarks: page.suppressRedMarks,
+            suppressStamps,
             docType: page.docType,
             splitHint,
             modelVersion,
@@ -693,6 +700,7 @@ export async function buildActiveLearningBundle(
           usedPadTta: Boolean(line.usedPadTta),
           blurBoost: page.blurBoost,
           suppressRedMarks: page.suppressRedMarks,
+          suppressStamps,
           docType: page.docType,
           splitHint,
           modelVersion,
@@ -742,6 +750,7 @@ export async function buildActiveLearningBundle(
           usedPadTta: Boolean(line.usedPadTta),
           blurBoost: page.blurBoost,
           suppressRedMarks: page.suppressRedMarks,
+          suppressStamps,
           docType: page.docType,
           splitHint,
           modelVersion,
