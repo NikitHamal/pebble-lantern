@@ -394,7 +394,17 @@ describe("isLikelyBsDate calendar disambiguation", () => {
     expect(isLikelyBsDate("1999-08-27")).toBe(false);
     expect(isLikelyBsDate("2024-05-15")).toBe(false);
     expect(isLikelyBsDate("1999-08-27", "Date of Birth (A.D.):")).toBe(false);
+    expect(isLikelyBsDate("2058-04-15", "Date of Birth (A.D.):")).toBe(false);
     expect(isLikelyBsDate("2024-05-15 AD")).toBe(false);
     expect(isLikelyBsDate("2024-05-15 CE")).toBe(false);
+
+    // Dual-calendar labels fall through to dateText signals
+    expect(isLikelyBsDate("2058-04-15", "Date of Birth (B.S./A.D.):")).toBe(true);
+    expect(isLikelyBsDate("२०५८-०४-१५", "Date (B.S./A.D.)")).toBe(true);
+    expect(isLikelyBsDate("2024-05-15 B.S.", "Date (B.S./A.D.)")).toBe(true);
+    expect(isLikelyBsDate("2081-09-15", "मिति (वि.सं./ई.सं.)")).toBe(true);
+    expect(isLikelyBsDate("2001-07-30", "Date of Birth (B.S./A.D.):")).toBe(false);
+    expect(isLikelyBsDate("2024-05-15", "मिति (वि.सं./ई.सं.)")).toBe(false);
+    expect(isLikelyBsDate("2058-04-15 A.D.", "Date (B.S./A.D.)")).toBe(false);
   });
 });

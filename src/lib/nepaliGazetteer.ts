@@ -1242,19 +1242,26 @@ const EXPLICIT_BS_MARKER =
 /**
  * Determines whether a date expression should be treated as Bikram Sambat (B.S.)
  * rather than Gregorian (A.D.) during automatic conversion.
- * - Preserves dates with explicit A.D./C.E. markers.
+ * - Preserves dates with explicit A.D./C.E. markers (and non-dual A.D.-only context).
+ * - For dual-calendar context (containing both B.S. and A.D. markers), falls through to dateText signals.
  * - Converts dates using Devanagari digits, explicit B.S. markers, or years >= 2036.
  * - Preserves bare ASCII Gregorian years (e.g. 1999-08-27, 2024-05-15) without B.S. context.
  */
 export function isLikelyBsDate(dateText: string, surroundingContext = ""): boolean {
-  const combined = surroundingContext ? `${surroundingContext} ${dateText}` : dateText;
-  if (EXPLICIT_AD_MARKER.test(dateText) || (surroundingContext && EXPLICIT_AD_MARKER.test(surroundingContext))) {
+  if (EXPLICIT_AD_MARKER.test(dateText)) {
+    return false;
+  }
+  const hasContextAdMarker = Boolean(surroundingContext && EXPLICIT_AD_MARKER.test(surroundingContext));
+  const hasContextBsMarker = Boolean(surroundingContext && EXPLICIT_BS_MARKER.test(surroundingContext));
+  const isDualCalendarContext = hasContextAdMarker && hasContextBsMarker;
+
+  if (hasContextAdMarker && !isDualCalendarContext) {
     return false;
   }
   if (/[०-९]/.test(dateText)) {
     return true;
   }
-  if (EXPLICIT_BS_MARKER.test(combined)) {
+  if (EXPLICIT_BS_MARKER.test(dateText) || (hasContextBsMarker && !isDualCalendarContext)) {
     return true;
   }
   const yearMatch = neDigitsToAscii(dateText).match(/\b(19\d{2}|20\d{2}|2100)\b/);
