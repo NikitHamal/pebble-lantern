@@ -42,22 +42,83 @@ export interface ParsedDocument {
   avgConfidence: number;
 }
 
+interface DocSignal {
+  pattern: RegExp;
+  weight: number;
+}
+
+const DOC_TYPE_SIGNALS: Record<DocType, DocSignal[]> = {
+  citizenship: [
+    // High-specificity document titles and issuing authorities
+    { pattern: /नेपाली\s*नागरिकताको\s*प्रमाणपत्र|नागरिकताको\s*प्रमाण|Citizens?\s*hip\s+Certificate/i, weight: 10 },
+    { pattern: /प्रशासन\s*का(?:र्?या?|या?र्?)लय/, weight: 8 },
+    // Lower-weight body labels that may also appear on Lalpurja or tax documents
+    { pattern: /ना\.?\s*प्र\.?\s*नं/, weight: 2 },
+    { pattern: /स्थायी\s*[बव]ासस्थान/, weight: 2 },
+  ],
+  tax_clearance: [
+    // High-specificity titles and revenue authorities
+    { pattern: /कर\s*चुक्ता\s*प्रमाणपत्र|कर\s*चुक्ता|चुक्ता\s*प्रमाणपत्र/, weight: 10 },
+    { pattern: /आन्तरिक\s*राजस्व\s*कार्यालय|करदाता\s*सेवा\s*कार्यालय|Inland\s+Revenue\s+Office/i, weight: 8 },
+    // Medium-specificity tax clearance body labels
+    { pattern: /स्थायी\s*लेखा/, weight: 5 },
+    { pattern: /आयकर/, weight: 4 },
+  ],
+  tax_receipt: [
+    // High-specificity receipt titles
+    { pattern: /(?:सम्पत्ति(?:\s*तथा\s*भूमिकर)?|भूमिकर|मालपोत)\s*(?:कर\s*)?रसिद/, weight: 10 },
+    // Medium-specificity receipt labels
+    { pattern: /सम्पत्ति\s*कर|भूमिकर/, weight: 7 },
+    { pattern: /रसिद/, weight: 6 },
+    { pattern: /तिरो|कर\s*रकम/, weight: 4 },
+    // Shared label across tax receipts and tax clearance certificates
+    { pattern: /आर्थिक\s*[बव]र्ष/, weight: 1 },
+  ],
+  lalpurja: [
+    // High-specificity land ownership titles and authorities
+    { pattern: /जग्गाधनी\s*दर्ता\s*प्रमाण\s*पुर्जा|लालपुर्जा|प्रमाण\s*पुर्जा/, weight: 10 },
+    { pattern: /मालपोत\s*कार्यालय/, weight: 8 },
+    // Medium-specificity land ownership terms
+    { pattern: /जग्गाधनी/, weight: 6 },
+    { pattern: /नक्सा\s*सिट/, weight: 4 },
+    // Shared label that also appears on property tax receipts
+    { pattern: /कित्ता\s*नं/, weight: 2 },
+  ],
+};
+
+const DOC_TYPE_ORDER: DocType[] = ["citizenship", "tax_clearance", "tax_receipt", "lalpurja"];
+const HEADER_LINE_COUNT = 4;
+const HEADER_BOOST_MULTIPLIER = 1.5;
+
 /** Auto-detect which of the 4 official document types the OCR lines belong to. */
 export function detectDocType(lines: LineResult[]): DocType {
-  const joined = lines.map((l) => l.text).join("\n");
-  if (/नागरिकताको\s*प्रमाण|ना\.?\s*प्र\.?\s*नं|प्रशासन\s*का(?:र्?या?|या?र्?)लय|स्थायी\s*[बव]ासस्थान/.test(joined)) {
-    return "citizenship";
+  if (lines.length === 0) return "citizenship";
+  const sorted = [...lines].sort((a, b) => a.box[1] - b.box[1] || a.box[0] - b.box[0]);
+  const headerText = sorted
+    .slice(0, HEADER_LINE_COUNT)
+    .map((l) => l.text)
+    .join("\n");
+  const fullText = sorted.map((l) => l.text).join("\n");
+
+  let bestType: DocType = "citizenship";
+  let bestScore = 0;
+
+  for (const docType of DOC_TYPE_ORDER) {
+    let score = 0;
+    for (const signal of DOC_TYPE_SIGNALS[docType]) {
+      if (signal.pattern.test(headerText)) {
+        score += signal.weight * HEADER_BOOST_MULTIPLIER;
+      } else if (signal.pattern.test(fullText)) {
+        score += signal.weight;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestType = docType;
+    }
   }
-  if (/कर\s*चुक्ता|चुक्ता\s*प्रमाणपत्र|आयकर|स्थायी\s*लेखा/.test(joined)) {
-    return "tax_clearance";
-  }
-  if (/रसिद|सम्पत्ति\s*कर|भूमिकर|तिरो|आर्थिक\s*[बव]र्ष|कर\s*रकम/.test(joined)) {
-    return "tax_receipt";
-  }
-  if (/जग्गाधनी|लालपुर्जा|प्रमाण\s*पुर्जा|कित्ता\s*नं|मालपोत\s*कार्यालय|नक्सा\s*सिट/.test(joined)) {
-    return "lalpurja";
-  }
-  return "citizenship";
+
+  return bestScore > 0 ? bestType : "citizenship";
 }
 
 function cleanVal(s: string): string {
@@ -951,9 +1012,9 @@ export function parseDocument(
       for (const l of sorted) {
         const parts = l.text.split(/[,\s/·]+/).filter((w) => w.length >= 3);
         for (const w of parts) {
-          const cand = snapDistrict(w);
+          const cand = snapDistrict(w, { exactOnly: true });
           if (Boolean(cand.meta)) {
-            rawDist = cand.nepali;
+            rawDist = w;
             distSourceLine = l;
             break;
           }
