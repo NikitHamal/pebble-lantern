@@ -532,8 +532,9 @@ describe("pebble-lantern ocr.worker overlapped model loading", () => {
       | undefined;
     expect(done).toBeDefined();
     expect(done?.lines?.length).toBeGreaterThanOrEqual(1);
-    // Verify the wide line was split into >= 2 segments in recognizeBoxes
-    expect(Math.max(...seenBatches)).toBeGreaterThanOrEqual(2);
+    // Verify the wide line was split into >= 2 segments in recognizeBoxes and stayed at batch=1 under numThreads=1
+    expect(seenBatches.length).toBeGreaterThanOrEqual(4);
+    expect(seenBatches.every((b) => b === 1)).toBe(true);
 
     const wideLine = done!.lines![0];
     expect(wideLine.usedPadTta).toBe(true);

@@ -1,7 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import * as ort from "onnxruntime-web/wasm";
 import { infer, inferBatch, recognizeBoxes } from "../ocr.worker";
-import { makeGroups, UNPADDED_CROP } from "../recognition";
+import {
+  BATCH_MAX_SIZE,
+  BATCH_MAX_WIDTH_RATIO,
+  SINGLE_THREAD_MAX_BATCH_WIDTH,
+  SINGLE_THREAD_MAX_WIDTH_RATIO,
+  groupWidthBucketsWithPolicy,
+  makeGroups,
+  resolveBatchPolicy,
+  UNPADDED_CROP,
+} from "../recognition";
 import type { Box } from "../detect";
 
 function makeLogits(B: number, T: number, K: number, tokenIdx: number, confidenceHigh = true): Float32Array {
@@ -86,57 +95,227 @@ describe("ocr.worker width-masked dual-input batching and legacy fallback", () =
     });
   });
 
-  it("batches width-bucketed crops with widths in recognizeBoxes for dual-input sessions (primary + retry)", async () => {
-    const recorded: { dims: readonly number[]; widths: bigint[] }[] = [];
-    const session = {
-      inputNames: ["image", "widths"],
-      outputNames: ["logits"],
-      run: vi.fn(async (feeds: Record<string, ort.Tensor>) => {
-        recorded.push({
-          dims: [...feeds.image.dims],
-          widths: Array.from(feeds.widths.data as BigInt64Array),
-        });
-        const [B, , , bucketW] = feeds.image.dims;
-        const T = Math.ceil(bucketW / 4);
-        const K = chars.length + 1;
-        // Return low confidence on primary pass so padded retry pass also triggers
-        const highConf = recorded.length > 1;
-        return {
-          logits: {
-            dims: [B, T, K],
-            data: makeLogits(B, T, K, 2, highConf),
-            dispose: vi.fn(),
-          } as unknown as ort.Tensor,
-        };
-      }),
-    } as unknown as ort.InferenceSession;
+  it("batches width-bucketed crops with widths in recognizeBoxes for dual-input sessions when numThreads > 1 (primary + retry)", async () => {
+    const prevThreads = ort.env.wasm.numThreads;
+    ort.env.wasm.numThreads = 4;
+    try {
+      const recorded: { dims: readonly number[]; widths: bigint[] }[] = [];
+      const session = {
+        inputNames: ["image", "widths"],
+        outputNames: ["logits"],
+        run: vi.fn(async (feeds: Record<string, ort.Tensor>) => {
+          recorded.push({
+            dims: [...feeds.image.dims],
+            widths: Array.from(feeds.widths.data as BigInt64Array),
+          });
+          const [B, , , bucketW] = feeds.image.dims;
+          const T = Math.ceil(bucketW / 4);
+          const K = chars.length + 1;
+          // Return low confidence on primary pass so padded retry pass also triggers
+          const highConf = recorded.length > 1;
+          return {
+            logits: {
+              dims: [B, T, K],
+              data: makeLogits(B, T, K, 2, highConf),
+              dispose: vi.fn(),
+            } as unknown as ort.Tensor,
+          };
+        }),
+      } as unknown as ort.InferenceSession;
 
-    const model = { session, chars, groups, geo };
-    const page = makeBlankPage(400, 200);
-    // Three boxes with similar aspect ratios (within 1.25x width ratio) -> single width bucket of size 3
-    const boxes: Box[] = [
-      [10, 10, 100, 40],
-      [10, 60, 110, 40],
-      [10, 110, 120, 40],
+      const model = { session, chars, groups, geo };
+      const page = makeBlankPage(400, 200);
+      // Three boxes with similar aspect ratios (within 1.25x width ratio) -> single width bucket of size 3
+      const boxes: Box[] = [
+        [10, 10, 100, 40],
+        [10, 60, 110, 40],
+        [10, 110, 120, 40],
+      ];
+      const results = await recognizeBoxes(
+        model,
+        page,
+        400,
+        200,
+        boxes.map((box) => ({ box, isTableCell: false, padding: UNPADDED_CROP })),
+        0
+      );
+
+      expect(results).not.toBeNull();
+      expect(results).toHaveLength(3);
+      // Primary pass: 1 batched call of size 3; Retry pass: 1 batched call of size 3
+      expect(recorded).toHaveLength(2);
+      expect(recorded[0].dims[0]).toBe(3);
+      expect(recorded[0].widths).toEqual([160n, 176n, 192n]);
+      expect(recorded[0].dims[3]).toBe(192);
+      expect(recorded[1].dims[0]).toBe(3);
+      expect(recorded[1].widths.length).toBe(3);
+    } finally {
+      ort.env.wasm.numThreads = prevThreads;
+    }
+  });
+
+  it("resolveBatchPolicy and groupWidthBucketsWithPolicy gate on widths support, numThreads, and WebGPU", () => {
+    const dualSession = { inputNames: ["image", "widths"] };
+    const legacySession = { inputNames: ["image"] };
+
+    const legacyPolicy = resolveBatchPolicy(legacySession, { env: { wasm: { numThreads: 4 } } });
+    expect(legacyPolicy.maxBatchSize).toBe(1);
+    expect(legacyPolicy.narrowMaxBatchSize).toBe(1);
+
+    const mtPolicy = resolveBatchPolicy(dualSession, { env: { wasm: { numThreads: 4 } } });
+    expect(mtPolicy.maxBatchSize).toBe(BATCH_MAX_SIZE);
+    expect(mtPolicy.maxWidthRatio).toBe(BATCH_MAX_WIDTH_RATIO);
+
+    const gpuPolicy = resolveBatchPolicy(dualSession, { env: { wasm: { numThreads: 1 } } }, { executionProvider: "webgpu" });
+    expect(gpuPolicy.maxBatchSize).toBe(BATCH_MAX_SIZE);
+    expect(gpuPolicy.maxWidthRatio).toBe(BATCH_MAX_WIDTH_RATIO);
+
+    const stPolicy = resolveBatchPolicy(dualSession, { env: { wasm: { numThreads: 1 } } });
+    expect(stPolicy.maxBatchSize).toBe(1);
+    expect(stPolicy.narrowMaxWidth).toBe(SINGLE_THREAD_MAX_BATCH_WIDTH);
+    expect(stPolicy.narrowMaxWidthRatio).toBe(SINGLE_THREAD_MAX_WIDTH_RATIO);
+    expect(resolveBatchPolicy(dualSession, {})).toEqual(stPolicy);
+
+    const mixed = [
+      { id: 0, outW: 120 },
+      { id: 1, outW: 124 }, // within 1.05 of 120 -> batched with id 0
+      { id: 2, outW: 140 }, // > 120 * 1.05 (126) -> separate narrow bucket
+      { id: 3, outW: 240 }, // wide -> batch=1 on numThreads=1
+      { id: 4, outW: 244 }, // wide -> batch=1 on numThreads=1
     ];
-    const results = await recognizeBoxes(
-      model,
-      page,
-      400,
-      200,
-      boxes.map((box) => ({ box, isTableCell: false, padding: UNPADDED_CROP })),
-      0
-    );
 
-    expect(results).not.toBeNull();
-    expect(results).toHaveLength(3);
-    // Primary pass: 1 batched call of size 3; Retry pass: 1 batched call of size 3
-    expect(recorded).toHaveLength(2);
-    expect(recorded[0].dims[0]).toBe(3);
-    expect(recorded[0].widths).toEqual([160n, 176n, 192n]);
-    expect(recorded[0].dims[3]).toBe(192);
-    expect(recorded[1].dims[0]).toBe(3);
-    expect(recorded[1].widths.length).toBe(3);
+    expect(groupWidthBucketsWithPolicy(mixed, stPolicy).map((b) => b.items.map((x) => x.id))).toEqual([
+      [0, 1],
+      [2],
+      [3],
+      [4],
+    ]);
+    expect(groupWidthBucketsWithPolicy(mixed, mtPolicy).map((b) => b.items.map((x) => x.id))).toEqual([
+      [0, 1, 2],
+      [3, 4],
+    ]);
+    const legacyBuckets = groupWidthBucketsWithPolicy(mixed, legacyPolicy);
+    expect(legacyBuckets).toHaveLength(mixed.length);
+    expect(legacyBuckets.every((b) => b.items.length === 1)).toBe(true);
+  });
+
+  it("keeps wide crops (outW > 160) at batch=1 on primary and pad-TTA retry passes when numThreads <= 1 or omitted", async () => {
+    const prevThreads = ort.env.wasm.numThreads;
+    try {
+      for (const threads of [1, undefined] as const) {
+        ort.env.wasm.numThreads = threads;
+        const recorded: { dims: readonly number[]; widths: bigint[] }[] = [];
+        const session = {
+          inputNames: ["image", "widths"],
+          outputNames: ["logits"],
+          run: vi.fn(async (feeds: Record<string, ort.Tensor>) => {
+            recorded.push({
+              dims: [...feeds.image.dims],
+              widths: Array.from(feeds.widths.data as BigInt64Array),
+            });
+            const [B, , , bucketW] = feeds.image.dims;
+            const T = Math.ceil(bucketW / 4);
+            const K = chars.length + 1;
+            // First 3 calls are primary pass (low confidence) -> trigger 3 retry calls
+            const highConf = recorded.length > 3;
+            return {
+              logits: {
+                dims: [B, T, K],
+                data: makeLogits(B, T, K, 2, highConf),
+                dispose: vi.fn(),
+              } as unknown as ort.Tensor,
+            };
+          }),
+        } as unknown as ort.InferenceSession;
+
+        const model = { session, chars, groups, geo };
+        const page = makeBlankPage(400, 200);
+        // Primary outWs: 240, 248, 256; Retry outWs: 203, 208, 213 (all > 160)
+        const boxes: Box[] = [
+          [10, 10, 150, 40],
+          [10, 60, 155, 40],
+          [10, 110, 160, 40],
+        ];
+        const results = await recognizeBoxes(
+          model,
+          page,
+          400,
+          200,
+          boxes.map((box) => ({ box, isTableCell: false, padding: UNPADDED_CROP })),
+          0
+        );
+
+        expect(results).not.toBeNull();
+        expect(results).toHaveLength(3);
+        expect(recorded).toHaveLength(6);
+        for (const call of recorded) {
+          expect(call.dims[0]).toBe(1);
+          expect(call.widths).toHaveLength(1);
+        }
+        expect(recorded.slice(0, 3).map((c) => c.dims[3])).toEqual([240, 248, 256]);
+        expect(recorded.slice(3, 6).map((c) => c.dims[3])).toEqual([203, 208, 213]);
+      }
+    } finally {
+      ort.env.wasm.numThreads = prevThreads;
+    }
+  });
+
+  it("batches narrow crops (outW <= 160) within 1.05 ratio when numThreads = 1 on primary and pad-TTA retry passes", async () => {
+    const prevThreads = ort.env.wasm.numThreads;
+    ort.env.wasm.numThreads = 1;
+    try {
+      const recorded: { dims: readonly number[]; widths: bigint[] }[] = [];
+      const session = {
+        inputNames: ["image", "widths"],
+        outputNames: ["logits"],
+        run: vi.fn(async (feeds: Record<string, ort.Tensor>) => {
+          recorded.push({
+            dims: [...feeds.image.dims],
+            widths: Array.from(feeds.widths.data as BigInt64Array),
+          });
+          const [B, , , bucketW] = feeds.image.dims;
+          const T = Math.ceil(bucketW / 4);
+          const K = chars.length + 1;
+          // First 2 calls are primary buckets (low confidence) -> trigger 2 retry buckets
+          const highConf = recorded.length > 2;
+          return {
+            logits: {
+              dims: [B, T, K],
+              data: makeLogits(B, T, K, 2, highConf),
+              dispose: vi.fn(),
+            } as unknown as ort.Tensor,
+          };
+        }),
+      } as unknown as ort.InferenceSession;
+
+      const model = { session, chars, groups, geo };
+      const page = makeBlankPage(400, 200);
+      // Primary outWs: 120, 123 (<= 126 -> batched), 144 (> 126 -> separate bucket)
+      // Retry outWs: 123, 125 (<= 129.15 -> batched), 139 (> 129.15 -> separate bucket)
+      const boxes: Box[] = [
+        [10, 10, 75, 40],
+        [10, 60, 77, 40],
+        [10, 110, 90, 40],
+      ];
+      const results = await recognizeBoxes(
+        model,
+        page,
+        400,
+        200,
+        boxes.map((box) => ({ box, isTableCell: false, padding: UNPADDED_CROP })),
+        0
+      );
+
+      expect(results).not.toBeNull();
+      expect(results).toHaveLength(3);
+      expect(recorded).toHaveLength(4);
+      expect(recorded[0].widths).toEqual([120n, 123n]);
+      expect(recorded[1].widths).toEqual([144n]);
+      expect(recorded[2].widths).toEqual([123n, 125n]);
+      expect(recorded[3].widths).toEqual([139n]);
+    } finally {
+      ort.env.wasm.numThreads = prevThreads;
+    }
   });
 
   it("falls back to unpadded batch-1 execution in recognizeBoxes for legacy single-input sessions", async () => {

@@ -39,17 +39,16 @@ import type { PageRotation } from "./pageRotation";
 import { orderRegions } from "./layout";
 import { beamDecode, CharLM, ctcAlignConfidence, isIllegalDevaTransition, logSoftmax } from "./lm";
 import {
-  BATCH_MAX_SIZE,
-  BATCH_MAX_WIDTH_RATIO,
   borderMedianGrey,
   computeRetryCrop,
   computeSegmentOverlaps,
   decodeAndSummarize,
   DEFAULT_BORDER_FILL,
-  groupWidthBuckets,
+  groupWidthBucketsWithPolicy,
   keepLine,
   makeGroups,
   packBatchTensor,
+  resolveBatchPolicy,
   REVIEW_CONFIDENCE_THRESHOLD,
   selectRetryResult,
   shouldRetryPadded,
@@ -1138,8 +1137,8 @@ export async function recognizeBoxes(
   const leafRawConf: number[] = new Array(leaves.length);
   const leafUsedPadTta: boolean[] = new Array(leaves.length).fill(false);
   const leafRecognitionBox: Box[] = leaves.map((leaf) => leaf.box);
-  const maxBatchSize = supportsWidthMask(m.session) ? BATCH_MAX_SIZE : 1;
-  const buckets = groupWidthBuckets(leaves, maxBatchSize, BATCH_MAX_WIDTH_RATIO);
+  const policy = resolveBatchPolicy(m.session, ort);
+  const buckets = groupWidthBucketsWithPolicy(leaves, policy);
   let completedLeaves = 0;
 
   for (const bucket of buckets) {
@@ -1187,7 +1186,7 @@ export async function recognizeBoxes(
   }
 
   if (retryItems.length > 0) {
-    const retryBuckets = groupWidthBuckets(retryItems, maxBatchSize, BATCH_MAX_WIDTH_RATIO);
+    const retryBuckets = groupWidthBucketsWithPolicy(retryItems, policy);
     for (const bucket of retryBuckets) {
       if (latestJobId !== jobId) return null;
       const resized = bucket.items.map((item) => {
