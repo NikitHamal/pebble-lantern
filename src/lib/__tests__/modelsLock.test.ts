@@ -33,6 +33,12 @@ describe("models.lock.json and setup-assets.mjs guardrails", () => {
     };
     expect(glyphCore.graphSignature?.requiredInputs).toEqual(["image", "widths"]);
     expect(glyphCore.graphSignature?.minFp32ConvOps).toBeGreaterThanOrEqual(1);
+
+    const det = byName.get("det.onnx") as {
+      graphSignature?: { requiredInputs: string[]; minFp32ConvOps: number };
+    };
+    expect(det.graphSignature?.requiredInputs).toEqual(["x"]);
+    expect(det.graphSignature?.minFp32ConvOps).toBeGreaterThanOrEqual(1);
   });
 
   it("preserves strict byte-length, SHA-256, and ONNX graph-signature verification in scripts/setup-assets.mjs", () => {
@@ -41,5 +47,6 @@ describe("models.lock.json and setup-assets.mjs guardrails", () => {
     expect(script).toContain("buffer?.length === asset.bytes");
     expect(script).toContain("--verify");
     expect(script).toContain("assertOnnxGraphSignature");
+    expect(script).toContain("DEFAULT_DET_SIGNATURE");
   });
 });

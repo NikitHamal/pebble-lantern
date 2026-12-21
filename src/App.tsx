@@ -930,6 +930,15 @@ export default function App() {
                     deskewAngle: prepared.deskewAngle,
                     deskewed: true,
                   });
+                  const prepParts: string[] = [];
+                  if (prepared.cropped) prepParts.push("Cropped sheet");
+                  if (prepared.coarseRotation) prepParts.push(`Rotated ${prepared.coarseRotation}°`);
+                  if (Math.abs(prepared.deskewAngle) >= 0.5) {
+                    prepParts.push(
+                      `Deskewed ${prepared.deskewAngle > 0 ? "-" : "+"}${Math.abs(prepared.deskewAngle).toFixed(1)}°`
+                    );
+                  }
+                  const prepSummary = prepParts.length > 0 ? `${prepParts.join(" · ")} · ` : "";
                   updateDoc(docId, (d) => ({
                     ...d,
                     ...(preserveCurrentPage && d.currentPage !== clampedPage
@@ -939,7 +948,7 @@ export default function App() {
                           liveImageSize: { w: prepared.width, h: prepared.height },
                           liveDeskewAngle: prepared.deskewAngle,
                         }),
-                    statusText: `${prefix}Deskewed ${prepared.deskewAngle > 0 ? "-" : "+"}${Math.abs(prepared.deskewAngle).toFixed(1)}° · Recognizing text…`,
+                    statusText: `${prefix}${prepSummary}Recognizing text…`,
                   }));
                 });
               },
