@@ -344,6 +344,177 @@ describe("orderRegions (recursive XY-cut layout)", () => {
     ]);
   });
 
+  it("separates a dense 6-row aligned form above a staggered two-column footer without interleaving footer columns", () => {
+    // Full-region alignment: 6 matched rows out of min(8, 9) = 8 rows -> 0.75 >= 0.75 (x.formAligned = true).
+    const items: Block[] = [
+      // Dense 6-row key-value form (internal row gap = 20px)
+      mk("F1L", 20, 60, 150, 20),
+      mk("F1V", 260, 60, 180, 20),
+      mk("F2L", 20, 100, 150, 20),
+      mk("F2V", 260, 100, 180, 20),
+      mk("F3L", 20, 140, 150, 20),
+      mk("F3V", 260, 140, 180, 20),
+      mk("F4L", 20, 180, 150, 20),
+      mk("F4V", 260, 180, 180, 20),
+      mk("F5L", 20, 220, 150, 20),
+      mk("F5V", 260, 220, 180, 20),
+      mk("F6L", 20, 260, 150, 20),
+      mk("F6V", 260, 260, 180, 20),
+      // Staggered two-column footer below (section gap = 315 - 280 = 35px)
+      mk("BL1", 20, 325, 170, 20),
+      mk("BL2", 20, 365, 170, 20),
+      mk("BR1", 260, 315, 180, 20),
+      mk("BR2", 260, 355, 180, 20),
+      mk("BR3", 260, 395, 180, 20),
+    ];
+
+    expect(orderRegions(items).map((b) => b.id)).toEqual([
+      "F1L",
+      "F1V",
+      "F2L",
+      "F2V",
+      "F3L",
+      "F3V",
+      "F4L",
+      "F4V",
+      "F5L",
+      "F5V",
+      "F6L",
+      "F6V",
+      "BL1",
+      "BL2",
+      "BR1",
+      "BR2",
+      "BR3",
+    ]);
+  });
+
+  it("orders a full-width header, dense 6-row form, and staggered two-column footer in band order", () => {
+    const items: Block[] = [
+      mk("HEADER", 20, 10, 460, 24),
+      // Dense 6-row key-value form (header gap = 50px, internal row gap = 20px)
+      mk("F1L", 20, 84, 150, 20),
+      mk("F1V", 260, 84, 180, 20),
+      mk("F2L", 20, 124, 150, 20),
+      mk("F2V", 260, 124, 180, 20),
+      mk("F3L", 20, 164, 150, 20),
+      mk("F3V", 260, 164, 180, 20),
+      mk("F4L", 20, 204, 150, 20),
+      mk("F4V", 260, 204, 180, 20),
+      mk("F5L", 20, 244, 150, 20),
+      mk("F5V", 260, 244, 180, 20),
+      mk("F6L", 20, 284, 150, 20),
+      mk("F6V", 260, 284, 180, 20),
+      // Staggered two-column footer below (section gap = 340 - 304 = 36px)
+      mk("BL1", 20, 350, 170, 20),
+      mk("BL2", 20, 390, 170, 20),
+      mk("BR1", 260, 340, 180, 20),
+      mk("BR2", 260, 380, 180, 20),
+      mk("BR3", 260, 420, 180, 20),
+    ];
+
+    expect(orderRegions(items).map((b) => b.id)).toEqual([
+      "HEADER",
+      "F1L",
+      "F1V",
+      "F2L",
+      "F2V",
+      "F3L",
+      "F3V",
+      "F4L",
+      "F4V",
+      "F5L",
+      "F5V",
+      "F6L",
+      "F6V",
+      "BL1",
+      "BL2",
+      "BR1",
+      "BR2",
+      "BR3",
+    ]);
+  });
+
+  it("separates an independent two-column block above a dense 6-row aligned form", () => {
+    // Symmetric case: staggered 2-column block above a dense 6-row form (matched / minRows = 6/8 = 0.75).
+    const items: Block[] = [
+      // Independent two-column block above
+      mk("TL1", 20, 50, 170, 20),
+      mk("TL2", 20, 90, 170, 20),
+      mk("TR1", 260, 40, 180, 20),
+      mk("TR2", 260, 80, 180, 20),
+      mk("TR3", 260, 120, 180, 20),
+      // Dense 6-row key-value form below (section gap = 180 - 140 = 40px)
+      mk("F1L", 20, 180, 150, 20),
+      mk("F1V", 260, 180, 180, 20),
+      mk("F2L", 20, 220, 150, 20),
+      mk("F2V", 260, 220, 180, 20),
+      mk("F3L", 20, 260, 150, 20),
+      mk("F3V", 260, 260, 180, 20),
+      mk("F4L", 20, 300, 150, 20),
+      mk("F4V", 260, 300, 180, 20),
+      mk("F5L", 20, 340, 150, 20),
+      mk("F5V", 260, 340, 180, 20),
+      mk("F6L", 20, 380, 150, 20),
+      mk("F6V", 260, 380, 180, 20),
+    ];
+
+    expect(orderRegions(items).map((b) => b.id)).toEqual([
+      "TL1",
+      "TL2",
+      "TR1",
+      "TR2",
+      "TR3",
+      "F1L",
+      "F1V",
+      "F2L",
+      "F2V",
+      "F3L",
+      "F3V",
+      "F4L",
+      "F4V",
+      "F5L",
+      "F5V",
+      "F6L",
+      "F6V",
+    ]);
+  });
+
+  it("splits a dense form from a two-row wide-gutter dual-sided footer across a wide section break", () => {
+    // Wide gutter = 100px (>= 4.5 * 20), symmetric widths (180px vs 180px).
+    // Form internal row gap = 20px; section break = 40px (> 1.5 * 20 = 30px).
+    const items: Block[] = [
+      mk("F1L", 20, 60, 180, 20),
+      mk("F1V", 300, 60, 180, 20),
+      mk("F2L", 20, 100, 180, 20),
+      mk("F2V", 300, 100, 180, 20),
+      mk("F3L", 20, 140, 180, 20),
+      mk("F3V", 300, 140, 180, 20),
+      mk("F4L", 20, 180, 180, 20),
+      mk("F4V", 300, 180, 180, 20),
+      // Two-row dual-sided footer below wide section break (240 - 200 = 40px)
+      mk("DL1", 20, 240, 180, 20),
+      mk("DL2", 20, 280, 180, 20),
+      mk("DR1", 300, 240, 180, 20),
+      mk("DR2", 300, 280, 180, 20),
+    ];
+
+    expect(orderRegions(items).map((b) => b.id)).toEqual([
+      "F1L",
+      "F1V",
+      "F2L",
+      "F2V",
+      "F3L",
+      "F3V",
+      "F4L",
+      "F4V",
+      "DL1",
+      "DL2",
+      "DR1",
+      "DR2",
+    ]);
+  });
+
   it("keeps dual-sided scans with wide gutters and distant margin stamps in column-by-column order", () => {
     // Wide gutter = 180px (9 * lineHeight). Distant margin stamp is 110px to the right of R1:
     // even though 110 < 180, it exceeds the local word-spacing bound (2.5 * 20 = 50px).
