@@ -106,7 +106,7 @@ describe("whitenYellowPrint", () => {
       ...repeat(10, [70, 66, 30]),
     ]);
     whitenYellowPrint(rgba, gray);
-    expect(gray[60]).toBeGreaterThanOrEqual(240);
+    expect(gray[60]).toBe(255);
     expect(gray[95]).toBeLessThan(80);
   });
 

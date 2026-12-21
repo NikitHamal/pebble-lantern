@@ -231,7 +231,12 @@ export function whitenYellowPrint(rgba: Uint8ClampedArray, gray: Uint8Array): Ui
   for (let i = 0, p = 0; i < n; i++, p += 4) {
     const r = rgba[p];
     const g = rgba[p + 1];
-    if (Math.min(r, g) > rgba[p + 2]) gray[i] = Math.max(gray[i], r, g);
+    const b = rgba[p + 2];
+    if (Math.min(r, g) <= b) continue;
+    const hi = Math.max(r, g);
+    // Strong yellow is print and nothing else. Paler yellow may be a faint stroke with the print's
+    // colour bled into it, so it keeps its own brightness.
+    gray[i] = hi > 205 && hi - b > 130 ? 255 : Math.max(gray[i], hi);
   }
   return gray;
 }

@@ -68,6 +68,11 @@ describe("printed citizenship card with separate label and value boxes", () => {
     expect(f("municipality").english).toBe("Panauti Municipality");
   });
 
+  it("reads the issuing office when the copy stamp covers its first word", () => {
+    const f = parse([at(150, 70, 600, "दोस्रो प्रतिलिपि ला प्रशासन कार्यालय काभ्रेपलाञ्चोक"), ...card()]);
+    expect(f("issuingOffice").english).toBe("District Administration Office, Kavrepalanchok");
+  });
+
   it("leaves a name empty rather than filling it from the row below", () => {
     const f = parse(card().filter((l) => l.text !== "गोपाल प्रसाद अधिकारी"));
     expect(f("fullName").nepali).toBe("");

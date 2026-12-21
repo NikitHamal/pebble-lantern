@@ -718,7 +718,11 @@ export function parseDocument(
     );
     const rawType = typeMatch.value;
     const officeLineObj = frontLines.find((l) => /प्रशासन\s*का(?:र्?या?|या?र्?)लय/.test(l.text)) ?? null;
-    const rawOffice = officeLineObj?.text || "";
+    // "प्रथम प्रतिलिपि" is often stamped over the start of the office name.
+    const rawOffice = (officeLineObj?.text ?? "").replace(
+      /^(?!.*(?:जिल्ला|इलाका)\s*प्रशासन).*प्रतिलिपि.*?(?=प्रशासन)/,
+      "जिल्ला "
+    );
     const officerMatch = matchVal(officerLines, /नाम\s*,?\s*थर\s*[:：;.\-/]?/);
     const rawOfficer = officerMatch.value;
     const desigFallbackLine = officerLines.find((l) => /प्रशासकीय\s*अधिकृत/.test(l.text)) ?? null;
