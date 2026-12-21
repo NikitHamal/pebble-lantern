@@ -39,9 +39,10 @@ jobs:
           cp node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm dist/ort/
           cp node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs dist/ort/
 
-      - name: Fetch Fine-Tuned Glyph Core & Detector Assets
+      - name: Fetch & Verify Fine-Tuned Glyph Core & Detector Assets
         run: |
           node scripts/setup-assets.mjs --dist
+          node scripts/setup-assets.mjs --dist --verify
           cp LICENSE dist/LICENSE
           cp NOTICE dist/NOTICE
           cp LICENSE dist/models/LICENSE

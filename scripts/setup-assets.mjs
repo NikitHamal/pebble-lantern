@@ -1,9 +1,16 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { assertOnnxGraphSignature, DEFAULT_GLYPH_CORE_SIGNATURE } from "./onnx-signature.mjs";
 
 const manifest = JSON.parse(await readFile(new URL("../models.lock.json", import.meta.url), "utf8"));
 const target = process.argv.includes("--dist") ? "dist" : "public";
 const verifyOnly = process.argv.includes("--verify");
+
+function getSignatureRequirements(asset) {
+  if (asset.graphSignature) return asset.graphSignature;
+  if (asset.name === "glyph-core.int8.onnx") return DEFAULT_GLYPH_CORE_SIGNATURE;
+  return null;
+}
 
 for (const asset of manifest.assets) {
   const path = `${target}/models/${asset.name}`;
@@ -23,6 +30,9 @@ for (const asset of manifest.assets) {
   const valid = (buffer) =>
     buffer?.length === asset.bytes &&
     createHash("sha256").update(buffer).digest("hex") === asset.sha256;
+
+  const signatureRequirements = getSignatureRequirements(asset);
+  let signature = null;
 
   if (!valid(bytes)) {
     if (verifyOnly) {
@@ -52,9 +62,20 @@ for (const asset of manifest.assets) {
         `Release asset changed: ${asset.name}. Verify the new release before updating models.lock.json.`
       );
     }
+    if (signatureRequirements) {
+      signature = assertOnnxGraphSignature(bytes, signatureRequirements, asset.name);
+    }
     await mkdir(`${target}/models`, { recursive: true });
     await writeFile(path, bytes);
+  } else if (signatureRequirements) {
+    signature = assertOnnxGraphSignature(bytes, signatureRequirements, asset.name);
   }
 
-  console.log(`Verified ${asset.name}`);
+  if (signature) {
+    console.log(
+      `Verified ${asset.name} (inputs=[${signature.inputs.join(", ")}], Conv=${signature.opCounts.Conv ?? 0}, ConvInteger=${signature.opCounts.ConvInteger ?? 0})`
+    );
+  } else {
+    console.log(`Verified ${asset.name}`);
+  }
 }
