@@ -193,6 +193,57 @@ describe("detectDocType", () => {
     ]);
     expect(detectDocType(receiptWithKitta)).toBe("tax_receipt");
   });
+
+  it("classifies Lalpurja, tax_clearance, and tax_receipt documents containing ना.प्र.नं. or स्थायी बासस्थान accurately", () => {
+    const lalpurjaWithCit = makeVerticalLines([
+      "नेपाल सरकार · मालपोत कार्यालय",
+      "जग्गाधनी दर्ता प्रमाण पुर्जा",
+      "जग्गाधनीको नाम थर: प्रिया श्रेष्ठ",
+      "ना.प्र.नं.: २७-०१-७६-०४८२१",
+      "स्थायी बासस्थान: ललितपुर",
+      "जिल्ला: ललितपुर",
+      "न.पा.: गोदावरी नगरपालिका",
+      "कित्ता नं.: ४८२",
+      "क्षेत्रफल: ०-४-२-०",
+    ]);
+    expect(detectDocType(lalpurjaWithCit)).toBe("lalpurja");
+    const parsedLalpurja = parseDocument(lalpurjaWithCit);
+    expect(parsedLalpurja.docType).toBe("lalpurja");
+    expect(parsedLalpurja.fields.find((f) => f.key === "kittaNo")?.english).toBe("482");
+
+    const taxClearanceWithCit = makeVerticalLines([
+      "आन्तरिक राजस्व कार्यालय, नयाँबानेश्वर",
+      "कर चुक्ता प्रमाणपत्र",
+      "च.नं.: ४१९२",
+      "नाम थर: लक्ष्मण खड्का",
+      "ना.प्र.नं.: २७-०१-७६-०४८२१",
+      "स्थायी बासस्थान: काठमाडौं",
+      "स्थायी लेखा नं.: ६०९८२१४५३",
+      "आर्थिक वर्ष: २०८०/०८१",
+    ]);
+    expect(detectDocType(taxClearanceWithCit)).toBe("tax_clearance");
+    const parsedClearance = parseDocument(taxClearanceWithCit);
+    expect(parsedClearance.docType).toBe("tax_clearance");
+    expect(parsedClearance.fields.find((f) => f.key === "panNo")?.english).toBe("609821453");
+
+    const taxReceiptWithCit = makeVerticalLines([
+      "बुटवल उपमहानगरपालिका · राजस्व शाखा",
+      "सम्पत्ति कर रसिद",
+      "रसिद नं.: ०८२-११२२",
+      "करदाताको नाम: रमेश अधिकारी",
+      "ना.प्र.नं.: ३७-०१-७२-०१९९९",
+      "स्थायी बासस्थान: रूपन्देही",
+      "कित्ता नं.: ९४५",
+      "जम्मा: रू. ४,८५०.५०",
+    ]);
+    expect(detectDocType(taxReceiptWithCit)).toBe("tax_receipt");
+    const parsedReceipt = parseDocument(taxReceiptWithCit);
+    expect(parsedReceipt.docType).toBe("tax_receipt");
+    expect(parsedReceipt.fields.find((f) => f.key === "receiptNo")?.english).toBe("082-1122");
+    expect(parsedReceipt.fields.find((f) => f.key === "amountWords")?.english).toBe(
+      "Nepalese Rupees Four Thousand Eight Hundred Fifty and Fifty Paisa Only"
+    );
+  });
 });
 
 describe("parseDocument — tax_receipt", () => {
@@ -437,5 +488,43 @@ describe("parseDocument — tax_clearance exact district fallback", () => {
     expect(byKey.district.nepali).toBe("झापा");
     expect(byKey.district.english).toBe("Jhapa");
     expect(byKey.district.badge).toBe("Koshi Province");
+  });
+
+  it("does not fuzzy-snap summary row जम्मा to Jumla on a Baneshwor tax clearance without a district label", () => {
+    const lines = makeVerticalLines([
+      "नेपाल सरकार",
+      "आन्तरिक राजस्व कार्यालय, नयाँबानेश्वर",
+      "कर चुक्ता प्रमाणपत्र",
+      "च.नं.: ४१९२",
+      "मिति: २०८२-०१-२२",
+      "नाम थर: लक्ष्मण खड्का",
+      "स्थायी लेखा नं.: ६०९८२१४५३",
+      "आर्थिक वर्ष: २०८०/०८१",
+      "जम्मा ८,५०,०००.०० २५,५००.००",
+    ]);
+
+    const parsed = parseDocument(lines);
+    expect(parsed.docType).toBe("tax_clearance");
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+    expect(byKey.district.nepali).toBe("");
+    expect(byKey.district.english).toBe("");
+    expect(byKey.district.nepali).not.toBe("जुम्ला");
+  });
+
+  it("preserves snapped provenance and rawOcr when tax_clearance fallback matches an official district alias", () => {
+    const lines = makeVerticalLines([
+      "काठमान्डौ महानगरपालिका · वडा नं. १० कार्यालय",
+      "कर चुक्ता प्रमाणपत्र",
+      "च.नं.: ४१९२",
+      "स्थायी लेखा नं.: ६०९८२१४५३",
+      "आर्थिक वर्ष: २०८०/०८१",
+    ]);
+
+    const parsed = parseDocument(lines, "tax_clearance");
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+    expect(byKey.district.nepali).toBe("काठमाडौं");
+    expect(byKey.district.english).toBe("Kathmandu");
+    expect(byKey.district.snapped).toBe(true);
+    expect(byKey.district.rawOcr).toBe("काठमान्डौ");
   });
 });
