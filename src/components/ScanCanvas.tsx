@@ -37,6 +37,8 @@ interface ScanCanvasProps {
   onRotate: () => void;
   notebookMode: boolean;
   onToggleNotebookMode: () => void;
+  suppressStamps: boolean;
+  onToggleStamps: () => void;
   onFileSelected: (file: File) => void;
   onPageChange: (page: number) => void;
   onScanAll?: () => void;
@@ -64,6 +66,8 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
   onRotate,
   notebookMode,
   onToggleNotebookMode,
+  suppressStamps,
+  onToggleStamps,
   onFileSelected,
   onPageChange,
   onScanAll,
@@ -226,6 +230,21 @@ export const ScanCanvas: React.FC<ScanCanvasProps> = ({
           >
             <BookOpen className="w-3.5 h-3.5" />
             <span>Notebook</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleStamps}
+            aria-pressed={suppressStamps}
+            title="Suppress stamps"
+            className={`m3-flat inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer border ${
+              suppressStamps
+                ? "bg-[#DCE5F2] border-[#C4D3E8] text-[#1B365D]"
+                : "bg-[#FAF8F5] border-[#D8D0C5] text-[#4E5563]"
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>Stamps</span>
           </button>
 
           {imageUrl && (

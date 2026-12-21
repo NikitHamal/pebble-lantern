@@ -9,22 +9,33 @@ import * as ort from "onnxruntime-web/wasm";
 import manifest from "../../models.lock.json";
 import {
   applySoftBlurBoost,
+  cropRgba,
   dbBoxes,
   dbInputSize,
+  detectSheetCropBox,
+  detectTextAxis,
+  downsampleRgbaToGray,
   estimateRgbaSkew,
+  extractOrientationProbeBoxes,
   flatten,
   mergeBoxes,
   mergeRows,
   readingOrder,
   resizeRegion,
+  rotateFloat180,
+  rotateGrayOrthogonal,
   rotateRgbaBounded,
-  shouldSuppressRed,
+  rotateRgbaOrthogonal,
+  selectCoarseOrientation,
+  shouldSuppressStamps,
   splitTallBoxes,
   splitWideBox,
-  suppressRedMarks,
+  suppressChromaticStamps,
   type Box,
+  type OrientationProbeScore,
 } from "./detect";
 import { boundedSize } from "./limits";
+import type { PageRotation } from "./pageRotation";
 import { orderRegions } from "./layout";
 import { beamDecode, CharLM, ctcAlignConfidence, isIllegalDevaTransition, logSoftmax } from "./lm";
 import {
@@ -62,8 +73,12 @@ export type { LineResult, TableCellResult, TableResult };
 export type LayoutMode = "auto" | "notebook" | "line" | "scene";
 export type RunOptions = {
   denoise?: boolean;
+  suppressStamps?: boolean;
+  /** @deprecated Legacy alias for stamp/red-margin suppression. */
   suppressRed?: boolean;
   deskew?: boolean;
+  autoCrop?: boolean;
+  autoOrient?: boolean;
   blurBoost?: boolean;
   useLm?: boolean;
 };
@@ -100,7 +115,16 @@ type WorkerIn =
 type WorkerOut =
   | { type: "cache-status"; cached: boolean }
   | { type: "status"; jobId: number; text: string; downloadPct?: number | null; cached?: boolean }
-  | { type: "prepared"; jobId: number; deskewAngle: number; width: number; height: number; rgba: ArrayBuffer }
+  | {
+      type: "prepared";
+      jobId: number;
+      deskewAngle: number;
+      width: number;
+      height: number;
+      rgba: ArrayBuffer;
+      cropped?: boolean;
+      coarseRotation?: PageRotation;
+    }
   | { type: "line"; jobId: number; line: LineResult }
   | { type: "lines"; jobId: number; lines: LineResult[] }
   | { type: "table"; jobId: number; table: TableResult }
@@ -1278,6 +1302,59 @@ export function finalizeDocumentOrder(
   return { orderedLines, plainText, proseText };
 }
 
+/** Runs fast coarse 4-way orientation detection (0 / 90 / 180 / 270 deg) inside the worker:
+ *  1. Compares horizontal vs vertical projection-profile gradient energy.
+ *  2. Extracts up to 3 high-ink horizontal candidate text-line strips (after a 90° CW preview
+ *     rotation when lines run vertically).
+ *  3. Waits for `pendingModel` only when candidate strips exist, and runs fast greedy CTC
+ *     decoding (`useLm = false`) on both opposite orientations to select the winner. */
+async function detectCoarseOrientationForWorker(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  pendingModel: Promise<LoadedModel>,
+  jobId: number
+): Promise<PageRotation> {
+  const { axis } = detectTextAxis(rgba, width, height);
+  const { gray, width: sw, height: sh } = downsampleRgbaToGray(rgba, width, height, 960);
+  const { fl } = flatten(gray, sw, sh, false);
+
+  let probeGray: ArrayLike<number> = fl;
+  let probeW = sw;
+  let probeH = sh;
+  if (axis === "vertical") {
+    const rot90 = rotateGrayOrthogonal(fl, sw, sh, 90);
+    probeGray = rot90.gray;
+    probeW = rot90.width;
+    probeH = rot90.height;
+  }
+
+  const probeBoxes = extractOrientationProbeBoxes(probeGray, probeW, probeH, 3);
+  if (probeBoxes.length === 0) {
+    return axis === "vertical" ? 90 : 0;
+  }
+
+  const model = await pendingModel;
+  if (latestJobId !== jobId) return 0;
+
+  const geoH = model.geo.height;
+  const probesA: OrientationProbeScore[] = [];
+  const probesB: OrientationProbeScore[] = [];
+  for (const [bx, by, bw, bh] of probeBoxes) {
+    const outW = computeOutWidth(bw, bh, model.geo);
+    const stripA = resizeRegion(probeGray, probeW, probeH, bx, by, bw, bh, outW, geoH, DEFAULT_BORDER_FILL);
+    const stripB = rotateFloat180(stripA);
+    const resA = await infer(model, stripA, outW, false, undefined, false);
+    if (latestJobId !== jobId) return 0;
+    const resB = await infer(model, stripB, outW, false, undefined, false);
+    if (latestJobId !== jobId) return 0;
+    probesA.push({ text: resA.text, conf: resA.conf });
+    probesB.push({ text: resB.text, conf: resB.conf });
+  }
+
+  return selectCoarseOrientation(axis, probesA, probesB);
+}
+
 export async function checkCached(baseUrl: string): Promise<boolean> {
   if (typeof caches === "undefined") return false;
   try {
@@ -1318,8 +1395,10 @@ if (typeof self !== "undefined") {
     latestJobId = jobId;
     const rgba = new Uint8ClampedArray(msg.rgba);
     const denoise = options?.denoise ?? true;
-    const suppressRed = shouldSuppressRed(mode, options?.suppressRed);
+    const suppressStamps = shouldSuppressStamps(mode, options?.suppressStamps ?? options?.suppressRed);
     const enableDeskew = options?.deskew ?? true;
+    const enableAutoCrop = options?.autoCrop ?? enableDeskew;
+    const enableAutoOrient = options?.autoOrient ?? enableDeskew;
     const enableBlurBoost = options?.blurBoost ?? msg.blurBoost ?? false;
     const useLm = options?.useLm;
     const loadLm = () => getLanguageModel(baseUrl);
@@ -1346,23 +1425,64 @@ if (typeof self !== "undefined") {
       let workRgba: Uint8ClampedArray = rgba;
       let workW = width;
       let workH = height;
-      if (enableDeskew && effectiveMode !== "line") {
-        const skew = estimateRgbaSkew(rgba, width, height, 15);
-        if (Math.abs(skew) >= 0.5) {
-          const rotated = deskewRgbaForWorker(rgba, width, height, -skew);
-          workRgba = rotated.rgba;
-          workW = rotated.width;
-          workH = rotated.height;
+      let cropped = false;
+      let coarseRotation: PageRotation = 0;
+      let deskewAngle = 0;
+
+      if (effectiveMode !== "line") {
+        if (enableAutoCrop) {
+          const cropBox = detectSheetCropBox(workRgba, workW, workH);
+          if (cropBox) {
+            const croppedPage = cropRgba(workRgba, workW, workH, cropBox);
+            workRgba = croppedPage.rgba;
+            workW = croppedPage.width;
+            workH = croppedPage.height;
+            cropped = true;
+          }
+        }
+
+        if (enableAutoOrient) {
+          const detectedRot = await detectCoarseOrientationForWorker(
+            workRgba,
+            workW,
+            workH,
+            pendingModel,
+            jobId
+          );
+          if (latestJobId !== jobId) return;
+          if (detectedRot !== 0) {
+            const rotated = rotateRgbaOrthogonal(workRgba, workW, workH, detectedRot);
+            workRgba = rotated.rgba;
+            workW = rotated.width;
+            workH = rotated.height;
+            coarseRotation = detectedRot;
+          }
+        }
+
+        if (enableDeskew) {
+          const skew = estimateRgbaSkew(workRgba, workW, workH, 15);
+          if (Math.abs(skew) >= 0.5) {
+            const rotated = deskewRgbaForWorker(workRgba, workW, workH, -skew);
+            workRgba = rotated.rgba;
+            workW = rotated.width;
+            workH = rotated.height;
+            deskewAngle = skew;
+          }
+        }
+
+        if (cropped || coarseRotation !== 0 || Math.abs(deskewAngle) >= 0.5) {
           if (latestJobId !== jobId) return;
           const preparedBuffer = workRgba.slice().buffer;
           post(
             {
               type: "prepared",
               jobId,
-              deskewAngle: skew,
+              deskewAngle,
               width: workW,
               height: workH,
               rgba: preparedBuffer,
+              ...(cropped ? { cropped: true } : {}),
+              ...(coarseRotation !== 0 ? { coarseRotation } : {}),
             },
             [preparedBuffer]
           );
@@ -1374,7 +1494,7 @@ if (typeof self !== "undefined") {
         workRgba = applySoftBlurBoost(workRgba);
       }
 
-      const lum = suppressRedMarks(workRgba, workW, workH, suppressRed);
+      const lum = suppressChromaticStamps(workRgba, workW, workH, { suppress: suppressStamps });
       const { fl: rawGray } = flatten(lum, workW, workH, denoise);
       if (latestJobId !== jobId) return;
 
