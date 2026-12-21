@@ -56,9 +56,11 @@ import {
   updateTableCell,
 } from "./lib/table";
 import { ScanCanvas } from "./components/ScanCanvas";
-import { FieldEditor } from "./components/FieldEditor";
 import type { TableCellEditPatch } from "./components/TablePreview";
 
+const FieldEditor = React.lazy(() =>
+  import("./components/FieldEditor").then((m) => ({ default: m.FieldEditor }))
+);
 const CertificatePreview = React.lazy(() =>
   import("./components/CertificatePreview").then((m) => ({ default: m.CertificatePreview }))
 );
@@ -930,6 +932,15 @@ export default function App() {
                     deskewAngle: prepared.deskewAngle,
                     deskewed: true,
                   });
+                  const prepParts: string[] = [];
+                  if (prepared.cropped) prepParts.push("Cropped sheet");
+                  if (prepared.coarseRotation) prepParts.push(`Rotated ${prepared.coarseRotation}°`);
+                  if (Math.abs(prepared.deskewAngle) >= 0.5) {
+                    prepParts.push(
+                      `Deskewed ${prepared.deskewAngle > 0 ? "-" : "+"}${Math.abs(prepared.deskewAngle).toFixed(1)}°`
+                    );
+                  }
+                  const prepSummary = prepParts.length > 0 ? `${prepParts.join(" · ")} · ` : "";
                   updateDoc(docId, (d) => ({
                     ...d,
                     ...(preserveCurrentPage && d.currentPage !== clampedPage
@@ -939,7 +950,7 @@ export default function App() {
                           liveImageSize: { w: prepared.width, h: prepared.height },
                           liveDeskewAngle: prepared.deskewAngle,
                         }),
-                    statusText: `${prefix}Deskewed ${prepared.deskewAngle > 0 ? "-" : "+"}${Math.abs(prepared.deskewAngle).toFixed(1)}° · Recognizing text…`,
+                    statusText: `${prefix}${prepSummary}Recognizing text…`,
                   }));
                 });
               },
@@ -2606,7 +2617,9 @@ export default function App() {
           <div className="flex-1 min-h-0 overflow-hidden bg-[#FAF8F5]">
             {tab === "fields" && (
               <div className="h-full overflow-y-auto">
-                <FieldEditor fields={activeFields} onChangeField={handleChangeField} />
+                <Suspense fallback={null}>
+                  <FieldEditor fields={activeFields} onChangeField={handleChangeField} />
+                </Suspense>
                 {activeTables.length > 0 && (
                   <div className="px-3 pb-3">
                     <div className="px-2 pb-1.5 text-[10px] font-bold uppercase tracking-wider text-[#B84228]">

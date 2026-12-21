@@ -3,6 +3,7 @@
 
 import { orderRegions } from "./layout";
 import { boundedSize } from "./limits";
+import type { PageRotation } from "./pageRotation";
 import { splitBoxBySoftValley, type SoftValleySplitOptions } from "./softValley";
 
 export { splitBoxBySoftValley, type SoftValleySplitOptions };
@@ -946,40 +947,181 @@ export function unrotateBox(box: Box, w: number, h: number, appliedAngleDeg: num
   return [x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0)];
 }
 
-/** Area-averaging resize of a region of a grayscale image to W x H (values 0..1). */
+/**
+ * Resize a region of a grayscale image to W x H (values 0..1).
+ * Uses area-averaging when downscaling on both axes (`bw >= W && bh >= H`)
+ * and separable 4-tap Keys bicubic interpolation (`a = -0.75`, matching OpenCV
+ * `cv2.INTER_CUBIC`) on any upscaled axis, with area-averaging on any
+ * downscaled axis for mixed-axis crops.
+ */
 export function resizeRegion(
   src: ArrayLike<number>, sw: number, sh: number,
   bx: number, by: number, bw: number, bh: number,
   W: number, H: number, fill = 250,
   clip?: Box
 ): Float32Array {
+  if (W <= 0 || H <= 0) return new Float32Array(0);
   const out = new Float32Array(W * H);
+  if (bw <= 0 || bh <= 0) {
+    out.fill((fill <= 0 ? 0 : fill >= 255 ? 255 : fill) / 255);
+    return out;
+  }
   const sx = bw / W, sy = bh / H;
   const clipX0 = clip ? Math.max(0, clip[0]) : 0;
   const clipY0 = clip ? Math.max(0, clip[1]) : 0;
   const clipX1 = clip ? Math.min(sw, clip[0] + clip[2]) : sw;
   const clipY1 = clip ? Math.min(sh, clip[1] + clip[3]) : sh;
-  for (let v = 0; v < H; v++) {
-    const ya = by + v * sy, yb = ya + sy;
-    const iy0 = Math.floor(ya), iy1 = Math.max(iy0 + 1, Math.ceil(yb));
+
+  if (bw >= W && bh >= H) {
+    for (let v = 0; v < H; v++) {
+      const ya = by + v * sy, yb = ya + sy;
+      const iy0 = Math.floor(ya), iy1 = Math.max(iy0 + 1, Math.ceil(yb));
+      for (let u = 0; u < W; u++) {
+        const xa = bx + u * sx, xb = xa + sx;
+        const ix0 = Math.floor(xa), ix1 = Math.max(ix0 + 1, Math.ceil(xb));
+        let s = 0, wsum = 0;
+        for (let y = iy0; y < iy1; y++) {
+          const wy = Math.min(yb, y + 1) - Math.max(ya, y);
+          if (wy <= 0) continue;
+          for (let x = ix0; x < ix1; x++) {
+            const wx = Math.min(xb, x + 1) - Math.max(xa, x);
+            if (wx <= 0) continue;
+            const val = x >= clipX0 && y >= clipY0 && x < clipX1 && y < clipY1 ? src[y * sw + x] : fill;
+            s += val * wx * wy;
+            wsum += wx * wy;
+          }
+        }
+        out[v * W + u] = (wsum ? s / wsum : fill) / 255;
+      }
+    }
+    return out;
+  }
+
+  const upscaleX = bw < W;
+  const upscaleY = bh < H;
+
+  let yMin: number;
+  let yMax: number;
+  if (upscaleY) {
+    yMin = Math.floor(by + 0.5 * sy - 0.5) - 1;
+    yMax = Math.floor(by + (H - 0.5) * sy - 0.5) + 2;
+  } else {
+    yMin = Math.floor(by);
+    const lastYa = by + (H - 1) * sy;
+    const lastYb = lastYa + sy;
+    yMax = Math.max(Math.floor(lastYa) + 1, Math.ceil(lastYb)) - 1;
+  }
+  const rowCount = yMax - yMin + 1;
+  const tmp = new Float32Array(rowCount * W);
+
+  // Precompute horizontal cubic taps and Keys (a = -0.75) weights when upscaling X
+  let xIdx: Int32Array | null = null;
+  let xW: Float32Array | null = null;
+  if (upscaleX) {
+    xIdx = new Int32Array(W);
+    xW = new Float32Array(W * 4);
     for (let u = 0; u < W; u++) {
-      const xa = bx + u * sx, xb = xa + sx;
-      const ix0 = Math.floor(xa), ix1 = Math.max(ix0 + 1, Math.ceil(xb));
-      let s = 0, wsum = 0;
-      for (let y = iy0; y < iy1; y++) {
-        const wy = Math.min(yb, y + 1) - Math.max(ya, y);
-        if (wy <= 0) continue;
+      const fx = bx + (u + 0.5) * sx - 0.5;
+      const ix = Math.floor(fx);
+      const t = fx - ix;
+      const t2 = t * t;
+      const t3 = t2 * t;
+      const mt = 1 - t;
+      const mt2 = mt * mt;
+      const mt3 = mt2 * mt;
+      xIdx[u] = ix;
+      const base = u * 4;
+      xW[base] = -0.75 * t * mt2;
+      xW[base + 1] = 1.25 * t3 - 2.25 * t2 + 1;
+      xW[base + 2] = 1.25 * mt3 - 2.25 * mt2 + 1;
+      xW[base + 3] = -0.75 * mt * t2;
+    }
+  }
+
+  // Pass 1: horizontal resize for each needed source row
+  for (let r = 0; r < rowCount; r++) {
+    const y = yMin + r;
+    const rowOff = r * W;
+    if (y < clipY0 || y >= clipY1) {
+      tmp.fill(fill, rowOff, rowOff + W);
+      continue;
+    }
+    const srcRow = y * sw;
+    if (upscaleX) {
+      for (let u = 0; u < W; u++) {
+        const ix = xIdx![u];
+        const base = u * 4;
+        const x0 = ix - 1;
+        const x1 = ix;
+        const x2 = ix + 1;
+        const x3 = ix + 2;
+        const s0 = x0 >= clipX0 && x0 < clipX1 ? src[srcRow + x0] : fill;
+        const s1 = x1 >= clipX0 && x1 < clipX1 ? src[srcRow + x1] : fill;
+        const s2 = x2 >= clipX0 && x2 < clipX1 ? src[srcRow + x2] : fill;
+        const s3 = x3 >= clipX0 && x3 < clipX1 ? src[srcRow + x3] : fill;
+        tmp[rowOff + u] = s0 * xW![base] + s1 * xW![base + 1] + s2 * xW![base + 2] + s3 * xW![base + 3];
+      }
+    } else {
+      for (let u = 0; u < W; u++) {
+        const xa = bx + u * sx, xb = xa + sx;
+        const ix0 = Math.floor(xa), ix1 = Math.max(ix0 + 1, Math.ceil(xb));
+        let s = 0, wsum = 0;
         for (let x = ix0; x < ix1; x++) {
           const wx = Math.min(xb, x + 1) - Math.max(xa, x);
           if (wx <= 0) continue;
-          const val = x >= clipX0 && y >= clipY0 && x < clipX1 && y < clipY1 ? src[y * sw + x] : fill;
-          s += val * wx * wy;
-          wsum += wx * wy;
+          const val = x >= clipX0 && x < clipX1 ? src[srcRow + x] : fill;
+          s += val * wx;
+          wsum += wx;
         }
+        tmp[rowOff + u] = wsum ? s / wsum : fill;
       }
-      out[v * W + u] = (wsum ? s / wsum : fill) / 255;
     }
   }
+
+  // Pass 2: vertical resize with [0, 255] clamping before normalizing to [0, 1]
+  if (upscaleY) {
+    for (let v = 0; v < H; v++) {
+      const fy = by + (v + 0.5) * sy - 0.5;
+      const iy = Math.floor(fy);
+      const t = fy - iy;
+      const t2 = t * t;
+      const t3 = t2 * t;
+      const mt = 1 - t;
+      const mt2 = mt * mt;
+      const mt3 = mt2 * mt;
+      const w0 = -0.75 * t * mt2;
+      const w1 = 1.25 * t3 - 2.25 * t2 + 1;
+      const w2 = 1.25 * mt3 - 2.25 * mt2 + 1;
+      const w3 = -0.75 * mt * t2;
+      const r0 = (iy - 1 - yMin) * W;
+      const r1 = r0 + W;
+      const r2 = r1 + W;
+      const r3 = r2 + W;
+      const outRow = v * W;
+      for (let u = 0; u < W; u++) {
+        const val = tmp[r0 + u] * w0 + tmp[r1 + u] * w1 + tmp[r2 + u] * w2 + tmp[r3 + u] * w3;
+        out[outRow + u] = (val <= 0 ? 0 : val >= 255 ? 255 : val) / 255;
+      }
+    }
+  } else {
+    for (let v = 0; v < H; v++) {
+      const ya = by + v * sy, yb = ya + sy;
+      const iy0 = Math.floor(ya), iy1 = Math.max(iy0 + 1, Math.ceil(yb));
+      const outRow = v * W;
+      for (let u = 0; u < W; u++) {
+        let s = 0, wsum = 0;
+        for (let y = iy0; y < iy1; y++) {
+          const wy = Math.min(yb, y + 1) - Math.max(ya, y);
+          if (wy <= 0) continue;
+          s += tmp[(y - yMin) * W + u] * wy;
+          wsum += wy;
+        }
+        const val = wsum ? s / wsum : fill;
+        out[outRow + u] = (val <= 0 ? 0 : val >= 255 ? 255 : val) / 255;
+      }
+    }
+  }
+
   return out;
 }
 
@@ -1058,8 +1200,8 @@ export function mergeBoxes(input: Box[]): Box[] {
   return active;
 }
 
-const FALLBACK_SINGLE_LINE_H = 26;
-const ABSOLUTE_MAX_LINE_H = 55;
+const MIN_FALLBACK_SINGLE_LINE_H = 26;
+const MIN_ABSOLUTE_MAX_LINE_H = 55;
 
 /** Splits vertically merged line boxes at their deepest smoothed horizontal ink valleys. */
 export function splitTallBoxes(boxes: Box[], flGray: ArrayLike<number>, W: number, H: number): Box[] {
@@ -1069,10 +1211,13 @@ export function splitTallBoxes(boxes: Box[], flGray: ArrayLike<number>, W: numbe
     const hs = boxes.map((b) => b[3]).sort((a, b) => a - b);
     baseH = Math.max(12, hs[Math.floor((hs.length - 1) * 0.25)]);
   } else {
-    baseH = FALLBACK_SINGLE_LINE_H;
+    baseH = Math.max(MIN_FALLBACK_SINGLE_LINE_H, Math.round(H * 0.04));
   }
-  const maxLineHeight = Math.min(1.65 * baseH, ABSOLUTE_MAX_LINE_H);
-  const minBandHeight = Math.max(10, Math.min(14, Math.round(baseH * 0.45)));
+  const scaleMaxLineH = Math.max(MIN_ABSOLUTE_MAX_LINE_H, Math.round(H * 0.075));
+  const maxLineHeight = Math.min(1.65 * baseH, scaleMaxLineH);
+  const effectiveBaseH = Math.min(baseH, maxLineHeight);
+  const minBandHeight = Math.max(10, Math.round(effectiveBaseH * 0.45));
+  const overlapPx = Math.max(2, Math.round(effectiveBaseH * 0.08));
   const out: Box[] = [];
   for (const b of boxes) {
     const parts = splitBoxBySoftValley(b, flGray, W, H, {
@@ -1080,7 +1225,7 @@ export function splitTallBoxes(boxes: Box[], flGray: ArrayLike<number>, W: numbe
       minBandHeight,
       maxDepth: 5,
       valleyRatio: 0.65,
-      overlapPx: 2,
+      overlapPx,
       minWidth: 8,
     });
     for (const p of parts) out.push(p);
@@ -1304,3 +1449,690 @@ export function dbBoxes(pm: ArrayLike<number>, nh: number, nw: number, W: number
   }
   return readingOrder(mergeBoxes(boxes));
 }
+
+export type TextAxis = "horizontal" | "vertical";
+
+export interface TextAxisResult {
+  axis: TextAxis;
+  ratio: number;
+  horizontalEnergy: number;
+  verticalEnergy: number;
+}
+
+export interface OrientationProbeScore {
+  text: string;
+  conf: number;
+}
+
+/** Fast 2x2-sampled RGBA-to-grayscale downsampler capped at `maxSide` on the longest dimension. */
+export function downsampleRgbaToGray(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  maxSide: number
+): { gray: Float32Array; width: number; height: number } {
+  const maxDim = Math.max(w, h);
+  if (maxDim <= maxSide) {
+    const n = w * h;
+    const gray = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const p = i * 4;
+      gray[i] = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
+    }
+    return { gray, width: w, height: h };
+  }
+  const scale = maxSide / maxDim;
+  const sw = Math.max(1, Math.round(w * scale));
+  const sh = Math.max(1, Math.round(h * scale));
+  const sx0 = new Int32Array(sw);
+  const sx1 = new Int32Array(sw);
+  for (let sx = 0; sx < sw; sx++) {
+    sx0[sx] = Math.min(w - 1, Math.floor(((sx + 0.25) * w) / sw));
+    sx1[sx] = Math.min(w - 1, Math.floor(((sx + 0.75) * w) / sw));
+  }
+  const gray = new Float32Array(sw * sh);
+  for (let sy = 0; sy < sh; sy++) {
+    const r0 = Math.min(h - 1, Math.floor(((sy + 0.25) * h) / sh)) * w;
+    const r1 = Math.min(h - 1, Math.floor(((sy + 0.75) * h) / sh)) * w;
+    const dst = sy * sw;
+    for (let sx = 0; sx < sw; sx++) {
+      const a = sx0[sx];
+      const b = sx1[sx];
+      const p00 = (r0 + a) * 4;
+      const p01 = (r0 + b) * 4;
+      const p10 = (r1 + a) * 4;
+      const p11 = (r1 + b) * 4;
+      const l00 = 0.299 * rgba[p00] + 0.587 * rgba[p00 + 1] + 0.114 * rgba[p00 + 2];
+      const l01 = 0.299 * rgba[p01] + 0.587 * rgba[p01 + 1] + 0.114 * rgba[p01 + 2];
+      const l10 = 0.299 * rgba[p10] + 0.587 * rgba[p10 + 1] + 0.114 * rgba[p10 + 2];
+      const l11 = 0.299 * rgba[p11] + 0.587 * rgba[p11 + 1] + 0.114 * rgba[p11 + 2];
+      gray[dst + sx] = (l00 + l01 + l10 + l11) * 0.25;
+    }
+  }
+  return { gray, width: sw, height: sh };
+}
+
+/** Separable 5x5 Gaussian smoothing ([1, 4, 6, 4, 1] / 16) with edge clamping. */
+function gaussianBlur5x5(src: Float32Array, w: number, h: number): Float32Array {
+  const tmp = new Float32Array(w * h);
+  const out = new Float32Array(w * h);
+  const maxX = w - 1;
+  const maxY = h - 1;
+  for (let y = 0; y < h; y++) {
+    const off = y * w;
+    for (let x = 0; x < w; x++) {
+      const xm2 = x > 1 ? x - 2 : 0;
+      const xm1 = x > 0 ? x - 1 : 0;
+      const xp1 = x < maxX ? x + 1 : maxX;
+      const xp2 = x + 2 <= maxX ? x + 2 : maxX;
+      tmp[off + x] =
+        (src[off + xm2] +
+          4 * src[off + xm1] +
+          6 * src[off + x] +
+          4 * src[off + xp1] +
+          src[off + xp2]) *
+        0.0625;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const ym2 = (y > 1 ? y - 2 : 0) * w;
+    const ym1 = (y > 0 ? y - 1 : 0) * w;
+    const y0 = y * w;
+    const yp1 = (y < maxY ? y + 1 : maxY) * w;
+    const yp2 = (y + 2 <= maxY ? y + 2 : maxY) * w;
+    for (let x = 0; x < w; x++) {
+      out[y0 + x] =
+        (tmp[ym2 + x] +
+          4 * tmp[ym1 + x] +
+          6 * tmp[y0 + x] +
+          4 * tmp[yp1 + x] +
+          tmp[yp2 + x]) *
+        0.0625;
+    }
+  }
+  return out;
+}
+
+/** Computes Otsu's global threshold on a 0..255 grayscale buffer. */
+function otsuThreshold(gray: ArrayLike<number>): number {
+  const n = gray.length;
+  if (n === 0) return 127;
+  const hist = new Int32Array(256);
+  for (let i = 0; i < n; i++) {
+    const v = Math.round(gray[i]);
+    hist[v < 0 ? 0 : v > 255 ? 255 : v]++;
+  }
+  let sum = 0;
+  for (let t = 0; t < 256; t++) sum += t * hist[t];
+  let wB = 0;
+  let sB = 0;
+  let best = -1;
+  let thr = 127;
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t];
+    if (wB === 0) continue;
+    const wF = n - wB;
+    if (wF === 0) break;
+    sB += t * hist[t];
+    const mB = sB / wB;
+    const mF = (sum - sB) / wF;
+    const diff = mB - mF;
+    const between = wB * wF * diff * diff;
+    if (between > best) {
+      best = between;
+      thr = t;
+    }
+  }
+  return thr;
+}
+
+/** O(w*h) separable binary morphological closing (dilate then erode) with square radius `r`. */
+function binaryMorphClose(mask: Uint8Array, w: number, h: number, r: number): Uint8Array {
+  const n = w * h;
+  if (r <= 0 || n === 0) return new Uint8Array(mask);
+  const tmp = new Uint8Array(n);
+  const dil = new Uint8Array(n);
+  const out = new Uint8Array(n);
+  const prefix = new Int32Array(Math.max(w, h) + 1);
+
+  // 1. Horizontal dilate
+  for (let y = 0; y < h; y++) {
+    const off = y * w;
+    prefix[0] = 0;
+    for (let x = 0; x < w; x++) prefix[x + 1] = prefix[x] + mask[off + x];
+    for (let x = 0; x < w; x++) {
+      const x0 = x > r ? x - r : 0;
+      const x1 = x + r + 1 < w ? x + r + 1 : w;
+      tmp[off + x] = prefix[x1] - prefix[x0] > 0 ? 1 : 0;
+    }
+  }
+  // 2. Vertical dilate
+  for (let x = 0; x < w; x++) {
+    prefix[0] = 0;
+    for (let y = 0; y < h; y++) prefix[y + 1] = prefix[y] + tmp[y * w + x];
+    for (let y = 0; y < h; y++) {
+      const y0 = y > r ? y - r : 0;
+      const y1 = y + r + 1 < h ? y + r + 1 : h;
+      dil[y * w + x] = prefix[y1] - prefix[y0] > 0 ? 1 : 0;
+    }
+  }
+  // 3. Horizontal erode (open-border: only in-bounds pixels must be 1, matching OpenCV MORPH_CLOSE)
+  for (let y = 0; y < h; y++) {
+    const off = y * w;
+    prefix[0] = 0;
+    for (let x = 0; x < w; x++) prefix[x + 1] = prefix[x] + dil[off + x];
+    for (let x = 0; x < w; x++) {
+      const x0 = x > r ? x - r : 0;
+      const x1 = x + r + 1 < w ? x + r + 1 : w;
+      tmp[off + x] = prefix[x1] - prefix[x0] === x1 - x0 ? 1 : 0;
+    }
+  }
+  // 4. Vertical erode
+  for (let x = 0; x < w; x++) {
+    prefix[0] = 0;
+    for (let y = 0; y < h; y++) prefix[y + 1] = prefix[y] + tmp[y * w + x];
+    for (let y = 0; y < h; y++) {
+      const y0 = y > r ? y - r : 0;
+      const y1 = y + r + 1 < h ? y + r + 1 : h;
+      out[y * w + x] = prefix[y1] - prefix[y0] === y1 - y0 ? 1 : 0;
+    }
+  }
+  return out;
+}
+
+/** Detects a bright document sheet lying on a clearly darker surface (table/desk) on at least 3 sides.
+ *  Ported from glyph-ocr/glyph/infer.py (`crop_page`). Returns an inset `[x, y, w, h]` box in full-image
+ *  coordinates when all guard rails pass, or `null` when the input should remain uncropped. */
+export function detectSheetCropBox(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number
+): Box | null {
+  if (w < 32 || h < 32 || rgba.length < w * h * 4) return null;
+
+  const { gray: sm, width: sw, height: sh } = downsampleRgbaToGray(rgba, w, h, 400);
+  const sn = sw * sh;
+  if (sn < 64) return null;
+
+  const blurred = gaussianBlur5x5(sm, sw, sh);
+  const thr = otsuThreshold(blurred);
+
+  const bright = new Uint8Array(sn);
+  let brightCount = 0;
+  let brightSum = 0;
+  let darkSum = 0;
+  for (let i = 0; i < sn; i++) {
+    const v = blurred[i];
+    if (v > thr) {
+      bright[i] = 1;
+      brightCount++;
+      brightSum += v;
+    } else {
+      darkSum += v;
+    }
+  }
+
+  const frac = brightCount / sn;
+  const darkCount = sn - brightCount;
+  if (!(frac > 0.25 && frac < 0.92) || darkCount === 0) return null;
+  if (brightSum / brightCount - darkSum / darkCount < 40) return null;
+
+  const kernelSize = Math.max(5, Math.floor(sw / 20));
+  const closed = binaryMorphClose(bright, sw, sh, Math.floor(kernelSize / 2));
+
+  // Largest 8-connected bright component
+  const visited = new Uint8Array(sn);
+  const queue = new Int32Array(sn);
+  let bestArea = 0;
+  let bestX0 = 0;
+  let bestY0 = 0;
+  let bestX1 = -1;
+  let bestY1 = -1;
+
+  for (let start = 0; start < sn; start++) {
+    if (!closed[start] || visited[start]) continue;
+    let qh = 0;
+    let qt = 0;
+    queue[qt++] = start;
+    visited[start] = 1;
+    let area = 0;
+    let x0 = sw;
+    let y0 = sh;
+    let x1 = 0;
+    let y1 = 0;
+    while (qh < qt) {
+      const p = queue[qh++];
+      const py = (p / sw) | 0;
+      const px = p - py * sw;
+      area++;
+      if (px < x0) x0 = px;
+      if (px > x1) x1 = px;
+      if (py < y0) y0 = py;
+      if (py > y1) y1 = py;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = py + dy;
+        if (ny < 0 || ny >= sh) continue;
+        const rowOff = ny * sw;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = px + dx;
+          if (nx < 0 || nx >= sw) continue;
+          const q = rowOff + nx;
+          if (closed[q] && !visited[q]) {
+            visited[q] = 1;
+            queue[qt++] = q;
+          }
+        }
+      }
+    }
+    if (area > bestArea) {
+      bestArea = area;
+      bestX0 = x0;
+      bestY0 = y0;
+      bestX1 = x1;
+      bestY1 = y1;
+    }
+  }
+
+  if (bestArea === 0 || bestX1 < bestX0 || bestY1 < bestY0) return null;
+
+  const bw = bestX1 - bestX0 + 1;
+  const bh = bestY1 - bestY0 + 1;
+  const boxArea = bw * bh;
+  if (boxArea < 0.2 * sn || boxArea > 0.97 * sn) return null;
+
+  const maxSm = Math.max(sw, sh);
+  const gap = 0.02 * maxSm;
+  const darkSides =
+    (bestX0 > gap ? 1 : 0) +
+    (bestY0 > gap ? 1 : 0) +
+    (bestX0 + bw < sw - gap ? 1 : 0) +
+    (bestY0 + bh < sh - gap ? 1 : 0);
+  if (darkSides < 3) return null;
+
+  const margin = Math.floor(0.012 * maxSm);
+  const sx0 = bestX0 + margin;
+  const sy0 = bestY0 + margin;
+  const sx1 = bestX0 + bw - margin;
+  const sy1 = bestY0 + bh - margin;
+  if (sx1 <= sx0 + 4 || sy1 <= sy0 + 4) return null;
+
+  const invScaleX = w / sw;
+  const invScaleY = h / sh;
+  const x0 = Math.max(0, Math.min(w - 1, Math.round(sx0 * invScaleX)));
+  const y0 = Math.max(0, Math.min(h - 1, Math.round(sy0 * invScaleY)));
+  const x1 = Math.max(x0 + 1, Math.min(w, Math.round(sx1 * invScaleX)));
+  const y1 = Math.max(y0 + 1, Math.min(h, Math.round(sy1 * invScaleY)));
+  const cw = x1 - x0;
+  const ch = y1 - y0;
+  if (cw < 32 || ch < 32) return null;
+  if (cw >= w && ch >= h) return null;
+  return [x0, y0, cw, ch];
+}
+
+/** Crops an RGBA buffer to `[x, y, w, h]` using fast row-wise typed-array copies. */
+export function cropRgba(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  box: Box
+): { rgba: Uint8ClampedArray; width: number; height: number } {
+  const x0 = Math.max(0, Math.min(w - 1, Math.round(box[0])));
+  const y0 = Math.max(0, Math.min(h - 1, Math.round(box[1])));
+  const cw = Math.max(1, Math.min(w - x0, Math.round(box[2])));
+  const ch = Math.max(1, Math.min(h - y0, Math.round(box[3])));
+  const out = new Uint8ClampedArray(cw * ch * 4);
+  const rowBytes = cw * 4;
+  for (let y = 0; y < ch; y++) {
+    const srcOff = ((y0 + y) * w + x0) * 4;
+    out.set(rgba.subarray(srcOff, srcOff + rowBytes), y * rowBytes);
+  }
+  return { rgba: out, width: cw, height: ch };
+}
+
+/** Losslessly rotates an RGBA buffer clockwise by 0, 90, 180, or 270 degrees. */
+export function rotateRgbaOrthogonal(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  rotation: PageRotation
+): { rgba: Uint8ClampedArray; width: number; height: number } {
+  if (rotation === 0) {
+    return { rgba: new Uint8ClampedArray(rgba), width: w, height: h };
+  }
+  if (rotation === 180) {
+    const n = w * h;
+    const out = new Uint8ClampedArray(n * 4);
+    for (let i = 0; i < n; i++) {
+      const src = (n - 1 - i) * 4;
+      const dst = i * 4;
+      out[dst] = rgba[src];
+      out[dst + 1] = rgba[src + 1];
+      out[dst + 2] = rgba[src + 2];
+      out[dst + 3] = rgba[src + 3];
+    }
+    return { rgba: out, width: w, height: h };
+  }
+  const outW = h;
+  const outH = w;
+  const out = new Uint8ClampedArray(outW * outH * 4);
+  if (rotation === 90) {
+    for (let sy = 0; sy < h; sy++) {
+      const dx = h - 1 - sy;
+      const srcRow = sy * w;
+      for (let sx = 0; sx < w; sx++) {
+        const src = (srcRow + sx) * 4;
+        const dst = (sx * outW + dx) * 4;
+        out[dst] = rgba[src];
+        out[dst + 1] = rgba[src + 1];
+        out[dst + 2] = rgba[src + 2];
+        out[dst + 3] = rgba[src + 3];
+      }
+    }
+    return { rgba: out, width: outW, height: outH };
+  }
+  // 270 degrees clockwise (90 degrees counter-clockwise)
+  for (let sy = 0; sy < h; sy++) {
+    const srcRow = sy * w;
+    for (let sx = 0; sx < w; sx++) {
+      const dy = w - 1 - sx;
+      const src = (srcRow + sx) * 4;
+      const dst = (dy * outW + sy) * 4;
+      out[dst] = rgba[src];
+      out[dst + 1] = rgba[src + 1];
+      out[dst + 2] = rgba[src + 2];
+      out[dst + 3] = rgba[src + 3];
+    }
+  }
+  return { rgba: out, width: outW, height: outH };
+}
+
+/** Losslessly rotates a grayscale buffer clockwise by 0, 90, 180, or 270 degrees. */
+export function rotateGrayOrthogonal(
+  gray: ArrayLike<number>,
+  w: number,
+  h: number,
+  rotation: PageRotation
+): { gray: Uint8Array; width: number; height: number } {
+  const n = w * h;
+  if (rotation === 0) {
+    const out = new Uint8Array(n);
+    for (let i = 0; i < n; i++) out[i] = gray[i];
+    return { gray: out, width: w, height: h };
+  }
+  if (rotation === 180) {
+    const out = new Uint8Array(n);
+    for (let i = 0; i < n; i++) out[i] = gray[n - 1 - i];
+    return { gray: out, width: w, height: h };
+  }
+  const outW = h;
+  const outH = w;
+  const out = new Uint8Array(n);
+  if (rotation === 90) {
+    for (let sy = 0; sy < h; sy++) {
+      const dx = h - 1 - sy;
+      const srcRow = sy * w;
+      for (let sx = 0; sx < w; sx++) {
+        out[sx * outW + dx] = gray[srcRow + sx];
+      }
+    }
+    return { gray: out, width: outW, height: outH };
+  }
+  for (let sy = 0; sy < h; sy++) {
+    const srcRow = sy * w;
+    for (let sx = 0; sx < w; sx++) {
+      out[(w - 1 - sx) * outW + sy] = gray[srcRow + sx];
+    }
+  }
+  return { gray: out, width: outW, height: outH };
+}
+
+/** Rotates a 2D row-major Float32Array line strip by 180 degrees via exact index reversal. */
+export function rotateFloat180(src: Float32Array): Float32Array {
+  const n = src.length;
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    out[i] = src[n - 1 - i];
+  }
+  return out;
+}
+
+/** Compares horizontal vs vertical projection-profile gradient energy on a downsampled flattened page
+ *  to classify whether text lines run horizontally (0/180 deg) or vertically (90/270 deg). */
+export function detectTextAxis(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number
+): TextAxisResult {
+  if (w < 40 || h < 40 || rgba.length < w * h * 4) {
+    return { axis: "horizontal", ratio: 1, horizontalEnergy: 0, verticalEnergy: 0 };
+  }
+  const { gray, width: sw, height: sh } = downsampleRgbaToGray(rgba, w, h, 360);
+  const { fl } = flatten(gray, sw, sh, false);
+
+  const sn = sw * sh;
+  let lumSum = 0;
+  for (let i = 0; i < sn; i++) lumSum += fl[i];
+  const meanLum = lumSum / Math.max(1, sn);
+  const inkThr = Math.min(210, meanLum - 18);
+
+  const marginX = Math.floor(sw * 0.05);
+  const marginY = Math.floor(sh * 0.05);
+  const cx = sw * 0.5;
+  const cy = sh * 0.5;
+  const xs: number[] = [];
+  const ys: number[] = [];
+  const ws: number[] = [];
+
+  for (let y = marginY; y < sh - marginY; y++) {
+    const off = y * sw;
+    for (let x = marginX; x < sw - marginX; x++) {
+      const v = fl[off + x];
+      if (v < inkThr) {
+        xs.push(x - cx);
+        ys.push(y - cy);
+        ws.push(Math.min(1, (inkThr - v) / 80));
+      }
+    }
+  }
+  if (xs.length < 40) {
+    return { axis: "horizontal", ratio: 1, horizontalEnergy: 0, verticalEnergy: 0 };
+  }
+
+  const diag = Math.ceil(Math.hypot(sw, sh));
+  const hist = new Float32Array(diag + 2);
+  const offset = diag * 0.5;
+
+  const scoreAngle = (deg: number): number => {
+    hist.fill(0);
+    const rad = (deg * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    for (let i = 0; i < xs.length; i++) {
+      const bin = Math.round(ys[i] * cos - xs[i] * sin + offset);
+      if (bin >= 0 && bin < hist.length) hist[bin] += ws[i];
+    }
+    let energy = 0;
+    for (let i = 1; i < hist.length; i++) {
+      const diff = hist[i] - hist[i - 1];
+      energy += diff * diff;
+    }
+    return energy;
+  };
+
+  let horizontalEnergy = 0;
+  for (const deg of [-6, 0, 6]) {
+    const e = scoreAngle(deg);
+    if (e > horizontalEnergy) horizontalEnergy = e;
+  }
+  let verticalEnergy = 0;
+  for (const deg of [84, 90, 96]) {
+    const e = scoreAngle(deg);
+    if (e > verticalEnergy) verticalEnergy = e;
+  }
+
+  const ratio = horizontalEnergy > 0 ? verticalEnergy / horizontalEnergy : verticalEnergy > 0 ? Infinity : 1;
+  const axis: TextAxis = verticalEnergy > horizontalEnergy * 1.15 ? "vertical" : "horizontal";
+  return { axis, ratio, horizontalEnergy, verticalEnergy };
+}
+
+/** Extracts up to `maxBoxes` high-ink horizontal candidate text-line strips from a flattened grayscale page
+ *  for fast CTC orientation probing, filtering out stamps, photos, and solid bars. */
+export function extractOrientationProbeBoxes(
+  gray: ArrayLike<number>,
+  w: number,
+  h: number,
+  maxBoxes = 3
+): Box[] {
+  if (w < 40 || h < 24 || maxBoxes <= 0) return [];
+  const maxDim = Math.max(w, h);
+  const scale = maxDim > 480 ? 480 / maxDim : 1;
+  const sw = scale < 1 ? Math.max(24, Math.round(w * scale)) : w;
+  const sh = scale < 1 ? Math.max(16, Math.round(h * scale)) : h;
+  const small: ArrayLike<number> = scale < 1 ? downsampleGray(gray, w, h, sw, sh) : gray;
+
+  const sn = sw * sh;
+  let lumSum = 0;
+  for (let i = 0; i < sn; i++) lumSum += small[i];
+  const meanLum = lumSum / Math.max(1, sn);
+  const inkThr = Math.min(210, Math.max(120, meanLum - 20));
+
+  const marginX = Math.floor(sw * 0.03);
+  const marginY = Math.floor(sh * 0.03);
+  const ink = new Uint8Array(sn);
+  const rowProf = new Float32Array(sh);
+
+  for (let y = marginY; y < sh - marginY; y++) {
+    const off = y * sw;
+    let s = 0;
+    for (let x = marginX; x < sw - marginX; x++) {
+      if (small[off + x] < inkThr) {
+        ink[off + x] = 1;
+        s++;
+      }
+    }
+    rowProf[y] = s;
+  }
+
+  // Smooth horizontal projection
+  const smoothR = Math.max(1, Math.floor(sh / 200));
+  const sm = new Float32Array(sh);
+  let maxProf = 0;
+  for (let y = 0; y < sh; y++) {
+    let s = 0;
+    let c = 0;
+    const y0 = Math.max(0, y - smoothR);
+    const y1 = Math.min(sh - 1, y + smoothR);
+    for (let yy = y0; yy <= y1; yy++) {
+      s += rowProf[yy];
+      c++;
+    }
+    const v = s / Math.max(1, c);
+    sm[y] = v;
+    if (v > maxProf) maxProf = v;
+  }
+  if (maxProf < 4) return [];
+
+  const thrP = Math.max(2, 0.06 * maxProf);
+  const minBandH = Math.max(4, Math.floor(sh * 0.012));
+  const maxBandH = Math.max(minBandH + 4, Math.floor(sh * 0.22));
+  const candidates: { box: Box; score: number }[] = [];
+
+  let start = -1;
+  for (let y = 0; y <= sh; y++) {
+    const on = y < sh && sm[y] > thrP;
+    if (on && start < 0) {
+      start = y;
+    } else if (!on && start >= 0) {
+      const bh = y - start;
+      if (bh >= minBandH && bh <= maxBandH) {
+        let x0 = sw;
+        let x1 = -1;
+        let inkSum = 0;
+        for (let yy = start; yy < y; yy++) {
+          const off = yy * sw;
+          for (let x = marginX; x < sw - marginX; x++) {
+            if (ink[off + x]) {
+              if (x < x0) x0 = x;
+              if (x > x1) x1 = x;
+              inkSum++;
+            }
+          }
+        }
+        const bw = x1 - x0 + 1;
+        if (x1 >= x0 && bw >= bh * 1.8 && inkSum >= 24) {
+          const density = inkSum / (bw * bh);
+          if (density >= 0.03 && density <= 0.65) {
+            const px = Math.round(0.25 * bh);
+            const py = Math.round(0.15 * bh);
+            const bx0 = Math.max(0, x0 - px);
+            const by0 = Math.max(0, start - py);
+            const bx1 = Math.min(sw, x1 + 1 + px);
+            const by1 = Math.min(sh, y + py);
+            const invX = w / sw;
+            const invY = h / sh;
+            const fx0 = Math.max(0, Math.floor(bx0 * invX));
+            const fy0 = Math.max(0, Math.floor(by0 * invY));
+            const fx1 = Math.min(w, Math.ceil(bx1 * invX));
+            const fy1 = Math.min(h, Math.ceil(by1 * invY));
+            if (fx1 - fx0 >= 16 && fy1 - fy0 >= 8) {
+              const score = inkSum * Math.min(1, bw / (sw * 0.4));
+              candidates.push({ box: [fx0, fy0, fx1 - fx0, fy1 - fy0], score });
+            }
+          }
+        }
+      }
+      start = -1;
+    }
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates.slice(0, maxBoxes).map((c) => c.box);
+}
+
+/** Margin-guarded coarse orientation selector from paired greedy CTC probe scores.
+ *  - For `axis === "horizontal"`, compares 0° (probesA) vs 180° (probesB) and requires a clear
+ *    confidence margin (`>= 0.12`) and absolute floor (`>= 0.45`) before flipping upside down.
+ *  - For `axis === "vertical"`, compares 90° CW (probesA) vs 270° CW (probesB). */
+export function selectCoarseOrientation(
+  axis: TextAxis,
+  probesA: readonly OrientationProbeScore[],
+  probesB: readonly OrientationProbeScore[]
+): PageRotation {
+  const summarize = (probes: readonly OrientationProbeScore[]) => {
+    if (probes.length === 0) return { mean: 0, nonEmpty: 0 };
+    let sum = 0;
+    let nonEmpty = 0;
+    for (const p of probes) {
+      const trimmed = p.text.trim();
+      if (trimmed.length > 0 && Number.isFinite(p.conf)) {
+        sum += Math.max(0, Math.min(1, p.conf));
+        if (trimmed.length >= 2) nonEmpty++;
+      }
+    }
+    return { mean: sum / probes.length, nonEmpty };
+  };
+
+  const a = summarize(probesA);
+  const b = summarize(probesB);
+
+  if (axis === "horizontal") {
+    if (b.nonEmpty > 0 && b.mean >= 0.45 && b.mean - a.mean >= 0.12) {
+      return 180;
+    }
+    return 0;
+  }
+
+  // Vertical text lines: choose between 90° CW (A) and 270° CW (B)
+  if (b.nonEmpty > 0 && b.mean - a.mean >= 0.08) {
+    return 270;
+  }
+  if (a.nonEmpty > 0 && a.mean - b.mean >= 0.08) {
+    return 90;
+  }
+  if (b.nonEmpty > 0 && b.mean > a.mean) {
+    return 270;
+  }
+  return 90;
+}
+
