@@ -81,20 +81,21 @@ function hasCompactRowClusters<T extends Region>(
   return true;
 }
 
-/** Rejects vertical column cuts when left and right sides form row-aligned key-value pairs,
- *  permitting compact multi-box row clusters and blank optional rows while preserving
- *  vertical cuts for independent multi-column bodies, dual-sided scans, and stray margin boxes. */
-function isFormRowAligned<T extends Region>(
+type FormAlignment = "form" | "two-row-aligned" | "none";
+
+/** Classifies whether left and right columns form row-aligned key-value pairs,
+ *  a two-row wide-gutter symmetric sub-band, or independent columns. */
+function classifyFormAlignment<T extends Region>(
   leftRows: RowGroup<T>[],
   rightRows: RowGroup<T>[],
   gutter: number,
   lineHeight: number
-): boolean {
+): FormAlignment {
   if (
     !hasCompactRowClusters(leftRows, gutter, lineHeight) ||
     !hasCompactRowClusters(rightRows, gutter, lineHeight)
   ) {
-    return false;
+    return "none";
   }
 
   let matched = 0;
@@ -115,7 +116,7 @@ function isFormRowAligned<T extends Region>(
 
   const minRows = Math.min(leftRows.length, rightRows.length);
   if (matched < 2 || matched / minRows < 0.75) {
-    return false;
+    return "none";
   }
 
   if (leftRows.length !== rightRows.length) {
@@ -128,13 +129,13 @@ function isFormRowAligned<T extends Region>(
     const topTol = 0.5 * Math.max(firstSparser.h, firstDenser.h);
     const bottomTol = 0.5 * Math.max(lastSparser.h, lastDenser.h);
     if (firstSparser.cy < firstDenser.cy - topTol || lastSparser.cy > lastDenser.cy + bottomTol) {
-      return false;
+      return "none";
     }
   }
 
   // Three or more aligned rows indicate a key-value form table
   if (matched >= 3) {
-    return true;
+    return "form";
   }
 
   // For exactly 2 aligned rows, allow splitting when a wide page gutter separates symmetric columns
@@ -143,7 +144,19 @@ function isFormRowAligned<T extends Region>(
   const wideGutter = gutter >= lineHeight * 4.5;
   const symmetricColumns =
     Math.min(leftWidth, rightWidth) / Math.max(1, Math.max(leftWidth, rightWidth)) >= 0.75;
-  return !(wideGutter && symmetricColumns);
+  return wideGutter && symmetricColumns ? "two-row-aligned" : "form";
+}
+
+/** Rejects vertical column cuts when left and right sides form row-aligned key-value pairs,
+ *  permitting compact multi-box row clusters and blank optional rows while preserving
+ *  vertical cuts for independent multi-column bodies, dual-sided scans, and stray margin boxes. */
+function isFormRowAligned<T extends Region>(
+  leftRows: RowGroup<T>[],
+  rightRows: RowGroup<T>[],
+  gutter: number,
+  lineHeight: number
+): boolean {
+  return classifyFormAlignment(leftRows, rightRows, gutter, lineHeight) === "form";
 }
 
 function isFormBand<T extends Region>(band: T[]): boolean {
@@ -211,6 +224,95 @@ function findFormSeparatingYCut<T extends Region>(
     : null;
 }
 
+function analyzeNonFormColumnBand<T extends Region>(
+  band: T[]
+): { hasNonFormCut: boolean; twoRowAligned: boolean } {
+  if (band.length < 4) {
+    return { hasNonFormCut: false, twoRowAligned: false };
+  }
+  const lineHeight = medianLineHeight(band);
+  const sorted = [...band].sort((a, b) => a.box[0] - b.box[0]);
+  let end = sorted[0].box[0] + sorted[0].box[2];
+  let largest = 0;
+  let split = 0;
+  let twoRowAligned = false;
+
+  for (let i = 1; i < sorted.length; i++) {
+    const space = sorted[i].box[0] - end;
+    if (space > largest && space >= lineHeight * 2 && i >= 2 && sorted.length - i >= 2) {
+      const leftRows = groupRows(sorted.slice(0, i));
+      const rightRows = groupRows(sorted.slice(i));
+      if (leftRows.length >= 2 && rightRows.length >= 2) {
+        const alignment = classifyFormAlignment(leftRows, rightRows, space, lineHeight);
+        if (alignment !== "form") {
+          largest = space;
+          split = i;
+          twoRowAligned = alignment === "two-row-aligned";
+        }
+      }
+    }
+    end = Math.max(end, sorted[i].box[0] + sorted[i].box[2]);
+  }
+
+  return { hasNonFormCut: split > 0, twoRowAligned };
+}
+
+function largestVerticalGap<T extends Region>(sortedByY: T[]): number {
+  if (sortedByY.length < 2) return 0;
+  let end = sortedByY[0].box[1] + sortedByY[0].box[3];
+  let maxGap = 0;
+  for (let i = 1; i < sortedByY.length; i++) {
+    const space = sortedByY[i].box[1] - end;
+    if (space > maxGap) {
+      maxGap = space;
+    }
+    end = Math.max(end, sortedByY[i].box[1] + sortedByY[i].box[3]);
+  }
+  return maxGap;
+}
+
+/** Finds the largest horizontal gap separating a form band from an independent two-column band
+ *  when full-region alignment masked the vertical cut. Rejects splits into a two-row aligned
+ *  sub-band unless the gap clearly exceeds the form band's internal row spacing. */
+function findMixedBandYCut<T extends Region>(
+  y: CutCandidate<T>,
+  lineHeight: number
+): CutCandidate<T> | null {
+  const minBandGap = lineHeight * 0.7;
+  if (y.largest < minBandGap) return null;
+
+  let end = y.sorted[0].box[1] + y.sorted[0].box[3];
+  let bestGap = 0;
+  let bestSplit = 0;
+
+  for (let i = 1; i < y.sorted.length; i++) {
+    const space = y.sorted[i].box[1] - end;
+    if (space >= minBandGap && space > bestGap) {
+      const candidateTop = y.sorted.slice(0, i);
+      const candidateBottom = y.sorted.slice(i);
+      const topIsForm = isFormBand(candidateTop);
+      const bottomIsForm = isFormBand(candidateBottom);
+      if (topIsForm !== bottomIsForm) {
+        const formBand = topIsForm ? candidateTop : candidateBottom;
+        const otherBand = topIsForm ? candidateBottom : candidateTop;
+        const nonForm = analyzeNonFormColumnBand(otherBand);
+        if (
+          nonForm.hasNonFormCut &&
+          (!nonForm.twoRowAligned || space > largestVerticalGap(formBand) * 1.5)
+        ) {
+          bestGap = space;
+          bestSplit = i;
+        }
+      }
+    }
+    end = Math.max(end, y.sorted[i].box[1] + y.sorted[i].box[3]);
+  }
+
+  return bestSplit > 0
+    ? { sorted: y.sorted, largest: bestGap, split: bestSplit, formAligned: false }
+    : null;
+}
+
 /** Form-aware recursive XY-cut layout ordering:
  *  - Splits horizontally across full-width whitespace bands to separate headers and aligned form bands.
  *  - Splits vertically across a column gutter only when both sides have >= 2 distinct rows
@@ -258,12 +360,19 @@ export function orderRegions<T extends Region>(regions: T[], depth = 0): T[] {
 
   const x = gap(0);
   const y = gap(1);
+  const hasValidY = y.largest >= lineHeight * 0.7 && y.split >= 1 && regions.length - y.split >= 1;
 
   if (x.split === 0 && x.formAligned) {
+    const mixedY = hasValidY ? findMixedBandYCut(y, lineHeight) : null;
+    if (mixedY) {
+      return [
+        ...orderRegions(mixedY.sorted.slice(0, mixedY.split), depth + 1),
+        ...orderRegions(mixedY.sorted.slice(mixedY.split), depth + 1),
+      ];
+    }
     return sortLeafRegions(regions);
   }
 
-  const hasValidY = y.largest >= lineHeight * 0.7 && y.split >= 1 && regions.length - y.split >= 1;
   const preferredY = x.split > 0 && hasValidY ? findFormSeparatingYCut(y, lineHeight) : null;
   const cut = preferredY ?? (x.split > 0 ? x : hasValidY ? y : null);
 
