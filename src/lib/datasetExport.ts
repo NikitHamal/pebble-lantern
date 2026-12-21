@@ -8,6 +8,7 @@
 
 import manifest from "../../models.lock.json";
 import {
+  areDatasetItemCountsEqual,
   countDatasetExportItems,
   hasAnyRecordedBox,
   isReviewLine,
@@ -27,6 +28,7 @@ import type { TableResult } from "./table";
 import { createZip, type ZipEntry } from "./zip";
 
 export {
+  areDatasetItemCountsEqual,
   countDatasetExportItems,
   isReviewLine,
   resolveExportLabel,

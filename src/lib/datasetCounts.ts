@@ -172,6 +172,18 @@ export interface DatasetItemCounts {
   reviewLines: number;
 }
 
+export function areDatasetItemCountsEqual(a: DatasetItemCounts, b: DatasetItemCounts): boolean {
+  return (
+    a.verified === b.verified &&
+    a.hard === b.hard &&
+    a.verifiedFields === b.verifiedFields &&
+    a.verifiedTableCells === b.verifiedTableCells &&
+    a.ambiguousEdits === b.ambiguousEdits &&
+    a.droppedLines === b.droppedLines &&
+    a.reviewLines === b.reviewLines
+  );
+}
+
 export function pageHasExportableItems(page: DatasetCountPageInput): boolean {
   const counts = countDatasetExportItems([page]);
   return counts.verified > 0 || counts.hard > 0;

@@ -5,6 +5,7 @@ import {
   COMMERCIAL_ALLOWLIST_LICENSES,
   DEFAULT_EXPORT_CONSENT_STATUS,
   DEFAULT_EXPORT_LICENSE_STATUS,
+  areDatasetItemCountsEqual,
   buildActiveLearningBundle,
   clampBox,
   computeSplitHint,
@@ -14,6 +15,7 @@ import {
   resolveExportLabel,
   validateExportSelection,
   type CropPngEncoder,
+  type DatasetItemCounts,
   type DatasetMetadataEntry,
   type ExportPageInput,
 } from "../datasetExport";
@@ -1301,4 +1303,39 @@ describe("buildActiveLearningBundle", () => {
       }
     }
   });
+});
+
+describe("areDatasetItemCountsEqual", () => {
+  const base: DatasetItemCounts = {
+    verified: 5,
+    hard: 9,
+    verifiedFields: 3,
+    verifiedTableCells: 2,
+    ambiguousEdits: 1,
+    droppedLines: 4,
+    reviewLines: 4,
+  };
+
+  it("returns true for identical snapshots (same or distinct object references)", () => {
+    expect(areDatasetItemCountsEqual(base, base)).toBe(true);
+    expect(areDatasetItemCountsEqual(base, { ...base })).toBe(true);
+  });
+
+  const fields: Array<keyof DatasetItemCounts> = [
+    "verified",
+    "hard",
+    "verifiedFields",
+    "verifiedTableCells",
+    "ambiguousEdits",
+    "droppedLines",
+    "reviewLines",
+  ];
+
+  for (const field of fields) {
+    it(`returns false when ${field} differs`, () => {
+      const modified: DatasetItemCounts = { ...base, [field]: base[field] + 1 };
+      expect(areDatasetItemCountsEqual(base, modified)).toBe(false);
+      expect(areDatasetItemCountsEqual(modified, base)).toBe(false);
+    });
+  }
 });
