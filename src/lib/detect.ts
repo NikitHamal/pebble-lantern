@@ -84,6 +84,132 @@ export function shouldSuppressRed(
   return mode === "notebook" && (suppressRed ?? true);
 }
 
+/** Determines whether chromatic stamp suppression should run for a given layout mode.
+ *  Enabled by default in "auto" and "notebook" modes unless explicitly disabled via false;
+ *  disabled in "line" and "scene" modes. */
+export function shouldSuppressStamps(
+  mode: "auto" | "notebook" | "line" | "scene",
+  suppressStamps?: boolean
+): boolean {
+  if (mode !== "auto" && mode !== "notebook") return false;
+  return suppressStamps ?? true;
+}
+
+export interface SuppressChromaticStampsOptions {
+  /** Whether to run chromatic stamp suppression (defaults to true). */
+  suppress?: boolean;
+  /** Minimum RGB chroma (`max(r,g,b) - min(r,g,b)`) to classify as a chromatic stamp pixel (default 28). */
+  chromaThresh?: number;
+  /** Minimum dominant channel intensity so dark ink under a stamp stays dark (default 75). */
+  minVal?: number;
+  /** Maximum fraction of chromatic pixels allowed before falling back to standard luminance (default 0.12). */
+  maxFrac?: number;
+}
+
+/** Converts RGBA to grayscale while softly lifting red, pink, blue, and violet rubber stamp ink
+ *  toward estimated paper white (90th percentile of non-stamp luminance via a 256-bin histogram).
+ *  Preserves black ink under stamps, pure grayscale inputs, and pages whose chromatic coverage
+ *  exceeds `maxFrac` (such as all-blue handwritten pages or dense pink security backgrounds). */
+export function suppressChromaticStamps(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  options: boolean | SuppressChromaticStampsOptions = true
+): Uint8Array {
+  const n = w * h;
+  const gray = new Uint8Array(n);
+  if (n === 0) return gray;
+
+  const opts: SuppressChromaticStampsOptions =
+    typeof options === "boolean" ? { suppress: options } : options;
+  const suppress = opts.suppress ?? true;
+  if (!suppress) {
+    for (let i = 0, p = 0; i < n; i++, p += 4) {
+      gray[i] = (0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2] + 0.5) | 0;
+    }
+    return gray;
+  }
+
+  const chromaThresh = opts.chromaThresh ?? 28;
+  const minVal = opts.minVal ?? 75;
+  const maxFrac = opts.maxFrac ?? 0.12;
+  const domThresh = 0.6 * chromaThresh;
+
+  const hist = new Uint32Array(256);
+  let stampCount = 0;
+  let nonStampCount = 0;
+
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    const r = rgba[p];
+    const g = rgba[p + 1];
+    const b = rgba[p + 2];
+    const lum = (0.299 * r + 0.587 * g + 0.114 * b + 0.5) | 0;
+    gray[i] = lum;
+
+    const mx = r >= g ? (r >= b ? r : b) : g >= b ? g : b;
+    const mn = r <= g ? (r <= b ? r : b) : g <= b ? g : b;
+    const chroma = mx - mn;
+
+    if (
+      chroma > chromaThresh &&
+      mx > minVal &&
+      (r - (g >= b ? g : b) > domThresh || b - g > domThresh)
+    ) {
+      stampCount++;
+    } else {
+      hist[lum]++;
+      nonStampCount++;
+    }
+  }
+
+  if (stampCount === 0 || stampCount / n > maxFrac) {
+    return gray;
+  }
+
+  // Estimate paper white from the 90th percentile of non-stamp grayscale pixels (min 180, fallback 245)
+  let paper = 245;
+  if (nonStampCount > 0) {
+    const target = Math.ceil(0.9 * nonStampCount);
+    let acc = 0;
+    for (let v = 0; v < 256; v++) {
+      acc += hist[v];
+      if (acc >= target) {
+        paper = v;
+        break;
+      }
+    }
+  }
+  if (paper < 180) paper = 180;
+
+  // Softly blend chromatic stamp pixels toward paper white using a linear chroma ramp
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    const r = rgba[p];
+    const g = rgba[p + 1];
+    const b = rgba[p + 2];
+
+    const mx = r >= g ? (r >= b ? r : b) : g >= b ? g : b;
+    const mn = r <= g ? (r <= b ? r : b) : g <= b ? g : b;
+    const chroma = mx - mn;
+
+    if (
+      chroma > chromaThresh &&
+      mx > minVal &&
+      (r - (g >= b ? g : b) > domThresh || b - g > domThresh)
+    ) {
+      const lum = gray[i];
+      const rawW = (chroma - chromaThresh) / 40;
+      const weight = rawW < 0 ? 0 : rawW > 1 ? 1 : rawW;
+      const base = mx > lum ? mx : lum;
+      const liftDiff = paper > base ? paper - base : 0;
+      const lifted = base + 0.5 * liftDiff * weight;
+      const out = lum * (1 - weight) + lifted * weight;
+      gray[i] = out >= 255 ? 255 : out <= 0 ? 0 : (out + 0.5) | 0;
+    }
+  }
+
+  return gray;
+}
+
 /** Precomputed smooth, strictly monotonic S-curve LUT (k=0.36, max midtone gain 1.18x,
  *  endpoint slope 0.64) for opt-in low-contrast blurry scans without clipping faint strokes. */
 const SOFT_BOOST_LUT = (() => {
