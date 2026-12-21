@@ -1,6 +1,10 @@
 import { DOC_META, type DocType, type ExtractedField } from "./docMeta";
 import type { LineResult, TableResult } from "./ocrClient";
-import { escapeMarkdownCell, stripMarkdownTables, toMarkdownTable } from "./table";
+import {
+  escapeMarkdownCell,
+  getPreferredEnglishTableMarkdown,
+  stripMarkdownTables,
+} from "./table";
 
 export interface ExportJsonInput {
   file: string | null;
@@ -49,30 +53,8 @@ export interface ExportJsonPayload {
   }>;
 }
 
-function getPreferredEnglishMarkdown(t: TableResult): string {
-  if (t.englishMarkdown && t.englishMarkdown.trim()) {
-    return t.englishMarkdown.trim();
-  }
-  if (t.englishGrid && t.englishGrid.length > 0) {
-    const md = toMarkdownTable(t.englishGrid);
-    if (md) return md;
-  }
-  if (t.cells && t.cells.some((c) => c.english && c.english.trim())) {
-    const rows = Math.max(t.rows || 0, t.grid.length);
-    const cols = Math.max(
-      t.cols || 0,
-      t.grid.reduce((m, r) => Math.max(m, r.length), 0)
-    );
-    const grid: string[][] = Array.from({ length: rows }, () => Array(cols).fill(""));
-    for (const c of t.cells) {
-      if (c.row >= 0 && c.row < rows && c.col >= 0 && c.col < cols) {
-        grid[c.row][c.col] = c.english?.trim() || c.text?.trim() || "";
-      }
-    }
-    const md = toMarkdownTable(grid);
-    if (md) return md;
-  }
-  return t.markdown && t.markdown.trim() ? t.markdown.trim() : toMarkdownTable(t.grid);
+export function getPreferredEnglishMarkdown(t: TableResult): string {
+  return getPreferredEnglishTableMarkdown(t);
 }
 
 export type ExportScope = "all" | "current";
@@ -174,6 +156,26 @@ export function buildMarkdown(
   return sections.join("\n");
 }
 
+/** Formats a single page's translated prose together with any detected tables as Markdown. */
+export function formatTranslatedPageText(
+  translatedText: string | undefined,
+  tables: readonly TableResult[] = []
+): string {
+  const renderedTables = tables.map((t) => getPreferredEnglishMarkdown(t)).filter(Boolean);
+  const cleanProse =
+    renderedTables.length > 0
+      ? stripMarkdownTables(translatedText ?? "").trim()
+      : (translatedText ?? "").trim();
+
+  if (cleanProse && renderedTables.length > 0) {
+    return `${cleanProse}\n\n${renderedTables.join("\n\n")}`;
+  }
+  if (renderedTables.length > 0) {
+    return renderedTables.join("\n\n");
+  }
+  return cleanProse;
+}
+
 /** Formats multiple scanned pages into a single ordered plain-text or translated-text document. */
 export function buildMultiPageText(
   pages: readonly ExportPageData[],
@@ -183,8 +185,9 @@ export function buildMultiPageText(
   const sorted = [...pages].sort((a, b) => a.page - b.page);
   const pageText = (p: ExportPageData): string => {
     const raw = (p.plainText ?? "").trim() || p.lines.map((l) => l.text).join("\n").trim();
-    if (mode === "translated" && p.translatedText?.trim()) {
-      return p.translatedText.trim();
+    if (mode === "translated") {
+      const translated = formatTranslatedPageText(p.translatedText, p.tables);
+      if (translated) return translated;
     }
     return raw;
   };

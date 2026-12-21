@@ -10,13 +10,17 @@ import {
 } from "../translator";
 import {
   computeEntitySignature,
+  computeTablesTranslationKey,
+  computeTranslationFingerprint,
   createFrameLineBatcher,
   createTranslationController,
+  extractCanonicalProseText,
   needsTranslatedOutput,
   shouldRunTranslation,
   TRANSLATION_DEBOUNCE_MS,
   type OutputTab,
   type TextViewMode,
+  type TranslationResultTarget,
 } from "../translationGate";
 
 const SAMPLE_LINES: LineResult[] = Array.from({ length: 60 }, (_, i) => ({
@@ -405,6 +409,166 @@ describe("createTranslationController", () => {
     expect(translatedText).toBe("");
     expect(translateSpy).toHaveBeenCalledTimes(2);
     controller.dispose();
+  });
+
+  it("aborts in-flight Page 1 translation on cache hit for Page 2 and binds results to originating pageKey and fingerprint", async () => {
+    const signals: AbortSignal[] = [];
+    let resolvePage1!: (res: TranslationResult) => void;
+    const translateSpy = vi.fn(
+      (_text: string, _provider: unknown, opts?: { signal?: AbortSignal }) =>
+        new Promise<TranslationResult>((resolve) => {
+          if (opts?.signal) signals.push(opts.signal);
+          resolvePage1 = resolve;
+        })
+    );
+
+    const committed: Array<{ res: TranslationResult; target: TranslationResultTarget }> = [];
+    const pages: Record<number, { translatedText?: string; translationFingerprint?: string }> = {
+      1: {},
+      2: { translatedText: "Cached Page 2 Translation", translationFingerprint: "fp-page-2" },
+    };
+
+    const controller = createTranslationController({
+      translate: translateSpy,
+      onReset: () => {},
+      onLoading: () => {},
+      onResult: (res, target) => {
+        committed.push({ res, target });
+        if (target.pageKey) {
+          const pageNum = Number(target.pageKey.split(":").pop());
+          pages[pageNum] = {
+            translatedText: res.text,
+            translationFingerprint: target.fingerprint ?? undefined,
+          };
+        }
+      },
+    });
+
+    // Start translating Page 1
+    controller.sync(
+      makeState({
+        pageKey: "doc-1:1",
+        fingerprint: "fp-page-1",
+        rawText: "Page 1 Nepali text",
+        tab: "text",
+        textViewMode: "translated",
+      })
+    );
+    expect(translateSpy).toHaveBeenCalledTimes(1);
+    expect(signals).toHaveLength(1);
+    expect(signals[0].aborted).toBe(false);
+
+    // Rapidly switch to cached Page 2 before Page 1 settles
+    controller.sync(
+      makeState({
+        pageKey: "doc-1:2",
+        fingerprint: "fp-page-2",
+        isCached: true,
+        rawText: "Page 2 Nepali text",
+        tab: "text",
+        textViewMode: "translated",
+      })
+    );
+
+    // Page 1's AbortController is aborted immediately and Page 2 is not re-translated
+    expect(signals[0].aborted).toBe(true);
+    expect(translateSpy).toHaveBeenCalledTimes(1);
+
+    // Even if Page 1's promise resolves late, Page 2's cached translation remains intact
+    resolvePage1({ text: "Late Page 1 Translation", providerId: "custom-http", usedFallback: false });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(committed).toHaveLength(0);
+    expect(pages[2].translatedText).toBe("Cached Page 2 Translation");
+    expect(pages[2].translationFingerprint).toBe("fp-page-2");
+
+    // Switching back to uncached Page 1 and letting it settle commits with Page 1's target
+    controller.sync(
+      makeState({
+        pageKey: "doc-1:1",
+        fingerprint: "fp-page-1",
+        rawText: "Page 1 Nepali text",
+        tab: "text",
+        textViewMode: "translated",
+      })
+    );
+    expect(translateSpy).toHaveBeenCalledTimes(2);
+    resolvePage1({ text: "Fresh Page 1 Translation", providerId: "custom-http", usedFallback: false });
+    await vi.waitFor(() => expect(committed).toHaveLength(1));
+    expect(committed[0].target).toEqual({ pageKey: "doc-1:1", fingerprint: "fp-page-1" });
+    expect(pages[1].translatedText).toBe("Fresh Page 1 Translation");
+    expect(pages[2].translatedText).toBe("Cached Page 2 Translation");
+
+    controller.dispose();
+  });
+
+  it("invalidates prose and table cache keys when external endpoint URL or API key changes and strips raw Markdown tables from canonical prose", () => {
+    const sample = getDemoSample("citizenship");
+    const rawWithTable = "नेपाल सरकार\n\n| क्र.सं. | विवरण |\n| --- | --- |\n| १ | कर |\n\nअन्तिम हरफ";
+    const canonical = extractCanonicalProseText({
+      proseText: rawWithTable,
+      plainText: rawWithTable,
+      tables: [{ box: [0, 0, 100, 50], rows: 2, cols: 2, grid: [], cells: [], markdown: "" }],
+    });
+    expect(canonical).toBe("नेपाल सरकार\n\nअन्तिम हरफ");
+    expect(canonical).not.toContain("|");
+
+    // Same canonical prose from plainText fallback when proseText is omitted
+    const canonicalFromPlain = extractCanonicalProseText({
+      plainText: rawWithTable,
+      tables: [{ box: [0, 0, 100, 50], rows: 2, cols: 2, grid: [], cells: [], markdown: "" }],
+    });
+    expect(canonicalFromPlain).toBe(canonical);
+
+    // Changing externalEndpoint or externalApiKey changes both prose fingerprint and tables translation key
+    const fpBadKey = computeTranslationFingerprint(
+      canonical,
+      sample.fields,
+      "http:https://api.example.test/translate:bad-key"
+    );
+    const fpGoodKey = computeTranslationFingerprint(
+      canonical,
+      sample.fields,
+      "http:https://api.example.test/translate:good-key"
+    );
+    const fpNewEndpoint = computeTranslationFingerprint(
+      canonical,
+      sample.fields,
+      "http:https://api2.example.test/translate:good-key"
+    );
+    expect(fpBadKey).not.toBe(fpGoodKey);
+    expect(fpGoodKey).not.toBe(fpNewEndpoint);
+
+    const sampleTables = [
+      {
+        box: [0, 0, 100, 50] as [number, number, number, number],
+        rows: 1,
+        cols: 2,
+        grid: [["आ.व.", "कर"]],
+        cells: [
+          { row: 0, col: 0, rowSpan: 1, colSpan: 1, text: "आ.व." },
+          { row: 0, col: 1, rowSpan: 1, colSpan: 1, text: "कर" },
+        ],
+        markdown: "| आ.व. | कर |\n| --- | --- |",
+      },
+    ];
+    const tblKeyBad = computeTablesTranslationKey(
+      sampleTables,
+      sample.fields,
+      "http:https://api.example.test/translate:bad-key"
+    );
+    const tblKeyGood = computeTablesTranslationKey(
+      sampleTables,
+      sample.fields,
+      "http:https://api.example.test/translate:good-key"
+    );
+    const tblKeyEndpoint = computeTablesTranslationKey(
+      sampleTables,
+      sample.fields,
+      "http:https://api2.example.test/translate:good-key"
+    );
+    expect(tblKeyBad).not.toBe(tblKeyGood);
+    expect(tblKeyGood).not.toBe(tblKeyEndpoint);
   });
 });
 

@@ -876,6 +876,7 @@ export type TableCellResult = {
   text: string;
   english?: string;
   englishOverridden?: boolean;
+  translationProvenance?: string;
   cropBoxes?: Box[];
   recognitionBox?: Box;
   confidence?: number;
@@ -911,6 +912,7 @@ export function ensureTableCells(table: TableResult): TableCellResult[] {
       text: c.text ?? "",
       ...(c.english !== undefined ? { english: c.english } : {}),
       ...(c.englishOverridden ? { englishOverridden: true } : {}),
+      ...(c.translationProvenance !== undefined ? { translationProvenance: c.translationProvenance } : {}),
       ...(c.cropBoxes !== undefined ? { cropBoxes: c.cropBoxes.map(cloneBox) } : {}),
       ...(c.recognitionBox !== undefined ? { recognitionBox: cloneBox(c.recognitionBox) } : {}),
       ...(c.confidence !== undefined ? { confidence: c.confidence } : {}),
@@ -942,6 +944,233 @@ export function ensureTableCells(table: TableResult): TableCellResult[] {
   return synthesized;
 }
 
+export interface BuiltTableDerived {
+  grid: string[][];
+  markdown: string;
+  englishGrid?: string[][];
+  englishMarkdown?: string;
+}
+
+/**
+ * Resolves the display/export English text for a table cell:
+ * - Preserves manual English overrides verbatim (including intentional empty strings).
+ * - Falls back to `cell.text` when a cell has not yet been translated.
+ */
+export function resolveCellEnglishText(
+  cell: Pick<TableCellResult, "text" | "english" | "englishOverridden">
+): string {
+  if (cell.englishOverridden) {
+    return cell.english ?? "";
+  }
+  const en = cell.english?.trim();
+  return en || cell.text;
+}
+
+/**
+ * Shared grid and Markdown builder used by both the OCR worker and `rebuildTableDerived`.
+ * - Builds `markdown` and `englishMarkdown` from anchor-only grids so spanned banner text
+ *   does not repeat across every Markdown column.
+ * - Expands non-empty anchor values across covered `rowSpan` and `colSpan` slots in
+ *   `grid` and `englishGrid`.
+ */
+export function buildTableDerivedFromCells(
+  cells: readonly TableCellResult[],
+  rows: number,
+  cols: number,
+  includeEnglish: boolean
+): BuiltTableDerived {
+  const anchorGrid: string[][] = Array.from({ length: rows }, () => Array(cols).fill(""));
+  const anchorEnglishGrid: string[][] | undefined = includeEnglish
+    ? Array.from({ length: rows }, () => Array(cols).fill(""))
+    : undefined;
+
+  for (const cell of cells) {
+    if (cell.row >= 0 && cell.row < rows && cell.col >= 0 && cell.col < cols) {
+      anchorGrid[cell.row][cell.col] = cell.text;
+      if (anchorEnglishGrid) {
+        anchorEnglishGrid[cell.row][cell.col] = resolveCellEnglishText(cell);
+      }
+    }
+  }
+
+  const markdown = toMarkdownTable(anchorGrid);
+  const englishMarkdown = anchorEnglishGrid ? toMarkdownTable(anchorEnglishGrid) : undefined;
+
+  const grid = anchorGrid.map((r) => [...r]);
+  const englishGrid = anchorEnglishGrid ? anchorEnglishGrid.map((r) => [...r]) : undefined;
+
+  for (const cell of cells) {
+    const rStart = Math.max(0, cell.row);
+    const cStart = Math.max(0, cell.col);
+    const rEnd = Math.min(rows, cell.row + Math.max(1, cell.rowSpan || 1));
+    const cEnd = Math.min(cols, cell.col + Math.max(1, cell.colSpan || 1));
+
+    if (cell.text) {
+      for (let r = rStart; r < rEnd; r++) {
+        for (let c = cStart; c < cEnd; c++) {
+          if (!grid[r][c]) grid[r][c] = cell.text;
+        }
+      }
+    }
+
+    if (englishGrid) {
+      const enVal = resolveCellEnglishText(cell);
+      if (enVal) {
+        for (let r = rStart; r < rEnd; r++) {
+          for (let c = cStart; c < cEnd; c++) {
+            if (!englishGrid[r][c]) englishGrid[r][c] = enVal;
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    grid,
+    markdown,
+    ...(englishGrid ? { englishGrid } : {}),
+    ...(englishMarkdown !== undefined ? { englishMarkdown } : {}),
+  };
+}
+
+/**
+ * Returns preferred English Markdown for a table using the shared derived fallback so
+ * partial translations never emit blanked tables, while preserving manual empty overrides.
+ */
+export function getPreferredEnglishTableMarkdown(table: TableResult): string {
+  const hasCellEnglish =
+    table.cells &&
+    table.cells.length > 0 &&
+    table.cells.some((c) => c.english !== undefined || c.englishOverridden);
+
+  if (hasCellEnglish) {
+    const cells = ensureTableCells(table);
+    const rows = Math.max(
+      table.rows || 0,
+      table.grid.length,
+      cells.reduce((m, c) => Math.max(m, c.row + Math.max(1, c.rowSpan || 1)), 0)
+    );
+    const cols = Math.max(
+      table.cols || 0,
+      table.grid.reduce((m, r) => Math.max(m, r.length), 0),
+      cells.reduce((m, c) => Math.max(m, c.col + Math.max(1, c.colSpan || 1)), 0)
+    );
+    const derived = buildTableDerivedFromCells(cells, rows, cols, true);
+    if (derived.englishMarkdown && derived.englishMarkdown.trim()) {
+      return derived.englishMarkdown.trim();
+    }
+    if (cells.some((c) => c.englishOverridden)) {
+      return "";
+    }
+  }
+
+  if (table.englishMarkdown && table.englishMarkdown.trim()) {
+    return table.englishMarkdown.trim();
+  }
+  if (table.englishGrid && table.englishGrid.length > 0) {
+    const md = toMarkdownTable(table.englishGrid);
+    if (md) return md;
+  }
+  return table.markdown && table.markdown.trim()
+    ? table.markdown.trim()
+    : toMarkdownTable(table.grid);
+}
+
+const DATA_LIKE_CELL_RE =
+  /^(?:(?:रु\.?|रू\.?|NPR|Rs\.?)\s*)?[०-९0-9][०-९0-9,./:\-\s]*(?:\/-|%)?$/i;
+const EXPLICIT_AREA_VALUE_RE =
+  /[०-९0-9].*(?:रोपनी|आना|पैसा|दाम|बिघा|विघा|कट्ठा|कठ्ठा|धुर|वर्ग\s*मि(?:टर|\.)?|व\.?\s*मि\.?|ropani|aana|bigha|kattha|dhur|sq\.?\s*m)/i;
+const HEADER_LABEL_RE =
+  /क्षेत्रफल|area|मिति|date|वि\.?\s*सं\.?|बि\.?\s*सं\.?|(?<![A-Za-z])B\.?\s*S\.?(?![A-Za-z])|कित्ता|नक्सा|सिट|किसिम|वडा|आर्थिक\s*वर्ष|आ\.?\s*व\.?|क्र\.?\s*सं\.?|सि\.?\s*नं\.?|नं\.|रकम|आयकर|कर|विवरण|कैफियत|प्रकार|शीर्षक|दर|परिमाण|इकाई|fiscal|plot|kitta|ward|amount|tax|remarks|particulars|description|s\.?\s*n\.?/i;
+const PARENTHETICAL_MARKER_RE = /^\([^)]+\)$/;
+const MAX_LEADING_HEADER_ROWS = 4;
+
+function isDataLikeHeaderCandidate(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return DATA_LIKE_CELL_RE.test(trimmed) || EXPLICIT_AREA_VALUE_RE.test(trimmed);
+}
+
+/**
+ * Collects column header text across leading header rows strictly above `targetRow`
+ * whose `col` and `colSpan` cover `targetCol`.
+ * Includes row 0 and consecutive non-data header rows (such as sub-headers beneath a
+ * full-width spanned banner or rows with header labels) and stops at the first data row
+ * so Devanagari data rows are never mistaken for column headers.
+ */
+export function resolveColumnHeaderContext(
+  cells: readonly TableCellResult[],
+  targetRow: number,
+  targetCol: number
+): string | undefined {
+  if (targetRow <= 0 || cells.length === 0) return undefined;
+
+  const rowsMap = new Map<number, TableCellResult[]>();
+  for (const cell of cells) {
+    if (cell.row < 0 || cell.row >= targetRow) continue;
+    let bucket = rowsMap.get(cell.row);
+    if (!bucket) {
+      bucket = [];
+      rowsMap.set(cell.row, bucket);
+    }
+    bucket.push(cell);
+  }
+
+  let lastHeaderRow = 0;
+  const maxScanRow = Math.min(targetRow - 1, MAX_LEADING_HEADER_ROWS - 1);
+
+  for (let r = 1; r <= maxScanRow; r++) {
+    const rowCells = rowsMap.get(r) ?? [];
+    const nonEmptyCells = rowCells.filter((c) => c.text.trim().length > 0);
+    if (nonEmptyCells.length === 0) break;
+    if (nonEmptyCells.some((c) => isDataLikeHeaderCandidate(c.text))) break;
+
+    const prevRowCells = rowsMap.get(r - 1) ?? [];
+    const prevNonEmptyCount = prevRowCells.filter((c) => c.text.trim().length > 0).length;
+    const prevHasHorizontalSpan = prevRowCells.some((c) => Math.max(1, c.colSpan || 1) > 1);
+    const prevSpansIntoRow = prevRowCells.some(
+      (c) => c.row + Math.max(1, c.rowSpan || 1) > r
+    );
+    const prevLooksLikeBanner = prevNonEmptyCount > 0 && prevNonEmptyCount < nonEmptyCells.length;
+    const rowHasSpan = rowCells.some(
+      (c) => Math.max(1, c.colSpan || 1) > 1 || Math.max(1, c.rowSpan || 1) > 1
+    );
+    const rowHasHeaderLabel = nonEmptyCells.some(
+      (c) => HEADER_LABEL_RE.test(c.text.trim()) || PARENTHETICAL_MARKER_RE.test(c.text.trim())
+    );
+
+    if (
+      prevHasHorizontalSpan ||
+      prevSpansIntoRow ||
+      prevLooksLikeBanner ||
+      rowHasSpan ||
+      rowHasHeaderLabel
+    ) {
+      lastHeaderRow = r;
+    } else {
+      break;
+    }
+  }
+
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  for (let r = 0; r <= lastHeaderRow; r++) {
+    const rowCells = (rowsMap.get(r) ?? []).slice().sort((a, b) => a.col - b.col);
+    for (const cell of rowCells) {
+      const span = Math.max(1, cell.colSpan || 1);
+      if (targetCol >= cell.col && targetCol < cell.col + span) {
+        const text = cell.text.trim();
+        if (text && !seen.has(text)) {
+          seen.add(text);
+          parts.push(text);
+        }
+      }
+    }
+  }
+
+  return parts.length > 0 ? parts.join(" ") : undefined;
+}
+
 /** Rebuilds derived Nepali and English grids and Markdown tables from structured cells while preserving spans. */
 export function rebuildTableDerived(table: TableResult): TableResult {
   const cells = ensureTableCells(table);
@@ -956,35 +1185,20 @@ export function rebuildTableDerived(table: TableResult): TableResult {
     cells.reduce((m, c) => Math.max(m, c.col + Math.max(1, c.colSpan || 1)), 0)
   );
 
-  const grid: string[][] = Array.from({ length: rows }, () => Array(cols).fill(""));
   const hasEnglish =
-    cells.some((c) => c.english !== undefined) ||
+    cells.some((c) => c.english !== undefined || c.englishOverridden) ||
     Boolean(table.englishGrid && table.englishGrid.length > 0);
-  const englishGrid: string[][] | undefined = hasEnglish
-    ? Array.from({ length: rows }, () => Array(cols).fill(""))
-    : undefined;
-
-  for (const cell of cells) {
-    if (cell.row >= 0 && cell.row < rows && cell.col >= 0 && cell.col < cols) {
-      grid[cell.row][cell.col] = cell.text;
-      if (englishGrid) {
-        englishGrid[cell.row][cell.col] = cell.english ?? "";
-      }
-    }
-  }
-
-  const markdown = toMarkdownTable(grid);
-  const englishMarkdown = englishGrid ? toMarkdownTable(englishGrid) : undefined;
+  const derived = buildTableDerivedFromCells(cells, rows, cols, hasEnglish);
 
   return {
     ...table,
     rows,
     cols,
     cells,
-    grid,
-    markdown,
-    ...(englishGrid ? { englishGrid } : {}),
-    ...(englishMarkdown !== undefined ? { englishMarkdown } : {}),
+    grid: derived.grid,
+    markdown: derived.markdown,
+    ...(derived.englishGrid ? { englishGrid: derived.englishGrid } : {}),
+    ...(derived.englishMarkdown !== undefined ? { englishMarkdown: derived.englishMarkdown } : {}),
   };
 }
 
@@ -993,7 +1207,13 @@ export function updateTableCell(
   table: TableResult,
   row: number,
   col: number,
-  patch: { text?: string; english?: string; englishOverridden?: boolean; userEdited?: boolean }
+  patch: {
+    text?: string;
+    english?: string;
+    englishOverridden?: boolean;
+    userEdited?: boolean;
+    translationProvenance?: string;
+  }
 ): TableResult {
   const baseCells = ensureTableCells(table);
   let matched = false;
@@ -1025,6 +1245,15 @@ export function updateTableCell(
     } else if (patch.text !== undefined) {
       delete next.englishOverridden;
     }
+    if (patch.translationProvenance !== undefined) {
+      if (patch.translationProvenance) {
+        next.translationProvenance = patch.translationProvenance;
+      } else {
+        delete next.translationProvenance;
+      }
+    } else if (patch.text !== undefined) {
+      delete next.translationProvenance;
+    }
     return next;
   });
 
@@ -1045,6 +1274,7 @@ export function updateTableCell(
       ...(patch.englishOverridden || (patch.english !== undefined && patch.text === undefined)
         ? { englishOverridden: true }
         : {}),
+      ...(patch.translationProvenance ? { translationProvenance: patch.translationProvenance } : {}),
     });
   }
 
