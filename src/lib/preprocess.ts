@@ -2,7 +2,7 @@
    Downsamples the canvas luminance map to <= 360px before searching [-15°, +15°] so deskew stays
    well under 150ms even on 2200px phone captures. */
 
-import { estimateSkewAngle, flatten } from "./detect";
+import { estimateSkewAngle, flatten, MIN_DESKEW_ANGLE_DEG } from "./detect";
 import { boundedSize } from "./limits";
 import { nextPageRotation, rotateCanvas90, type PageRotation } from "./pageRotation";
 
@@ -36,13 +36,13 @@ export function estimateCanvasSkew(canvas: HTMLCanvasElement, maxAngleDeg = 15):
   return estimateSkewAngle(fl, sw, sh, maxAngleDeg);
 }
 
-/** Rotates a canvas around its center with white padding when detected skew exceeds 0.5 degrees. */
+/** Rotates a canvas around its center with white padding when detected skew exceeds MIN_DESKEW_ANGLE_DEG. */
 export function deskewCanvas(
   source: HTMLCanvasElement,
   maxAngleDeg = 15
 ): { canvas: HTMLCanvasElement; skewAngle: number } {
   const skew = estimateCanvasSkew(source, maxAngleDeg);
-  if (Math.abs(skew) < 0.5) {
+  if (Math.abs(skew) < MIN_DESKEW_ANGLE_DEG) {
     return { canvas: source, skewAngle: 0 };
   }
 

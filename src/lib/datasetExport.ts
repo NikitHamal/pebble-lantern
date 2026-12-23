@@ -244,7 +244,7 @@ export function applyDeskewRotationToCanvas(
   source: HTMLCanvasElement,
   deskewAngle: number
 ): HTMLCanvasElement {
-  if (Math.abs(deskewAngle) < 0.5) return source;
+  if (Math.abs(deskewAngle) < 0.15) return source;
   const rad = (-deskewAngle * Math.PI) / 180;
   const cos = Math.abs(Math.cos(rad));
   const sin = Math.abs(Math.sin(rad));

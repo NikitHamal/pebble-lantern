@@ -613,6 +613,165 @@ export function flatten(
   return { fl };
 }
 
+/** Minimum non-zero skew angle (in degrees) accepted for deskew correction. */
+export const MIN_DESKEW_ANGLE_DEG = 0.15;
+
+const SUB_DEGREE_FINE_MAX_DIM = 720;
+const SUB_DEGREE_PROMINENCE_RATIO = 1.12;
+const COARSE_PROMINENCE_RATIO = 1.05;
+
+interface SkewInkPoints {
+  xs: Float32Array;
+  ys: Float32Array;
+  ws: Float32Array;
+  diag: number;
+}
+
+function extractSkewInkPoints(
+  gray: ArrayLike<number>,
+  w: number,
+  h: number,
+  maxDim: number
+): SkewInkPoints | null {
+  const scale = Math.min(1, maxDim / Math.max(w, h));
+  const sw = Math.max(24, Math.round(w * scale));
+  const sh = Math.max(24, Math.round(h * scale));
+
+  // Downsample and extract dark ink points inside inner 90% margin to ignore black scanner borders
+  const marginX = Math.floor(sw * 0.05);
+  const marginY = Math.floor(sh * 0.05);
+
+  let lumSum = 0;
+  const small = new Float32Array(sw * sh);
+  if (sw === w && sh === h) {
+    for (let i = 0; i < sw * sh; i++) {
+      const v = gray[i];
+      small[i] = v;
+      lumSum += v;
+    }
+  } else {
+    for (let y = 0; y < sh; y++) {
+      const sy = Math.min(h - 1, Math.floor((y + 0.5) / scale));
+      const srcOff = sy * w;
+      const dstOff = y * sw;
+      for (let x = 0; x < sw; x++) {
+        const sx = Math.min(w - 1, Math.floor((x + 0.5) / scale));
+        const v = gray[srcOff + sx];
+        small[dstOff + x] = v;
+        lumSum += v;
+      }
+    }
+  }
+
+  const meanLum = lumSum / (sw * sh);
+  const inkThr = Math.min(210, meanLum - 18);
+  const cx = sw * 0.5;
+  const cy = sh * 0.5;
+
+  let count = 0;
+  for (let y = marginY; y < sh - marginY; y++) {
+    const off = y * sw;
+    for (let x = marginX; x < sw - marginX; x++) {
+      if (small[off + x] < inkThr) count++;
+    }
+  }
+  if (count < 40) return null;
+
+  const xs = new Float32Array(count);
+  const ys = new Float32Array(count);
+  const ws = new Float32Array(count);
+  let idx = 0;
+  for (let y = marginY; y < sh - marginY; y++) {
+    const off = y * sw;
+    for (let x = marginX; x < sw - marginX; x++) {
+      const v = small[off + x];
+      if (v < inkThr) {
+        xs[idx] = x - cx;
+        ys[idx] = y - cy;
+        ws[idx] = Math.min(1, (inkThr - v) / 80);
+        idx++;
+      }
+    }
+  }
+  return { xs, ys, ws, diag: Math.ceil(Math.hypot(sw, sh)) };
+}
+
+function createProjectionScorer(points: SkewInkPoints, linearInterp: boolean): (deg: number) => number {
+  const { xs, ys, ws, diag } = points;
+  const hist = new Float32Array(diag + 3);
+  const offset = diag * 0.5;
+  const n = xs.length;
+  const histLen = hist.length;
+
+  return (deg: number): number => {
+    hist.fill(0);
+    const rad = (deg * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    if (linearInterp) {
+      for (let i = 0; i < n; i++) {
+        const fy = ys[i] * cos - xs[i] * sin + offset;
+        const i0 = Math.floor(fy);
+        if (i0 >= 0 && i0 + 1 < histLen) {
+          const f = fy - i0;
+          const weight = ws[i];
+          hist[i0] += weight * (1 - f);
+          hist[i0 + 1] += weight * f;
+        }
+      }
+    } else {
+      for (let i = 0; i < n; i++) {
+        // Rotating points by -deg aligns text that slopes clockwise by +deg onto horizontal rows
+        const ry = Math.round(ys[i] * cos - xs[i] * sin + offset);
+        if (ry >= 0 && ry < histLen) hist[ry] += ws[i];
+      }
+    }
+    let energy = 0;
+    for (let i = 1; i < histLen; i++) {
+      const diff = hist[i] - hist[i - 1];
+      energy += diff * diff;
+    }
+    return energy;
+  };
+}
+
+function acceptSkewAngle(bestAngle: number, bestScore: number, zeroScore: number): number {
+  const absAngle = Math.abs(bestAngle);
+  if (absAngle < MIN_DESKEW_ANGLE_DEG) return 0;
+  const minRatio = absAngle < 0.5 ? SUB_DEGREE_PROMINENCE_RATIO : COARSE_PROMINENCE_RATIO;
+  if (bestScore < zeroScore * minRatio) return 0;
+  return absAngle < 1.0 ? Math.round(bestAngle * 20) / 20 : Math.round(bestAngle * 10) / 10;
+}
+
+function estimateFineSkewFromGray(
+  gray: ArrayLike<number>,
+  w: number,
+  h: number,
+  centerDeg: number,
+  halfSpanDeg: number,
+  maxAngleDeg: number,
+  maxDim: number
+): number {
+  const points = extractSkewInkPoints(gray, w, h, maxDim);
+  if (!points) return 0;
+  const scoreAngle = createProjectionScorer(points, true);
+  const zeroScore = scoreAngle(0);
+  if (zeroScore <= 0) return 0;
+
+  let bestAngle = 0;
+  let bestScore = zeroScore;
+  const lo = Math.max(-maxAngleDeg, centerDeg - halfSpanDeg);
+  const hi = Math.min(maxAngleDeg, centerDeg + halfSpanDeg);
+  for (let deg = lo; deg <= hi + 1e-6; deg += 0.05) {
+    const s = scoreAngle(deg);
+    if (s > bestScore) {
+      bestScore = s;
+      bestAngle = deg;
+    }
+  }
+  return acceptSkewAngle(bestAngle, bestScore, zeroScore);
+}
+
 /** Estimates page skew angle in degrees within [-maxAngleDeg, +maxAngleDeg] using coarse-to-fine
  *  horizontal projection gradient-energy maximization. Positive angle means text slopes downward
  *  to the right (clockwise), so rotating by `-angle` deskews the page. */
@@ -623,69 +782,10 @@ export function estimateSkewAngle(
   maxAngleDeg = 15
 ): number {
   if (w < 40 || h < 40) return 0;
-  const maxDim = 360;
-  const scale = Math.min(1, maxDim / Math.max(w, h));
-  const sw = Math.max(24, Math.round(w * scale));
-  const sh = Math.max(24, Math.round(h * scale));
+  const points = extractSkewInkPoints(gray, w, h, 360);
+  if (!points) return 0;
 
-  // Downsample and extract dark ink points inside inner 90% margin to ignore black scanner borders
-  const marginX = Math.floor(sw * 0.05);
-  const marginY = Math.floor(sh * 0.05);
-  const xs: number[] = [];
-  const ys: number[] = [];
-  const ws: number[] = [];
-
-  let lumSum = 0;
-  const small = new Float32Array(sw * sh);
-  for (let y = 0; y < sh; y++) {
-    const sy = Math.min(h - 1, Math.floor((y + 0.5) / scale));
-    for (let x = 0; x < sw; x++) {
-      const sx = Math.min(w - 1, Math.floor((x + 0.5) / scale));
-      const v = gray[sy * w + sx];
-      small[y * sw + x] = v;
-      lumSum += v;
-    }
-  }
-  const meanLum = lumSum / (sw * sh);
-  const inkThr = Math.min(210, meanLum - 18);
-  const cx = sw * 0.5;
-  const cy = sh * 0.5;
-
-  for (let y = marginY; y < sh - marginY; y++) {
-    const off = y * sw;
-    for (let x = marginX; x < sw - marginX; x++) {
-      const v = small[off + x];
-      if (v < inkThr) {
-        xs.push(x - cx);
-        ys.push(y - cy);
-        ws.push(Math.min(1, (inkThr - v) / 80));
-      }
-    }
-  }
-  if (xs.length < 40) return 0;
-
-  const diag = Math.ceil(Math.hypot(sw, sh));
-  const hist = new Float32Array(diag + 2);
-  const offset = diag * 0.5;
-
-  const scoreAngle = (deg: number): number => {
-    hist.fill(0);
-    const rad = (deg * Math.PI) / 180;
-    const cos = Math.cos(rad);
-    const sin = Math.sin(rad);
-    for (let i = 0; i < xs.length; i++) {
-      // Rotating points by -deg aligns text that slopes clockwise by +deg onto horizontal rows
-      const ry = Math.round(ys[i] * cos - xs[i] * sin + offset);
-      if (ry >= 0 && ry < hist.length) hist[ry] += ws[i];
-    }
-    let energy = 0;
-    for (let i = 1; i < hist.length; i++) {
-      const diff = hist[i] - hist[i - 1];
-      energy += diff * diff;
-    }
-    return energy;
-  };
-
+  const scoreAngle = createProjectionScorer(points, false);
   const zeroScore = scoreAngle(0);
   if (zeroScore <= 0) return 0;
 
@@ -701,7 +801,7 @@ export function estimateSkewAngle(
     }
   }
 
-  // Fine search: 0.2 deg step around coarse best
+  // Medium search: 0.2 deg step around coarse best
   const lo = Math.max(-maxAngleDeg, bestAngle - 1.0);
   const hi = Math.min(maxAngleDeg, bestAngle + 1.0);
   for (let deg = lo; deg <= hi + 1e-6; deg += 0.2) {
@@ -712,21 +812,20 @@ export function estimateSkewAngle(
     }
   }
 
-  if (Math.abs(bestAngle) < 0.5 || bestScore < zeroScore * 1.05) {
-    return 0;
+  // Fine sub-degree pass around small angles using linear-interpolated projection binning
+  if (Math.abs(bestAngle) < 1.0) {
+    return estimateFineSkewFromGray(gray, w, h, bestAngle, 0.75, maxAngleDeg, SUB_DEGREE_FINE_MAX_DIM);
   }
-  return Math.round(bestAngle * 10) / 10;
+
+  return acceptSkewAngle(bestAngle, bestScore, zeroScore);
 }
 
-/** Downsamples an RGBA page to <= 360px, runs shadow flattening, and estimates skew in [-maxAngleDeg, +maxAngleDeg]. */
-export function estimateRgbaSkew(
+function downsampleRgbaForSkew(
   rgba: Uint8ClampedArray,
   w: number,
   h: number,
-  maxAngleDeg = 15
-): number {
-  if (w < 40 || h < 40) return 0;
-  const maxDim = 360;
+  maxDim: number
+): { gray: Float32Array; sw: number; sh: number } {
   const scale = Math.min(1, maxDim / Math.max(w, h));
   const sw = Math.max(24, Math.round(w * scale));
   const sh = Math.max(24, Math.round(h * scale));
@@ -757,9 +856,36 @@ export function estimateRgbaSkew(
       gray[dst + sx] = (l00 + l01 + l10 + l11) * 0.25;
     }
   }
+  return { gray, sw, sh };
+}
 
+/** Downsamples an RGBA page to <= 360px, runs shadow flattening, and estimates skew in [-maxAngleDeg, +maxAngleDeg],
+ *  with a fine higher-resolution pass for sub-degree tilts down to MIN_DESKEW_ANGLE_DEG. */
+export function estimateRgbaSkew(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  maxAngleDeg = 15
+): number {
+  if (w < 40 || h < 40) return 0;
+  const { gray, sw, sh } = downsampleRgbaForSkew(rgba, w, h, 360);
   const { fl } = flatten(gray, sw, sh);
-  return estimateSkewAngle(fl, sw, sh, maxAngleDeg);
+  const coarseEst = estimateSkewAngle(fl, sw, sh, maxAngleDeg);
+  if (Math.abs(coarseEst) >= 1.0 || Math.max(w, h) <= 360) {
+    return coarseEst;
+  }
+
+  const fine = downsampleRgbaForSkew(rgba, w, h, SUB_DEGREE_FINE_MAX_DIM);
+  const { fl: fineFl } = flatten(fine.gray, fine.sw, fine.sh);
+  return estimateFineSkewFromGray(
+    fineFl,
+    fine.sw,
+    fine.sh,
+    coarseEst,
+    0.75,
+    maxAngleDeg,
+    SUB_DEGREE_FINE_MAX_DIM
+  );
 }
 
 /** Rotates an RGBA image by `angleDeg` into expanded dimensions bounded by LIMITS.renderSide and LIMITS.renderPixels.

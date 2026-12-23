@@ -19,6 +19,7 @@ import {
   estimateRgbaSkew,
   extractOrientationProbeBoxes,
   flatten,
+  MIN_DESKEW_ANGLE_DEG,
   mergeBoxes,
   mergeRows,
   readingOrder,
@@ -1510,7 +1511,7 @@ if (typeof self !== "undefined") {
 
         if (enableDeskew) {
           const skew = estimateRgbaSkew(workRgba, workW, workH, 15);
-          if (Math.abs(skew) >= 0.5) {
+          if (Math.abs(skew) >= MIN_DESKEW_ANGLE_DEG) {
             const rotated = deskewRgbaForWorker(workRgba, workW, workH, -skew);
             toSource = chain(undoTurn(-skew, workW, workH, rotated.width, rotated.height), toSource);
             workRgba = rotated.rgba;
@@ -1520,7 +1521,7 @@ if (typeof self !== "undefined") {
           }
         }
 
-        if (cropped || coarseRotation !== 0 || Math.abs(deskewAngle) >= 0.5) {
+        if (cropped || coarseRotation !== 0 || Math.abs(deskewAngle) >= MIN_DESKEW_ANGLE_DEG) {
           if (latestJobId !== jobId) return;
           const preparedBuffer = workRgba.slice().buffer;
           post(

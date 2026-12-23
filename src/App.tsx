@@ -2369,7 +2369,7 @@ export default function App() {
                 pageNumber,
                 pg.rotation
               );
-              if (Math.abs(pg.deskewAngle) >= 0.5) {
+              if (Math.abs(pg.deskewAngle) >= 0.15) {
                 const deskewed = applyDeskewRotationToCanvas(rendered.canvas, pg.deskewAngle);
                 if (deskewed !== rendered.canvas) {
                   rendered.canvas.width = 0;
