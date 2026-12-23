@@ -74,6 +74,7 @@ import {
 
 export type { LineResult, TableCellResult, TableResult };
 export type LayoutMode = "auto" | "notebook" | "line" | "scene";
+export type ModelTier = "core" | "plus";
 export type RunOptions = {
   denoise?: boolean;
   suppressStamps?: boolean;
@@ -86,6 +87,7 @@ export type RunOptions = {
   tables?: boolean;
   blurBoost?: boolean;
   useLm?: boolean;
+  modelTier?: ModelTier;
 };
 export type DocBlock = {
   box: Box;
@@ -96,6 +98,7 @@ export type DocBlock = {
 type Geometry = { height: number; wstretch: number; wmax: number };
 
 type LoadedModel = {
+  tier?: ModelTier;
   session: ort.InferenceSession;
   chars: string;
   geo: Geometry;
@@ -103,7 +106,8 @@ type LoadedModel = {
 };
 
 type WorkerIn =
-  | { type: "init"; baseUrl: string }
+  | { type: "init"; baseUrl: string; modelTier?: ModelTier }
+  | { type: "check-tier-cache"; baseUrl: string }
   | { type: "cancel"; jobId: number }
   | {
       type: "run";
@@ -119,6 +123,7 @@ type WorkerIn =
 
 type WorkerOut =
   | { type: "cache-status"; cached: boolean }
+  | { type: "tier-cache-status"; tiers: Record<ModelTier, boolean> }
   | { type: "status"; jobId: number; text: string; downloadPct?: number | null; cached?: boolean }
   | {
       type: "prepared";
@@ -139,7 +144,8 @@ type WorkerOut =
 
 export const CACHE_NAME =
   "glyph-ocr-" + manifest.assets.map((asset) => asset.sha256.slice(0, 12)).join("-");
-const MODEL_FILE = "glyph-core.int8.onnx";
+const CORE_MODEL_FILE = "glyph-core.int8.onnx";
+const PLUS_MODEL_FILE = "glyph-plus.int8.onnx";
 const CHARSET_FILE = "charset.json";
 const DET_FILE = "det.onnx";
 const LM_FILE = "ne-char5.lm";
@@ -149,8 +155,33 @@ export const LM_BEAM_WIDTH = 10;
 export const LM_RETRY_BASE_MS = 5_000;
 export const LM_RETRY_MAX_MS = 60_000;
 const SHA256_HEADER = "X-Glyph-SHA256";
-const MODEL_BYTES = manifest.assets.find((entry) => entry.name === MODEL_FILE)?.bytes ?? 6_310_595;
+const MODEL_FILE_BY_TIER: Record<ModelTier, string> = {
+  core: CORE_MODEL_FILE,
+  plus: PLUS_MODEL_FILE,
+};
+const MODEL_LABEL_BY_TIER: Record<ModelTier, string> = {
+  core: "Glyph Core",
+  plus: "Glyph Plus",
+};
+const DEFAULT_MODEL_BYTES_BY_TIER: Record<ModelTier, number> = {
+  core: 6_437_634,
+  plus: 30_547_431,
+};
 const DET_BYTES = manifest.assets.find((entry) => entry.name === DET_FILE)?.bytes ?? 2_429_873;
+
+function normalizeModelTier(tier?: ModelTier): ModelTier {
+  return tier === "plus" ? "plus" : "core";
+}
+
+export function modelFileForTier(tier?: ModelTier): string {
+  return MODEL_FILE_BY_TIER[normalizeModelTier(tier)];
+}
+
+function modelBytesForTier(tier?: ModelTier): number {
+  const normalized = normalizeModelTier(tier);
+  const fileName = MODEL_FILE_BY_TIER[normalized];
+  return manifest.assets.find((entry) => entry.name === fileName)?.bytes ?? DEFAULT_MODEL_BYTES_BY_TIER[normalized];
+}
 
 class SecureContextRequiredError extends Error {}
 
@@ -250,6 +281,7 @@ class DownloadProgressTracker {
 }
 
 let configuredOrt = false;
+let loadedModelTier: ModelTier | null = null;
 let modelPromise: Promise<LoadedModel> | null = null;
 let detectorPromise: Promise<ort.InferenceSession> | null = null;
 let lmPromise: Promise<CharLM | null> | null = null;
@@ -420,7 +452,7 @@ export async function fetchCached(
       const contentType = name.endsWith(".json") ? "application/json" : "application/octet-stream";
       await cache.put(
         url,
-        new Response(buffer.slice(0), {
+        new Response(merged, {
           headers: {
             "Content-Type": contentType,
             [SHA256_HEADER]: asset.sha256,
@@ -435,74 +467,43 @@ export async function fetchCached(
   return { buffer, fromCache: false };
 }
 
-async function getModel(baseUrl: string, jobId: number): Promise<LoadedModel> {
-  configureOrt(baseUrl);
-  if (!modelPromise) {
-    const modelsBase = new URL("models/", baseUrl).href;
-    downloadProgress.register(MODEL_FILE, MODEL_BYTES);
-    modelPromise = (async () => {
-      const [modelRes, charsetRes] = await Promise.all([
-        fetchCached(modelsBase + MODEL_FILE, (loaded, total) => {
-          const progress = downloadProgress.update(MODEL_FILE, loaded, total);
-          const mb = (progress.loaded / 1e6).toFixed(1);
-          const totMb = (progress.total / 1e6).toFixed(1);
-          post({
-            type: "status",
-            jobId: latestJobId || jobId,
-            text: progress.multi
-              ? `Downloading OCR models (${mb} / ${totMb} MB)…`
-              : `Downloading Glyph Core (${mb} / ${totMb} MB)…`,
-            downloadPct: progress.pct,
-          });
-        }),
-        fetchCached(modelsBase + CHARSET_FILE),
-      ]);
-      const allDownloadsDone = downloadProgress.complete(MODEL_FILE, modelRes.fromCache);
-      const text = modelRes.fromCache ? "Initializing cached model…" : "Initializing WebAssembly model…";
-      if (allDownloadsDone) {
-        post({
-          type: "status",
-          jobId: latestJobId || jobId,
-          text,
-          downloadPct: null,
-          cached: await checkCached(baseUrl),
-        });
-      } else {
-        post({
-          type: "status",
-          jobId: latestJobId || jobId,
-          text,
-        });
-      }
-      const meta = JSON.parse(new TextDecoder().decode(charsetRes.buffer));
-      const session = await ort.InferenceSession.create(modelRes.buffer, {
-        executionProviders: ["wasm"],
-        graphOptimizationLevel: "all",
-      });
-      const g = meta.geometry ?? {};
-      return {
-        session,
-        chars: meta.chars,
-        groups: makeGroups(meta.chars),
-        geo: { height: g.height ?? 64, wstretch: g.wstretch ?? 1, wmax: g.wmax ?? 896 },
-      };
-    })().catch((err) => {
-      downloadProgress.fail(MODEL_FILE);
-      modelPromise = null;
-      throw err;
-    });
+async function releaseLoadedModel(pending: Promise<LoadedModel> | null): Promise<void> {
+  if (!pending) return;
+  try {
+    const loaded = await pending;
+    if (typeof loaded.session.release === "function") {
+      await loaded.session.release();
+    }
+  } catch {
+    // Ignore errors from previous failed loads or session release
   }
-  return modelPromise;
 }
 
-async function getDetector(baseUrl: string, jobId: number): Promise<ort.InferenceSession> {
+async function getModel(baseUrl: string, jobId: number, tier: ModelTier = "core"): Promise<LoadedModel> {
   configureOrt(baseUrl);
-  if (!detectorPromise) {
-    const modelsBase = new URL("models/", baseUrl).href;
-    downloadProgress.register(DET_FILE, DET_BYTES);
-    detectorPromise = (async () => {
-      const detRes = await fetchCached(modelsBase + DET_FILE, (loaded, total) => {
-        const progress = downloadProgress.update(DET_FILE, loaded, total);
+  const modelTier = normalizeModelTier(tier);
+  if (modelPromise && loadedModelTier === modelTier) {
+    return modelPromise;
+  }
+
+  const previousModelPromise = modelPromise;
+  loadedModelTier = modelTier;
+  const modelFile = modelFileForTier(modelTier);
+  const modelLabel = MODEL_LABEL_BY_TIER[modelTier];
+  const modelBytes = modelBytesForTier(modelTier);
+  const modelsBase = new URL("models/", baseUrl).href;
+  downloadProgress.register(modelFile, modelBytes);
+
+  let pending: Promise<LoadedModel> | null = null;
+  pending = (async () => {
+    if (previousModelPromise) {
+      await releaseLoadedModel(previousModelPromise);
+    }
+    let modelRes: { buffer: ArrayBuffer; fromCache: boolean } | null = null;
+    let charsetRes: { buffer: ArrayBuffer; fromCache: boolean } | null = null;
+    [modelRes, charsetRes] = await Promise.all([
+      fetchCached(modelsBase + modelFile, (loaded, total) => {
+        const progress = downloadProgress.update(modelFile, loaded, total);
         const mb = (progress.loaded / 1e6).toFixed(1);
         const totMb = (progress.total / 1e6).toFixed(1);
         post({
@@ -510,18 +511,97 @@ async function getDetector(baseUrl: string, jobId: number): Promise<ort.Inferenc
           jobId: latestJobId || jobId,
           text: progress.multi
             ? `Downloading OCR models (${mb} / ${totMb} MB)…`
-            : `Downloading text detector (${progress.pct}%)…`,
+            : `Downloading ${modelLabel} (${mb} / ${totMb} MB)…`,
           downloadPct: progress.pct,
         });
+      }),
+      fetchCached(modelsBase + CHARSET_FILE),
+    ]);
+    const fromCache = modelRes.fromCache;
+    let modelBuffer: ArrayBuffer | null = modelRes.buffer;
+    modelRes = null;
+    const meta = JSON.parse(new TextDecoder().decode(charsetRes.buffer));
+    charsetRes = null;
+
+    const allDownloadsDone = downloadProgress.complete(modelFile, fromCache);
+    const text = fromCache ? "Initializing cached model…" : "Initializing WebAssembly model…";
+    if (allDownloadsDone) {
+      post({
+        type: "status",
+        jobId: latestJobId || jobId,
+        text,
+        downloadPct: null,
+        cached: await checkCached(baseUrl, modelTier),
       });
-      const allDownloadsDone = downloadProgress.complete(DET_FILE, detRes.fromCache);
+    } else {
+      post({
+        type: "status",
+        jobId: latestJobId || jobId,
+        text,
+      });
+    }
+    let session: ort.InferenceSession;
+    try {
+      session = await ort.InferenceSession.create(modelBuffer, {
+        executionProviders: ["wasm"],
+        graphOptimizationLevel: "all",
+      });
+    } finally {
+      modelBuffer = null;
+    }
+    const g = meta.geometry ?? {};
+    return {
+      tier: modelTier,
+      session,
+      chars: meta.chars,
+      groups: makeGroups(meta.chars),
+      geo: { height: g.height ?? 64, wstretch: g.wstretch ?? 1, wmax: g.wmax ?? 896 },
+    };
+  })().catch((err) => {
+    downloadProgress.fail(modelFile);
+    if (modelPromise === pending) {
+      modelPromise = null;
+      loadedModelTier = null;
+    }
+    throw err;
+  });
+  modelPromise = pending;
+  return pending;
+}
+
+async function getDetector(baseUrl: string, jobId: number, modelTier: ModelTier = "core"): Promise<ort.InferenceSession> {
+  configureOrt(baseUrl);
+  if (!detectorPromise) {
+    const modelsBase = new URL("models/", baseUrl).href;
+    downloadProgress.register(DET_FILE, DET_BYTES);
+    detectorPromise = (async () => {
+      let detRes: { buffer: ArrayBuffer; fromCache: boolean } | null = await fetchCached(
+        modelsBase + DET_FILE,
+        (loaded, total) => {
+          const progress = downloadProgress.update(DET_FILE, loaded, total);
+          const mb = (progress.loaded / 1e6).toFixed(1);
+          const totMb = (progress.total / 1e6).toFixed(1);
+          post({
+            type: "status",
+            jobId: latestJobId || jobId,
+            text: progress.multi
+              ? `Downloading OCR models (${mb} / ${totMb} MB)…`
+              : `Downloading text detector (${progress.pct}%)…`,
+            downloadPct: progress.pct,
+          });
+        }
+      );
+      const fromCache = detRes.fromCache;
+      let detBuffer: ArrayBuffer | null = detRes.buffer;
+      detRes = null;
+      const allDownloadsDone = downloadProgress.complete(DET_FILE, fromCache);
       if (allDownloadsDone) {
         post({
           type: "status",
           jobId: latestJobId || jobId,
           text: "Initializing text detector…",
           downloadPct: null,
-          cached: await checkCached(baseUrl),
+          cached: await checkCached(baseUrl, modelTier),
         });
       } else {
         post({
@@ -530,10 +610,14 @@ async function getDetector(baseUrl: string, jobId: number): Promise<ort.Inferenc
           text: "Initializing text detector…",
         });
       }
-      return ort.InferenceSession.create(detRes.buffer, {
-        executionProviders: ["wasm"],
-        graphOptimizationLevel: "all",
-      });
+      try {
+        return await ort.InferenceSession.create(detBuffer, {
+          executionProviders: ["wasm"],
+          graphOptimizationLevel: "all",
+        });
+      } finally {
+        detBuffer = null;
+      }
     })().catch((err) => {
       downloadProgress.fail(DET_FILE);
       detectorPromise = null;
@@ -1398,12 +1482,12 @@ async function detectCoarseOrientationForWorker(
   return selectCoarseOrientation(axis, probesA, probesB);
 }
 
-export async function checkCached(baseUrl: string): Promise<boolean> {
+export async function checkCached(baseUrl: string, modelTier: ModelTier = "core"): Promise<boolean> {
   if (typeof caches === "undefined") return false;
   try {
     const cache = await caches.open(CACHE_NAME);
     const modelsBase = new URL("models/", baseUrl).href;
-    const requiredNames = [MODEL_FILE, CHARSET_FILE, DET_FILE];
+    const requiredNames = [modelFileForTier(modelTier), CHARSET_FILE, DET_FILE];
     const matches = await Promise.all(
       requiredNames.map(async (name) => {
         const asset = manifest.assets.find((entry) => entry.name === name);
@@ -1423,8 +1507,17 @@ if (typeof self !== "undefined") {
   const msg = ev.data;
 
   if (msg.type === "init") {
-    const cached = await checkCached(msg.baseUrl);
+    const cached = await checkCached(msg.baseUrl, msg.modelTier);
     post({ type: "cache-status", cached });
+    return;
+  }
+
+  if (msg.type === "check-tier-cache") {
+    const [core, plus] = await Promise.all([
+      checkCached(msg.baseUrl, "core"),
+      checkCached(msg.baseUrl, "plus"),
+    ]);
+    post({ type: "tier-cache-status", tiers: { core, plus } });
     return;
   }
 
@@ -1444,6 +1537,7 @@ if (typeof self !== "undefined") {
     const enableAutoOrient = options?.autoOrient ?? enableDeskew;
     const enableBlurBoost = options?.blurBoost ?? msg.blurBoost ?? false;
     const useLm = options?.useLm;
+    const modelTier = normalizeModelTier(options?.modelTier);
     const loadLm = () => getLanguageModel(baseUrl);
 
     try {
@@ -1456,15 +1550,47 @@ if (typeof self !== "undefined") {
       const effectiveMode: Exclude<LayoutMode, "auto"> =
         mode !== "auto" ? mode : aspect > 4.2 && height < 220 ? "line" : "notebook";
 
-      if (!modelPromise) downloadProgress.register(MODEL_FILE, MODEL_BYTES);
-      if (effectiveMode !== "line" && !detectorPromise) downloadProgress.register(DET_FILE, DET_BYTES);
+      const modelFile = modelFileForTier(modelTier);
+      const modelBytes = modelBytesForTier(modelTier);
+      const needsModelLoad = !modelPromise || loadedModelTier !== modelTier;
+      const needsDetector = effectiveMode !== "line";
+      const shouldPreloadLm = (effectiveMode !== "line" || useLm === true) && useLm !== false;
 
-      const pendingModel = getModel(baseUrl, jobId);
+      if (needsModelLoad) downloadProgress.register(modelFile, modelBytes);
+      if (needsDetector && !detectorPromise) downloadProgress.register(DET_FILE, DET_BYTES);
+
+      // Stage cold-start model initialization so getModel finishes creating its WASM
+      // session before getDetector and getLanguageModel allocate their buffers.
+      const pendingModel = getModel(baseUrl, jobId, modelTier);
       pendingModel.catch(() => {});
-      const pendingDetector = effectiveMode !== "line" ? getDetector(baseUrl, jobId) : null;
+      const pendingDetector: Promise<ort.InferenceSession> | null = needsDetector
+        ? needsModelLoad
+          ? pendingModel.then(
+              () => {
+                if (latestJobId !== jobId) {
+                  downloadProgress.fail(DET_FILE);
+                  throw new Error("OCR job cancelled.");
+                }
+                return getDetector(baseUrl, jobId, modelTier);
+              },
+              (err) => {
+                downloadProgress.fail(DET_FILE);
+                throw err;
+              }
+            )
+          : getDetector(baseUrl, jobId, modelTier)
+        : null;
       pendingDetector?.catch(() => {});
-      if ((effectiveMode !== "line" || useLm === true) && useLm !== false) {
-        getLanguageModel(baseUrl).catch(() => {});
+      if (shouldPreloadLm) {
+        const startLm = () => {
+          if (latestJobId !== jobId) return;
+          getLanguageModel(baseUrl).catch(() => {});
+        };
+        if (needsModelLoad) {
+          void pendingModel.then(startLm, () => {});
+        } else {
+          startLm();
+        }
       }
 
       post({ type: "status", jobId, text: "Preparing & deskewing page…", downloadPct: null });
@@ -1840,7 +1966,7 @@ if (typeof self !== "undefined") {
         plainText,
         proseText,
         totalMs: performance.now() - tStart,
-        cached: await checkCached(baseUrl),
+        cached: await checkCached(baseUrl, modelTier),
       });
     } catch (err) {
       if (latestJobId !== jobId) return;

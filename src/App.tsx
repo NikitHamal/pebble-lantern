@@ -35,7 +35,7 @@ import type { ExportPageData, ExportScope } from "./lib/export";
 import type { CertificatePageInput } from "./lib/fieldMerge";
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
 import { canvasToBlobUrl, collectBlobUrls, revokeRemovedBlobUrls } from "./lib/blobPreview";
-import { ocrClient, type LineResult, type TableResult } from "./lib/ocrClient";
+import { ocrClient, type LineResult, type ModelTier, type TableResult } from "./lib/ocrClient";
 import { boundedSize, LIMITS, validateFile } from "./lib/limits";
 import {
   PdfDocumentCache,
@@ -102,6 +102,7 @@ interface PageCache {
   blurBoost: boolean;
   suppressRedMarks: boolean;
   suppressStamps: boolean;
+  modelTier?: ModelTier;
   snappedCount: number;
   avgConfidence: number;
   elapsedMs: number;
@@ -351,18 +352,19 @@ const renderPageToCanvas: typeof import("./lib/pageRender").renderPageForReading
 const TRANSLATOR_ENABLED_STORAGE_KEY = "pebble-lantern:externalTranslatorEnabled";
 const TRANSLATOR_ENDPOINT_STORAGE_KEY = "pebble-lantern:externalTranslatorEndpoint";
 const TRANSLATOR_API_KEY_SESSION_KEY = "pebble-lantern:externalTranslatorApiKey";
+const MODEL_TIER_STORAGE_KEY = "pebble-lantern:modelTier";
 
-function readStorageItem(storage: Storage | undefined, key: string): string {
+function readStorageItem(key: string, session = false): string {
   try {
-    return storage?.getItem(key) ?? "";
+    return (session ? window.sessionStorage : window.localStorage).getItem(key) ?? "";
   } catch {
     return "";
   }
 }
 
-function writeStorageItem(storage: Storage | undefined, key: string, value: string): void {
+function writeStorageItem(key: string, value: string, session = false): void {
   try {
-    if (!storage) return;
+    const storage = session ? window.sessionStorage : window.localStorage;
     if (value) storage.setItem(key, value);
     else storage.removeItem(key);
   } catch {
@@ -381,6 +383,11 @@ export default function App() {
   const [suppressStamps, setSuppressStamps] = useState(true);
   const suppressStampsRef = useRef(suppressStamps);
   suppressStampsRef.current = suppressStamps;
+  const [modelTier, setModelTier] = useState<ModelTier>(() =>
+    readStorageItem(MODEL_TIER_STORAGE_KEY) === "plus" ? "plus" : "core"
+  );
+  const modelTierRef = useRef<ModelTier>(modelTier);
+  modelTierRef.current = modelTier;
   const [copied, setCopied] = useState(false);
   const [isExportingDataset, setIsExportingDataset] = useState(false);
   const [showDatasetExportDialog, setShowDatasetExportDialog] = useState(false);
@@ -397,15 +404,14 @@ export default function App() {
   const isWide = useIsWide();
 
   // Optional external translator configuration (disabled by default -> 100% offline, zero PII leaves browser).
-  const [externalEnabled, setExternalEnabled] = useState<boolean>(() =>
-    readStorageItem(typeof window !== "undefined" ? window.localStorage : undefined, TRANSLATOR_ENABLED_STORAGE_KEY) ===
-    "true"
+  const [externalEnabled, setExternalEnabled] = useState<boolean>(
+    () => readStorageItem(TRANSLATOR_ENABLED_STORAGE_KEY) === "true"
   );
   const [externalEndpoint, setExternalEndpoint] = useState<string>(() =>
-    readStorageItem(typeof window !== "undefined" ? window.localStorage : undefined, TRANSLATOR_ENDPOINT_STORAGE_KEY)
+    readStorageItem(TRANSLATOR_ENDPOINT_STORAGE_KEY)
   );
   const [externalApiKey, setExternalApiKey] = useState<string>(() =>
-    readStorageItem(typeof window !== "undefined" ? window.sessionStorage : undefined, TRANSLATOR_API_KEY_SESSION_KEY)
+    readStorageItem(TRANSLATOR_API_KEY_SESSION_KEY, true)
   );
   const [translationStatus, setTranslationStatus] = useState<{
     providerId: string;
@@ -426,27 +432,15 @@ export default function App() {
   }, [externalEnabled, hasValidExternalEndpoint, externalEndpoint, externalApiKey]);
 
   useEffect(() => {
-    writeStorageItem(
-      typeof window !== "undefined" ? window.localStorage : undefined,
-      TRANSLATOR_ENABLED_STORAGE_KEY,
-      externalEnabled ? "true" : ""
-    );
+    writeStorageItem(TRANSLATOR_ENABLED_STORAGE_KEY, externalEnabled ? "true" : "");
   }, [externalEnabled]);
 
   useEffect(() => {
-    writeStorageItem(
-      typeof window !== "undefined" ? window.localStorage : undefined,
-      TRANSLATOR_ENDPOINT_STORAGE_KEY,
-      externalEndpoint
-    );
+    writeStorageItem(TRANSLATOR_ENDPOINT_STORAGE_KEY, externalEndpoint);
   }, [externalEndpoint]);
 
   useEffect(() => {
-    writeStorageItem(
-      typeof window !== "undefined" ? window.sessionStorage : undefined,
-      TRANSLATOR_API_KEY_SESSION_KEY,
-      externalApiKey
-    );
+    writeStorageItem(TRANSLATOR_API_KEY_SESSION_KEY, externalApiKey, true);
   }, [externalApiKey]);
 
   const activeProvider: TranslationProvider = useMemo(() => {
@@ -559,7 +553,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    return ocrClient.subscribeCache(() => {});
+    writeStorageItem(MODEL_TIER_STORAGE_KEY, modelTier);
+  }, [modelTier]);
+
+  useEffect(() => {
+    return ocrClient.subscribeTierCache(() => {});
   }, []);
 
   const storeRawCanvas = useCallback((docId: string, pageNum: number, entry: PreparedCanvasEntry) => {
@@ -880,6 +878,7 @@ export default function App() {
         }));
 
         const stamps = suppressStampsRef.current;
+        const activeModelTier = modelTierRef.current;
         const docParsersPromise = import("./lib/docParsers");
         const translatorPromise = import("./lib/translator");
         let finishedPage: PageCache | null = null;
@@ -1046,6 +1045,7 @@ export default function App() {
                       blurBoost: boost,
                       suppressRedMarks: notebook,
                       suppressStamps: stamps,
+                      modelTier: activeModelTier,
                       snappedCount: parsed.snappedCount,
                       avgConfidence: parsed.avgConfidence,
                       elapsedMs: totalMs,
@@ -1077,6 +1077,7 @@ export default function App() {
               suppressStamps: stamps,
               deskew: shouldDeskew,
               blurBoost: boost,
+              modelTier: activeModelTier,
               // A card cut out of its page is already upright and holds no tables.
               ...(source.parts?.[clampedPage - 1]?.box ? { autoOrient: false, tables: false } : {}),
             }
@@ -2339,6 +2340,7 @@ export default function App() {
             docName: docName(doc),
             pageNumber,
             docType: pg.docType,
+            modelTier: pg.modelTier ?? modelTier,
             blurBoost: pg.blurBoost,
             suppressRedMarks: pg.suppressRedMarks,
             suppressStamps: pg.suppressStamps,
@@ -2383,6 +2385,7 @@ export default function App() {
         }
       }
       const bundle = await buildActiveLearningBundle(pageInputs, undefined, {
+        modelTier,
         consentStatus: selection.consentStatus,
         licenseStatus: selection.licenseStatus,
       });
@@ -2773,6 +2776,8 @@ export default function App() {
       <Suspense fallback={null}>
         {showSettings && (
           <SettingsDialog
+            modelTier={modelTier}
+            onModelTierChange={setModelTier}
             externalEnabled={externalEnabled}
             onExternalEnabledChange={setExternalEnabled}
             endpoint={externalEndpoint}

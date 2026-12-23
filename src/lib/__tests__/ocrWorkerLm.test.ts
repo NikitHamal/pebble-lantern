@@ -615,7 +615,7 @@ describe("ocr.worker optional SHA-256 LM loading and confidence-gated beam searc
     expect(attempts).toBe(3);
   });
 
-  it("preloads ne-char5.lm in parallel with getModel and getDetector during page preparation when useLm !== false and skips it when useLm === false", async () => {
+  it("preloads ne-char5.lm after getModel finishes on cold start when useLm !== false and skips it when useLm === false", async () => {
     const makeDetSession = () => ({
       inputNames: ["x"],
       outputNames: ["prob"],
@@ -631,12 +631,8 @@ describe("ocr.worker optional SHA-256 LM loading and confidence-gated beam searc
       }),
     });
 
-    // Case 1: useLm omitted (default) -> ne-char5.lm fetch starts in parallel before model/det resolve
+    // Case 1: useLm omitted (default) -> ne-char5.lm preload starts after getModel finishes
     const events: string[] = [];
-    let releaseModel!: () => void;
-    const modelGate = new Promise<void>((r) => {
-      releaseModel = r;
-    });
     const { cachesApi: caches1 } = makeFakeCaches();
     vi.stubGlobal("caches", caches1);
     vi.stubGlobal(
@@ -644,7 +640,6 @@ describe("ocr.worker optional SHA-256 LM loading and confidence-gated beam searc
       vi.fn(async (url: string) => {
         if (url.endsWith("glyph-core.int8.onnx")) {
           events.push("model:fetch-start");
-          await modelGate;
           return new Response(MODEL_BYTES);
         }
         if (url.endsWith("det.onnx")) {
@@ -653,7 +648,6 @@ describe("ocr.worker optional SHA-256 LM loading and confidence-gated beam searc
         }
         if (url.endsWith("ne-char5.lm")) {
           events.push("lm:fetch-start");
-          releaseModel();
           return new Response(LM_GZIP_BYTES);
         }
         if (url.endsWith("charset.json")) return new Response(CHARSET_BYTES);
@@ -677,6 +671,7 @@ describe("ocr.worker optional SHA-256 LM loading and confidence-gated beam searc
     expect(events).toContain("model:fetch-start");
     expect(events).toContain("det:fetch-start");
     expect(events).toContain("lm:fetch-start");
+    expect(events.indexOf("lm:fetch-start")).toBeGreaterThan(events.indexOf("model:fetch-start"));
     const done1 = posted1.find((m) => m.type === "done") as { lines?: Array<{ text: string }> } | undefined;
     expect(done1?.lines?.[0]?.text).toBe("नेपाल");
 

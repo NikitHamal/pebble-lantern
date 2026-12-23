@@ -29,10 +29,33 @@ describe("models.lock.json and setup-assets.mjs guardrails", () => {
     }
 
     const glyphCore = byName.get("glyph-core.int8.onnx") as {
+      bytes: number;
+      sha256: string;
+      optional?: boolean;
       graphSignature?: { requiredInputs: string[]; minFp32ConvOps: number };
     };
+    expect(glyphCore.bytes).toBe(6_437_634);
+    expect(glyphCore.sha256).toBe("4d0b1e8254117014b688d7f7d37089146d6cbc6fc7696e0dc1fde301c31cfec1");
+    expect(glyphCore.optional).not.toBe(true);
     expect(glyphCore.graphSignature?.requiredInputs).toEqual(["image", "widths"]);
     expect(glyphCore.graphSignature?.minFp32ConvOps).toBeGreaterThanOrEqual(1);
+
+    const glyphPlus = byName.get("glyph-plus.int8.onnx") as
+      | {
+          url: string;
+          bytes: number;
+          sha256: string;
+          optional?: boolean;
+          graphSignature?: { requiredInputs: string[]; minFp32ConvOps: number };
+        }
+      | undefined;
+    expect(glyphPlus, "Missing glyph-plus.int8.onnx in models.lock.json").toBeDefined();
+    expect(glyphPlus!.url).toMatch(/^https:\/\/github\.com\/.+\/releases\/download\/.+/);
+    expect(glyphPlus!.bytes).toBe(30_547_431);
+    expect(glyphPlus!.sha256).toBe("2c33d25006d3379b96dd6bee8cadd329d2bcdd35cd3ed6869bfca3da5503d839");
+    expect(glyphPlus!.optional).toBe(true);
+    expect(glyphPlus!.graphSignature?.requiredInputs).toEqual(["image", "widths"]);
+    expect(glyphPlus!.graphSignature?.minFp32ConvOps).toBeGreaterThanOrEqual(1);
 
     const det = byName.get("det.onnx") as {
       graphSignature?: { requiredInputs: string[]; minFp32ConvOps: number };
@@ -47,6 +70,8 @@ describe("models.lock.json and setup-assets.mjs guardrails", () => {
     expect(script).toContain("buffer?.length === asset.bytes");
     expect(script).toContain("--verify");
     expect(script).toContain("assertOnnxGraphSignature");
+    expect(script).toContain("DEFAULT_GLYPH_CORE_SIGNATURE");
+    expect(script).toContain("DEFAULT_GLYPH_PLUS_SIGNATURE");
     expect(script).toContain("DEFAULT_DET_SIGNATURE");
   });
 });
