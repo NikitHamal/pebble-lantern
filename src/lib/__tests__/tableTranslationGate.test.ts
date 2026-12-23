@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { formatTranslatedPageText } from "../export";
 import { toMarkdownTable, updateTableCell, type TableCellResult, type TableResult } from "../table";
 import {
   buildTableHeaderMap,
@@ -93,18 +94,30 @@ afterEach(() => {
 });
 
 describe("table translation visibility and scan gating predicates", () => {
-  it("skips table translation on the text tab and enables it on table-bearing tabs", () => {
-    expect(needsTableTranslationOutput("text")).toBe(false);
+  it("skips table translation on the raw text tab and enables it on translated text and table-bearing tabs", () => {
+    expect(needsTableTranslationOutput("text", "raw")).toBe(false);
+    expect(needsTableTranslationOutput("text", "translated")).toBe(true);
+    expect(needsTableTranslationOutput("text")).toBe(true);
+    expect(needsTableTranslationOutput("fields", "raw")).toBe(true);
     expect(needsTableTranslationOutput("fields")).toBe(true);
+    expect(needsTableTranslationOutput("tables", "raw")).toBe(true);
     expect(needsTableTranslationOutput("tables")).toBe(true);
+    expect(needsTableTranslationOutput("markdown", "raw")).toBe(true);
     expect(needsTableTranslationOutput("markdown")).toBe(true);
+    expect(needsTableTranslationOutput("json", "raw")).toBe(true);
     expect(needsTableTranslationOutput("json")).toBe(true);
+    expect(needsTableTranslationOutput("certificate", "raw")).toBe(true);
     expect(needsTableTranslationOutput("certificate")).toBe(true);
   });
 
-  it("blocks table translation while scanning or when there are no tables", () => {
+  it("blocks table translation while scanning, on raw text mode, or when there are no tables", () => {
     expect(shouldRunTableTranslation({ tab: "tables", isScanning: true, tableCount: 1 })).toBe(false);
-    expect(shouldRunTableTranslation({ tab: "text", isScanning: false, tableCount: 2 })).toBe(false);
+    expect(
+      shouldRunTableTranslation({ tab: "text", textViewMode: "raw", isScanning: false, tableCount: 2 })
+    ).toBe(false);
+    expect(
+      shouldRunTableTranslation({ tab: "text", textViewMode: "translated", isScanning: false, tableCount: 2 })
+    ).toBe(true);
     expect(shouldRunTableTranslation({ tab: "tables", isScanning: false, tableCount: 0 })).toBe(false);
     expect(shouldRunTableTranslation({ tab: "tables", isScanning: false, tableCount: 1 })).toBe(true);
   });
@@ -394,12 +407,13 @@ describe("createTableTranslationController", () => {
     await vi.advanceTimersByTimeAsync(TRANSLATION_DEBOUNCE_MS * 2);
     expect(translateSpy).toHaveBeenCalledTimes(0);
 
-    // 2. Blocked on tab === "text"
+    // 2. Blocked on tab === "text" in raw mode
     controller.sync({
       pageKey: "doc-1:1",
       tables: [edit1],
       tablesKey: key1,
       tab: "text" as OutputTab,
+      textViewMode: "raw",
       isScanning: false,
       district: "Kathmandu",
       entities: [],
@@ -464,6 +478,52 @@ describe("createTableTranslationController", () => {
     );
 
     controller.dispose();
+  });
+
+  it("translates tables on tab === 'text' in translated mode so formatTranslatedPageText emits English cells", async () => {
+    const rawTable = makeLargeBilingualTable(2, 5);
+    const key = computeTablesTranslationFingerprint({
+      docId: "doc-text",
+      pageNum: 1,
+      tables: [rawTable],
+      providerKey: OFFLINE_PROVIDER_ID,
+      district: "Lalitpur",
+      entitySignature: "",
+    });
+
+    let mergedTables: TableResult[] = [rawTable];
+    const done = new Promise<void>((resolve) => {
+      const controller = createTableTranslationController({
+        debounceMs: 0,
+        translateTables,
+        onResult: (res, meta) => {
+          mergedTables = mergeTranslatedTables([rawTable], res.tables, meta.provenanceContext).tables;
+          controller.dispose();
+          resolve();
+        },
+      });
+
+      controller.sync({
+        pageKey: "doc-text:1",
+        tables: [rawTable],
+        tablesKey: key,
+        tab: "text",
+        textViewMode: "translated",
+        isScanning: false,
+        district: "Lalitpur",
+        entities: [],
+        entitySignature: "",
+        provider: defaultOfflineTranslator,
+        providerKey: OFFLINE_PROVIDER_ID,
+      });
+    });
+
+    await done;
+
+    const output = formatTranslatedPageText("Land ownership summary.", mergedTables);
+    expect(output).toContain("Land ownership summary.");
+    expect(output).toContain("Government of Nepal");
+    expect(output).not.toContain("नेपाल सरकार");
   });
 });
 

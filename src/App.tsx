@@ -26,6 +26,7 @@ import {
   extractCanonicalProseText,
   isValidHttpUrl,
   mergeTranslatedTables,
+  needsTableTranslationOutput,
   type OutputTab,
   type TableTranslationController,
   type TextViewMode,
@@ -1897,6 +1898,7 @@ export default function App() {
       tablesKey: activePageCache ? tablesTranslationKey : "",
       cachedFingerprint: activePageCache?.tablesTranslationFingerprint ?? null,
       tab,
+      textViewMode,
       isScanning,
       district: activeDistrictContext,
       entities: lockedEntitiesRef.current,
@@ -1910,6 +1912,7 @@ export default function App() {
     activeTables,
     tablesTranslationKey,
     tab,
+    textViewMode,
     isScanning,
     activeDistrictContext,
     entitySignature,
@@ -2163,13 +2166,35 @@ export default function App() {
     }
   };
 
+  const needsRawPrep = Boolean(
+    activeDoc &&
+      (effectiveScope === "all"
+        ? needsAllPagesExportPrep(activeDoc, activeProviderKey)
+        : activePageCache &&
+          activePageCache.tables.length > 0 &&
+          activePageCache.tablesTranslationFingerprint !== tablesTranslationKey &&
+          needsTableTranslationOutput(tab, textViewMode))
+  );
+
+  const prepRawDoc = async (doc: PacketDoc): Promise<PacketDoc | null> => {
+    if (effectiveScope === "all") return ensureAllPagesReadyForExport(doc.id);
+    if (!activePageCache) return doc;
+    const page = await translateAndCachePageTables(
+      doc.id,
+      doc.currentPage,
+      activePageCache,
+      activeProvider,
+      activeProviderKey
+    );
+    return { ...doc, pages: { ...doc.pages, [doc.currentPage]: page } };
+  };
+
   const copyRaw = async () => {
     let content = activeRawContent;
-    if (effectiveScope === "all" && activeDoc && needsAllPagesExportPrep(activeDoc, activeProviderKey)) {
-      const readyDoc = await ensureAllPagesReadyForExport(activeDoc.id);
+    if (activeDoc && needsRawPrep) {
+      const readyDoc = await prepRawDoc(activeDoc);
       if (!readyDoc) return;
-      const mod = exportMod ?? (await import("./lib/export"));
-      content = computeRawOutput(tab, readyDoc, "all", mod);
+      content = computeRawOutput(tab, readyDoc, effectiveScope, exportMod ?? (await import("./lib/export")));
     }
     await writeClipboard(content);
   };
@@ -2178,11 +2203,11 @@ export default function App() {
     let targetDoc = activeDoc;
     let content = activeRawContent;
     const mod = exportMod ?? (await import("./lib/export"));
-    if (effectiveScope === "all" && activeDoc && needsAllPagesExportPrep(activeDoc, activeProviderKey)) {
-      const readyDoc = await ensureAllPagesReadyForExport(activeDoc.id);
+    if (activeDoc && needsRawPrep) {
+      const readyDoc = await prepRawDoc(activeDoc);
       if (!readyDoc) return;
       targetDoc = readyDoc;
-      content = computeRawOutput(tab, readyDoc, "all", mod);
+      content = computeRawOutput(tab, readyDoc, effectiveScope, mod);
     }
     const ext = tab === "text" ? "txt" : tab === "markdown" ? "md" : "json";
     const mime = tab === "json" ? "application/json" : "text/plain";
