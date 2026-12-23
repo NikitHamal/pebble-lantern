@@ -1339,7 +1339,7 @@ export function finalizeDocumentOrder(
   const orderedBlocks = hasTables ? orderRegions(docBlocks) : orderedRawLines;
   const plainText = orderedBlocks.map((b) => b.text).join("\n\n");
   const proseBlocks = hasTables
-    ? orderRegions(docBlocks).filter((b) => b.kind !== "table")
+    ? orderRegions(docBlocks.filter((b) => b.kind !== "table"))
     : orderedRawLines.filter((l) => !l.isTableCell);
   const proseText = proseBlocks.map((b) => b.text).join("\n\n");
   return { orderedLines, plainText, proseText };

@@ -661,6 +661,65 @@ describe("finalizeDocumentOrder under worker deskew", () => {
     expect(plainText).toBe(["Left 1", "Left 2", "Left 3", "Right Heading", "| Cell A |"].join("\n\n"));
     expect(orderedLines[0].box).toEqual(unrotateBox(left1.box, width, height, appliedDeskew));
   });
+
+  it("preserves top-to-bottom prose order beside a standalone tall table in plainText and proseText", async () => {
+    const { finalizeDocumentOrder } = await import("../ocr.worker");
+    const mkLine = (text: string, box: [number, number, number, number], isTableCell = false) => ({
+      box,
+      recognitionBox: box,
+      text,
+      confidence: 0.95,
+      ms: 5,
+      isTableCell,
+    });
+
+    // Five stacked officer lines with X jitter beside a standalone 150px thumbprint table
+    const l1 = mkLine("Officer Line 1", [20, 50, 180, 20]);
+    const l2 = mkLine("Officer Line 2", [30, 80, 180, 20]);
+    const l3 = mkLine("Officer Line 3", [24, 110, 180, 20]);
+    const l4 = mkLine("Officer Line 4", [26, 140, 180, 20]);
+    const l5 = mkLine("Officer Line 5", [16, 170, 180, 20]);
+    const tableCell = mkLine("Thumbprint", [300, 110, 100, 20], true);
+    const wideTableBox: [number, number, number, number] = [280, 50, 180, 150];
+    const narrowTableBox: [number, number, number, number] = [230, 50, 180, 150];
+
+    const rawLines = [l5, tableCell, l2, l4, l1, l3];
+    const wideDocBlocks = [
+      { box: wideTableBox, text: "| Thumbprint |", kind: "table" as const },
+      { box: l5.box, text: l5.text, kind: "prose" as const },
+      { box: l2.box, text: l2.text, kind: "prose" as const },
+      { box: l4.box, text: l4.text, kind: "prose" as const },
+      { box: l1.box, text: l1.text, kind: "prose" as const },
+      { box: l3.box, text: l3.text, kind: "prose" as const },
+    ];
+
+    const wideResult = finalizeDocumentOrder(rawLines, wideDocBlocks, true, (line) => line);
+    const expectedProse = [
+      "Officer Line 1",
+      "Officer Line 2",
+      "Officer Line 3",
+      "Officer Line 4",
+      "Officer Line 5",
+    ];
+    expect(wideResult.proseText).toBe(expectedProse.join("\n\n"));
+    expect(wideResult.plainText).toBe([...expectedProse, "| Thumbprint |"].join("\n\n"));
+
+    // Narrow gutter fallback: proseText filters out tables before ordering, and plainText keeps prose unscrambled
+    const narrowDocBlocks = [
+      { box: narrowTableBox, text: "| Thumbprint |", kind: "table" as const },
+      { box: l5.box, text: l5.text, kind: "prose" as const },
+      { box: l2.box, text: l2.text, kind: "prose" as const },
+      { box: l4.box, text: l4.text, kind: "prose" as const },
+      { box: l1.box, text: l1.text, kind: "prose" as const },
+      { box: l3.box, text: l3.text, kind: "prose" as const },
+    ];
+
+    const narrowResult = finalizeDocumentOrder(rawLines, narrowDocBlocks, true, (line) => line);
+    expect(narrowResult.proseText).toBe(expectedProse.join("\n\n"));
+    expect(
+      narrowResult.plainText.split("\n\n").filter((block) => block !== "| Thumbprint |")
+    ).toEqual(expectedProse);
+  });
 });
 
 describe("DBNet grayscale input (grayToDbTensor, detectBoxes, and cleanGray worker feed)", () => {

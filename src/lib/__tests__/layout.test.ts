@@ -610,4 +610,63 @@ describe("orderRegions (recursive XY-cut layout)", () => {
     expect(plainText).toBe(expected.join("\n\n"));
     expect(proseText).toBe(expected.join("\n\n"));
   });
+
+  it("isolates a standalone tall table on the right of stacked prose lines with X jitter", () => {
+    // 5 stacked officer lines (h=20) with X jitter beside a standalone 150px thumbprint table
+    const items: Block[] = [
+      mk("L3", 24, 110, 180, 20),
+      mk("TABLE", 280, 50, 180, 150),
+      mk("L5", 16, 170, 180, 20),
+      mk("L1", 20, 50, 180, 20),
+      mk("L4", 26, 140, 180, 20),
+      mk("L2", 30, 80, 180, 20),
+    ];
+
+    const ordered = orderRegions(items);
+    expect(ordered.map((b) => b.id)).toEqual(["L1", "L2", "L3", "L4", "L5", "TABLE"]);
+    expect(readingOrder(items.map((b) => b.box))).toEqual(ordered.map((b) => b.box));
+  });
+
+  it("isolates a standalone tall table on the left of stacked prose lines with X jitter", () => {
+    const items: Block[] = [
+      mk("L4", 292, 140, 180, 20),
+      mk("L2", 296, 80, 180, 20),
+      mk("TABLE", 20, 50, 180, 150),
+      mk("L5", 278, 170, 180, 20),
+      mk("L1", 284, 50, 180, 20),
+      mk("L3", 288, 110, 180, 20),
+    ];
+
+    const ordered = orderRegions(items);
+    expect(ordered.map((b) => b.id)).toEqual(["TABLE", "L1", "L2", "L3", "L4", "L5"]);
+    expect(readingOrder(items.map((b) => b.box))).toEqual(ordered.map((b) => b.box));
+  });
+
+  it("keeps stacked prose lines in top-to-bottom order on narrow-gutter leaf fallback beside a tall table", () => {
+    // Gutter = 230 - 210 = 20px < 2 * lineHeight (40px), so XY-cut falls through to sortLeafRegions
+    const items: Block[] = [
+      mk("L5", 14, 170, 180, 20),
+      mk("TABLE", 230, 50, 180, 150),
+      mk("L2", 30, 80, 180, 20),
+      mk("L4", 26, 140, 180, 20),
+      mk("L1", 20, 50, 180, 20),
+      mk("L3", 22, 110, 180, 20),
+    ];
+
+    const orderedIds = orderRegions(items).map((b) => b.id);
+    const proseOrder = orderedIds.filter((id) => id !== "TABLE");
+    expect(proseOrder).toEqual(["L1", "L2", "L3", "L4", "L5"]);
+    expect(orderedIds).toHaveLength(6);
+  });
+
+  it("keeps a single taller handwritten value paired with its printed label when it only overlaps one row", () => {
+    // Handwritten value (h=36, y=51..87) is >= 2 * label height (18), but overlaps only lbl-1 (y=60..78)
+    const items: Block[] = [
+      mk("lbl-2", 20, 110, 90, 18),
+      mk("val-1", 190, 51, 200, 36),
+      mk("lbl-1", 20, 60, 80, 18),
+    ];
+
+    expect(orderRegions(items).map((b) => b.id)).toEqual(["lbl-1", "val-1", "lbl-2"]);
+  });
 });
