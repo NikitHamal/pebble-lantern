@@ -588,4 +588,13 @@ describe("isLikelyBsDate calendar disambiguation", () => {
     expect(isLikelyBsDate("2024-05-15", "मिति (वि.सं./ई.सं.)")).toBe(false);
     expect(isLikelyBsDate("2058-04-15 A.D.", "Date (B.S./A.D.)")).toBe(false);
   });
+
+  it("mends a surname only when one known surname is clearly meant", () => {
+    expect(snapPersonName("रोहित शरेष्ठ").nepali).toBe("रोहित श्रेष्ठ");
+    expect(snapPersonName("गीता तिमिल्सेना").english).toBe("Gita Timilsina");
+    // Two letters away from another surname, but a name of its own
+    for (const name of ["हरि लम्साल", "राम सरकार"]) {
+      expect(snapPersonName(name)).toMatchObject({ nepali: name, snapped: false });
+    }
+  });
 });

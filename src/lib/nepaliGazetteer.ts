@@ -128,6 +128,8 @@ function normDevaKey(s: string): string {
     .toLowerCase();
 }
 
+const withoutJoiners = (s: string) => s.replace(/्/g, "");
+
 function normEnKey(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
@@ -155,7 +157,7 @@ const FORMER_DISTRICT: Record<string, string> = {
 };
 
 /** Without joiners, so a reph or half letter lost in a poor scan counts as one wrong letter, not two. */
-const formerVdcKey = (name: string) => normDevaKey(name).replace(/्/g, "");
+const formerVdcKey = (name: string) => withoutJoiners(normDevaKey(name));
 
 const formerVdcCache = new Map<string, FormerVdc[]>();
 
@@ -412,6 +414,32 @@ export const NEPAL_CASTES: Record<string, string> = {
   "कुशवाहा": "Kushwaha",
   "तेली": "Teli",
   "कलवार": "Kalwar",
+  "लम्साल": "Lamsal",
+  "जयसवाल": "Jaiswal",
+  "अवाल": "Awal",
+  "कटुवाल": "Katuwal",
+  "चौलागाई": "Chaulagain",
+  "सिलवाल": "Silwal",
+  "फुयाल": "Phuyal",
+  "प्याकुरेल": "Pyakurel",
+  "मैनाली": "Mainali",
+  "बस्याल": "Basyal",
+  "रसाइली": "Rasaili",
+  "कडेल": "Kadel",
+  "भुजेल": "Bhujel",
+  "कट्टेल": "Kattel",
+  "लामिछाने": "Lamichhane",
+  "पराजुली": "Parajuli",
+  "वस्ती": "Wasti",
+  "ओली": "Oli",
+  "सेढाई": "Sedhai",
+  "गजुरेल": "Gajurel",
+  "दुलाल": "Dulal",
+  "पुडासैनी": "Pudasaini",
+  "लुइँटेल": "Luintel",
+  "मरासिनी": "Marasini",
+  "भुसाल": "Bhusal",
+  "पन्थी": "Panthi",
 };
 
 const COMMON_FIRST_NAMES: Record<string, string> = {
@@ -1016,17 +1044,11 @@ export function snapMunicipality(raw: string, districtHint?: string): SnapResult
   };
 
   if (districtEn) {
-    const distPool = palikasByDistrict.get(districtEn.toLowerCase());
-    if (distPool && distPool.length > 0) {
-      const localRes = searchPool(distPool);
-      if (localRes.entry && localRes.dist <= threshold) {
-        return formatEntry(localRes.entry, true);
-      }
+    const localRes = searchPool(palikasByDistrict.get(districtEn.toLowerCase()) ?? []);
+    if (localRes.entry && localRes.dist <= threshold) {
+      return formatEntry(localRes.entry, true);
     }
-  }
-
-  // The nearest name in some other district is not what a paper from this one says.
-  if (districtEn) {
+    // The nearest name in some other district is not what a paper from this one says.
     return {
       original: raw,
       nepali: base + fallbackSuffixNe,
@@ -1098,21 +1120,26 @@ export function snapPersonName(raw: string): SnapResult {
       return;
     }
     if (isLast && part.length >= 3) {
-      const partNorm = normalizeDeva(part);
-      const threshold = part.length <= 4 ? 1 : 2;
+      // Joiners are left out: a half letter lost in a poor scan is one mistake. A wrong surname is worse than
+      // a misspelt one, so two different surnames that are equally close leave the reading as it is.
+      const partKey = withoutJoiners(normalizeDeva(part));
+      const threshold = partKey.length < 7 ? 1 : 2;
       let bestNe = "";
       let bestEn = "";
       let bestD = threshold + 1;
+      let tied = false;
       for (const c of getIndexedCastes()) {
-        const d = devaDistance(partNorm, c.norm, bestD - 1);
+        const d = devaDistance(partKey, withoutJoiners(c.norm), Math.min(bestD, threshold));
         if (d < bestD) {
           bestD = d;
           bestNe = c.ne;
           bestEn = c.en;
-          if (bestD === 0) break;
+          tied = false;
+        } else if (d === bestD && c.en !== bestEn) {
+          tied = true;
         }
       }
-      if (bestNe && bestD <= threshold) {
+      if (bestNe && bestD <= threshold && !tied) {
         snapped = true;
         neOut.push(bestNe);
         enOut.push(bestEn);
