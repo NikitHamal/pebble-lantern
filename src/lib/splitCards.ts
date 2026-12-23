@@ -3,6 +3,7 @@
 import { chain, mapBoxToPage, turnOf, type Affine } from "./affine";
 import { ACT, BACK_MARKS, ENGLISH_NUMBER, FRONT_MARKS, marksIn, sideOf, TITLE, type Side } from "./cardSides";
 import type { Box } from "./detect";
+import type { DocType } from "./docMeta";
 import type { LineResult } from "./ocrClient";
 import type { DocPart } from "./pageRender";
 import type { PageRotation } from "./pageRotation";
@@ -261,6 +262,15 @@ interface ReadDoc<P> {
   name: string;
   pages: Record<number, P>;
   rotations: Record<number, PageRotation>;
+}
+
+/** True when an unsplit document has at least one scanned citizenship page and has not been evaluated yet. */
+export function shouldAttemptPersonSplit(
+  doc: { parts?: readonly unknown[]; pages: Record<number, { docType: DocType }> },
+  alreadyEvaluated: boolean
+): boolean {
+  if (doc.parts || alreadyEvaluated) return false;
+  return Object.values(doc.pages).some((pg) => pg.docType === "citizenship");
 }
 
 /** The documents to put in place of one whose pages have all been read, or null to leave it as it is.

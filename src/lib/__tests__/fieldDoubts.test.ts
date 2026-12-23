@@ -102,4 +102,48 @@ describe("findDoubts", () => {
     ];
     expect(findDoubts(pages[0].fields, pages, true).size).toBe(0);
   });
+
+  it("never compares citizenship fields against tax or land pages in a mixed PDF", () => {
+    const citPage = page(
+      1,
+      [
+        field("district", "Kaski", { sourceConfidence: 0.7 }),
+        field("municipality", "Pokhara", { sourceConfidence: 0.7 }),
+      ],
+      "citizenship"
+    );
+    const taxPage = page(
+      2,
+      [
+        field("district", "Kathmandu", { sourceConfidence: 0.95 }),
+        field("municipality", "Lalitpur", { sourceConfidence: 0.95 }),
+        field("panNo", ""),
+      ],
+      "tax_clearance"
+    );
+    const mixed = [citPage, taxPage];
+
+    // Citizenship page should not conflict with tax clearance district/municipality.
+    expect(findDoubts(citPage.fields, mixed, true).size).toBe(0);
+    expect(findDoubts(mergePageFields([citPage]), mixed, true).size).toBe(0);
+
+    // Tax clearance page should not conflict with citizenship or flag blank fields as unread.
+    expect(findDoubts(taxPage.fields, mixed, true).size).toBe(0);
+  });
+
+  it("still detects cross-page conflicts within a two-page citizenship section of a mixed PDF", () => {
+    const citFront = page(1, [field("district", "Kaski", { sourceConfidence: 0.8 })], "citizenship");
+    const citBack = page(2, [field("district", "Jhapa", { sourceConfidence: 0.95 })], "citizenship");
+    const taxPage = page(3, [field("district", "Kathmandu", { sourceConfidence: 0.99 })], "tax_clearance");
+    const mixed = [citFront, citBack, taxPage];
+
+    const citMerged = mergePageFields([citFront, citBack]);
+    const doubts = findDoubts(citMerged, mixed, true);
+    expect(doubts.get("district")).toEqual({
+      kind: "conflict",
+      others: [{ page: 1, english: "Kaski" }],
+    });
+    // Kathmandu from page 3 must not appear in citizenship conflict alternatives.
+    expect(doubts.get("district")?.others.some((o) => o.page === 3)).toBe(false);
+  });
 });

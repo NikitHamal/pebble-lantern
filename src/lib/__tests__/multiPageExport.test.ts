@@ -1,4 +1,11 @@
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import {
+  CertificatePreview,
+  buildCertificatePlainText,
+  buildMultiPageCertificateDocHtml,
+} from "../../components/CertificatePreview";
 import type { ExtractedField } from "../docParsers";
 import {
   buildExportFilename,
@@ -11,7 +18,12 @@ import {
   formatTranslatedPageText,
   type ExportPageData,
 } from "../export";
-import { mergePageFields, resolveDocumentType, type CertificatePageInput } from "../fieldMerge";
+import {
+  mergePageFields,
+  partitionCertificateSections,
+  resolveDocumentType,
+  type CertificatePageInput,
+} from "../fieldMerge";
 import type { LineResult, TableResult } from "../ocrClient";
 
 function makeField(
@@ -536,5 +548,204 @@ describe("cross-page field merging", () => {
     ];
     expect(resolveDocumentType(pages, "tax_clearance")).toBe("citizenship");
     expect(resolveDocumentType([{ page: 1, docType: "lalpurja", fields: [] }], "lalpurja")).toBe("lalpurja");
+  });
+});
+
+describe("mixed-type PDF typed sections", () => {
+  it("partitions contiguous citizenship pages together and isolates non-citizenship pages", () => {
+    const pages: CertificatePageInput[] = [
+      {
+        page: 1,
+        docType: "citizenship",
+        fields: [
+          makeField({ key: "fullName", label: "Full Name", nepali: "सीता थापा", english: "Sita Thapa", sourceConfidence: 0.8 }),
+          makeField({ key: "dateOfBirth", label: "Date of Birth", english: "2055-04-12 B.S.", sourceConfidence: 0.9 }),
+          makeField({ key: "district", label: "Permanent District", english: "Kaski", sourceConfidence: 0.7, group: "address" }),
+        ],
+      },
+      {
+        page: 2,
+        docType: "citizenship",
+        fields: [
+          makeField({ key: "fullName", label: "Full Name", english: "SITA THAPA", sourceConfidence: 0.95 }),
+          makeField({ key: "dateOfBirth", label: "Date of Birth", english: "1998-07-28 A.D.", sourceConfidence: 0.95 }),
+        ],
+      },
+      {
+        page: 3,
+        docType: "tax_clearance",
+        fields: [
+          makeField({ key: "panNo", label: "PAN Number", english: "123456789", sourceConfidence: 0.95, group: "financial" }),
+          makeField({ key: "taxPaid", label: "Income Tax Paid (NPR)", english: "50,000", sourceConfidence: 0.95, group: "financial" }),
+          makeField({ key: "district", label: "District", english: "Kathmandu", sourceConfidence: 0.95, group: "address" }),
+        ],
+      },
+    ];
+
+    const sections = partitionCertificateSections(pages);
+    expect(sections).toHaveLength(2);
+    expect(sections[0].docType).toBe("citizenship");
+    expect(sections[0].pages.map((p) => p.page)).toEqual([1, 2]);
+    expect(sections[0].fields.find((f) => f.key === "dateOfBirth")?.english).toBe(
+      "2055-04-12 B.S. (1998-07-28 A.D.)"
+    );
+    expect(sections[0].fields.find((f) => f.key === "district")?.english).toBe("Kaski");
+
+    expect(sections[1].docType).toBe("tax_clearance");
+    expect(sections[1].pages.map((p) => p.page)).toEqual([3]);
+    expect(sections[1].fields.find((f) => f.key === "panNo")?.english).toBe("123456789");
+    expect(sections[1].fields.find((f) => f.key === "taxPaid")?.english).toBe("50,000");
+    expect(sections[1].fields.find((f) => f.key === "district")?.english).toBe("Kathmandu");
+  });
+
+  it("preserves both citizenship and tax clearance fields without shared-key overwrites across preview, Word HTML, and plain text", () => {
+    const taxTable: TableResult = {
+      box: [0, 0, 200, 80],
+      rows: 2,
+      cols: 2,
+      grid: [
+        ["Fiscal Year", "Tax Paid"],
+        ["2080/81", "50,000"],
+      ],
+      cells: [
+        { row: 0, col: 0, rowSpan: 1, colSpan: 1, text: "Fiscal Year", english: "Fiscal Year" },
+        { row: 0, col: 1, rowSpan: 1, colSpan: 1, text: "Tax Paid", english: "Tax Paid" },
+        { row: 1, col: 0, rowSpan: 1, colSpan: 1, text: "2080/81", english: "2080/81" },
+        { row: 1, col: 1, rowSpan: 1, colSpan: 1, text: "50,000", english: "50,000" },
+      ],
+      markdown: "| Fiscal Year | Tax Paid |\n| --- | --- |\n| 2080/81 | 50,000 |",
+    };
+
+    const pages: CertificatePageInput[] = [
+      {
+        page: 1,
+        docType: "citizenship",
+        fields: [
+          makeField({ key: "fullName", label: "Full Name", english: "Ram Gurung", sourceConfidence: 0.7 }),
+          makeField({ key: "district", label: "Permanent District", english: "Kaski", sourceConfidence: 0.7, group: "address" }),
+          makeField({ key: "municipality", label: "Permanent Municipality / VDC", english: "Pokhara", sourceConfidence: 0.7, group: "address" }),
+        ],
+      },
+      {
+        page: 2,
+        docType: "tax_clearance",
+        fields: [
+          makeField({ key: "applicantName", label: "Applicant / Entity Name", english: "Ram Gurung Pvt. Ltd.", sourceConfidence: 0.95 }),
+          makeField({ key: "panNo", label: "PAN Number", english: "123456789", sourceConfidence: 0.95, group: "financial" }),
+          makeField({ key: "taxPaid", label: "Income Tax Paid (NPR)", english: "50,000", sourceConfidence: 0.95, group: "financial" }),
+          makeField({ key: "district", label: "District", english: "Kathmandu", sourceConfidence: 0.95, group: "address" }),
+          makeField({ key: "municipality", label: "Issuing Office", english: "Lalitpur", sourceConfidence: 0.95, group: "address" }),
+        ],
+        tables: [taxTable],
+      },
+    ];
+
+    // 1. Word HTML export
+    const html = buildMultiPageCertificateDocHtml(pages, "citizenship", pages[0].fields, "all");
+    const citHtmlIdx = html.indexOf("Nepali Citizenship Certificate");
+    const taxHtmlIdx = html.indexOf("TAX CLEARANCE CERTIFICATE");
+    expect(citHtmlIdx).toBeGreaterThan(-1);
+    expect(taxHtmlIdx).toBeGreaterThan(citHtmlIdx);
+    expect(html).toContain("page-break-before:always");
+    expect(html).toContain("Page 1 of 2");
+    expect(html).toContain("Page 2 of 2");
+    const citHtmlSection = html.slice(citHtmlIdx, taxHtmlIdx);
+    const taxHtmlSection = html.slice(taxHtmlIdx);
+    expect(citHtmlSection).toContain("Kaski");
+    expect(citHtmlSection).toContain("Pokhara");
+    expect(citHtmlSection).not.toContain("Kathmandu");
+    expect(citHtmlSection).not.toContain("Lalitpur");
+    expect(taxHtmlSection).toContain("123456789");
+    expect(taxHtmlSection).toContain("50,000");
+    expect(taxHtmlSection).toContain("Ram Gurung Pvt. Ltd.");
+    expect(taxHtmlSection).toContain("Kathmandu");
+    expect(taxHtmlSection).toContain("Lalitpur");
+    expect(taxHtmlSection).toContain("Tax Assessment Schedule");
+
+    // 2. Plain text export
+    const plain = buildCertificatePlainText("citizenship", pages[0].fields, pages, "all");
+    const citPlainIdx = plain.indexOf("NEPALI CITIZENSHIP CERTIFICATE");
+    const taxPlainIdx = plain.indexOf("TAX CLEARANCE CERTIFICATE");
+    expect(citPlainIdx).toBeGreaterThan(-1);
+    expect(taxPlainIdx).toBeGreaterThan(citPlainIdx);
+    expect(plain).toContain("--- Page 1 of 2 ---");
+    expect(plain).toContain("--- Page 2 of 2 ---");
+    const citPlainSection = plain.slice(citPlainIdx, taxPlainIdx);
+    const taxPlainSection = plain.slice(taxPlainIdx);
+    expect(citPlainSection).toContain("Permanent District: Kaski");
+    expect(citPlainSection).toContain("Permanent Municipality / VDC: Pokhara");
+    expect(citPlainSection).not.toContain("Kathmandu");
+    expect(taxPlainSection).toContain("PAN Number: 123456789");
+    expect(taxPlainSection).toContain("Income Tax Paid (NPR): 50,000");
+    expect(taxPlainSection).toContain("District: Kathmandu");
+    expect(taxPlainSection).toContain("Issuing Office: Lalitpur");
+    expect(taxPlainSection).toContain("2080/81 | 50,000");
+
+    // 3. Document preview (React)
+    const markup = renderToStaticMarkup(
+      React.createElement(CertificatePreview, {
+        docType: "citizenship",
+        fields: pages[0].fields,
+        pages,
+        pageCount: 2,
+        exportScope: "all",
+      })
+    );
+    const citMarkupIdx = markup.indexOf("Nepali Citizenship Certificate");
+    const taxMarkupIdx = markup.indexOf("TAX CLEARANCE CERTIFICATE");
+    expect(citMarkupIdx).toBeGreaterThan(-1);
+    expect(taxMarkupIdx).toBeGreaterThan(citMarkupIdx);
+    expect(markup).toContain("print-page-break");
+    const citMarkupSection = markup.slice(citMarkupIdx, taxMarkupIdx);
+    const taxMarkupSection = markup.slice(taxMarkupIdx);
+    expect(citMarkupSection).toContain("Kaski");
+    expect(citMarkupSection).toContain("Pokhara");
+    expect(citMarkupSection).not.toContain("Kathmandu");
+    expect(taxMarkupSection).toContain("123456789");
+    expect(taxMarkupSection).toContain("50,000");
+    expect(taxMarkupSection).toContain("Kathmandu");
+    expect(taxMarkupSection).toContain("Lalitpur");
+    expect(taxMarkupSection).toContain("Tax Assessment Schedule");
+  });
+
+  it("renders a 2-sided citizenship section plus tax clearance with combined DOB and page range header", () => {
+    const pages: CertificatePageInput[] = [
+      {
+        page: 1,
+        docType: "citizenship",
+        fields: [
+          makeField({ key: "fullName", label: "Full Name", nepali: "आभास बस्नेत", english: "Abhas Basnet", sourceConfidence: 0.8 }),
+          makeField({ key: "dateOfBirth", label: "Date of Birth", english: "2057-10-16 B.S.", sourceConfidence: 0.9 }),
+        ],
+      },
+      {
+        page: 2,
+        docType: "citizenship",
+        fields: [
+          makeField({ key: "fullName", label: "Full Name", english: "ABHAS BASNET", sourceConfidence: 0.96 }),
+          makeField({ key: "dateOfBirth", label: "Date of Birth", english: "2001-01-29 A.D.", sourceConfidence: 0.96 }),
+        ],
+      },
+      {
+        page: 3,
+        docType: "tax_clearance",
+        fields: [
+          makeField({ key: "panNo", label: "PAN Number", english: "609821453", group: "financial" }),
+        ],
+      },
+    ];
+
+    const html = buildMultiPageCertificateDocHtml(pages, "citizenship", pages[0].fields, "all");
+    expect(html).toContain("Pages 1–2 of 3");
+    expect(html).toContain("Page 3 of 3");
+    expect(html).toContain("Year: 2057");
+    expect(html).toContain("Year:</strong> 2001");
+    expect(html).toContain("609821453");
+
+    const plain = buildCertificatePlainText("citizenship", pages[0].fields, pages, "all");
+    expect(plain).toContain("--- Pages 1–2 of 3 ---");
+    expect(plain).toContain("--- Page 3 of 3 ---");
+    expect(plain).toContain("2057-10-16 B.S. (2001-01-29 A.D.)");
+    expect(plain).toContain("PAN Number: 609821453");
   });
 });

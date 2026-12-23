@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { RotateCcw } from "lucide-react";
 import type { ExtractedField } from "../lib/docMeta";
 import { findDoubts } from "../lib/fieldDoubts";
-import type { CertificatePageInput } from "../lib/fieldMerge";
+import { findSectionForPage, type CertificatePageInput } from "../lib/fieldMerge";
 import { Button } from "./ui";
 import type { DistrictEntry } from "../lib/nepalDistricts";
 import type { FieldUpdateEntry, NepaliEditMode } from "../lib/fieldNormalizer";
@@ -63,9 +63,13 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({
   onConfirmField,
 }) => {
   const rootRef = useRef<HTMLDivElement>(null);
+  const sectionPages = useMemo(
+    () => findSectionForPage(pages, page)?.pages ?? pages,
+    [pages, page]
+  );
   const doubts = useMemo(
-    () => findDoubts(fields, pages, pages.length >= pageCount),
-    [fields, pages, pageCount]
+    () => findDoubts(fields, sectionPages, pages.length >= pageCount),
+    [fields, sectionPages, pages.length, pageCount]
   );
   useEffect(() => {
     const key = startKeyRef.current;
