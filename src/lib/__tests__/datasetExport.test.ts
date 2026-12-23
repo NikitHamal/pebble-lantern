@@ -821,7 +821,7 @@ describe("buildActiveLearningBundle", () => {
 
     const bundle = await buildActiveLearningBundle(pageInputs, mockEncoder, {
       consentStatus: "user_consented",
-      licenseStatus: "proprietary-consented",
+      licenseStatus: "LicenseRef-FirstParty-ClientData",
     });
 
     expect(bundle.failedPages).toEqual([]);
@@ -855,7 +855,7 @@ describe("buildActiveLearningBundle", () => {
     expect(metaEntries).toHaveLength(TOTAL_PAGES * 2);
     for (const entry of metaEntries) {
       expect(entry.consentStatus).toBe("user_consented");
-      expect(entry.licenseStatus).toBe("proprietary-consented");
+      expect(entry.licenseStatus).toBe("LicenseRef-FirstParty-ClientData");
     }
   });
 
@@ -944,7 +944,13 @@ describe("buildActiveLearningBundle", () => {
     ).toBe(false);
 
     // Commercial consent with allowlisted license + explicit confirmation passes
-    for (const lic of ["proprietary-consented", "CC-BY-4.0"]) {
+    expect(COMMERCIAL_ALLOWLIST_LICENSES).toHaveLength(9);
+    for (const lic of [
+      "LicenseRef-FirstParty-ClientData",
+      "LicenseRef-FirstParty-Synthetic",
+      "OFL-1.1",
+      "CC-BY-4.0",
+    ]) {
       expect(COMMERCIAL_ALLOWLIST_LICENSES).toContain(lic);
       expect(
         validateExportSelection({
@@ -953,6 +959,20 @@ describe("buildActiveLearningBundle", () => {
           commercialConsentConfirmed: true,
         })
       ).toEqual({ valid: true, commercialEligible: true });
+    }
+
+    // Legacy non-registry licenses must be rejected and error must recommend LicenseRef-FirstParty-ClientData
+    for (const rejectedLic of ["proprietary-consented", "CC-BY-3.0", "ISC", "Unlicense"]) {
+      expect(COMMERCIAL_ALLOWLIST_LICENSES).not.toContain(rejectedLic);
+      const res = validateExportSelection({
+        consentStatus: "user_consented",
+        licenseStatus: rejectedLic,
+        commercialConsentConfirmed: true,
+      });
+      expect(res.valid).toBe(false);
+      expect(res.commercialEligible).toBe(false);
+      expect(res.error).toContain("LicenseRef-FirstParty-ClientData");
+      expect(res.error).not.toContain("proprietary-consented");
     }
   });
 

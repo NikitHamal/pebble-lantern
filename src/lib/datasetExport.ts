@@ -6,6 +6,7 @@
    - metadata.jsonl     : full provenance & preprocessing metadata (nested crop/document paths so
                           nepali_real.py discover() always selects table:labels.csv) */
 
+import commercialLicenseAllowlist from "../../config/commercial-license-allowlist.json";
 import manifest from "../../models.lock.json";
 import {
   areDatasetItemCountsEqual,
@@ -68,18 +69,9 @@ export const COMMERCIAL_CONSENT_STATUSES: ReadonlySet<ConsentStatus> = new Set([
   "commercial_approved",
 ]);
 
-export const COMMERCIAL_ALLOWLIST_LICENSES = [
-  "proprietary-consented",
-  "CC-BY-4.0",
-  "CC0-1.0",
-  "CC-BY-3.0",
-  "MIT",
-  "Apache-2.0",
-  "BSD-2-Clause",
-  "BSD-3-Clause",
-  "ISC",
-  "Unlicense",
-] as const;
+export const COMMERCIAL_ALLOWLIST_LICENSES: readonly string[] = Object.freeze([
+  ...commercialLicenseAllowlist.commercial_allowlist_spdx,
+]);
 
 export type CommercialAllowlistLicense = (typeof COMMERCIAL_ALLOWLIST_LICENSES)[number];
 
@@ -120,7 +112,7 @@ export function validateExportSelection(selection: DatasetExportSelection): {
     return {
       valid: false,
       commercialEligible: false,
-      error: "Select an allowlisted commercial license (such as proprietary-consented or CC-BY-4.0).",
+      error: "Select an allowlisted commercial license (such as LicenseRef-FirstParty-ClientData or CC-BY-4.0).",
     };
   }
   if (!selection.commercialConsentConfirmed) {
