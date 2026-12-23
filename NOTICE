@@ -43,3 +43,8 @@ This product includes software and model artifacts developed by third parties:
 5. Self-Hosted Web Fonts (SIL Open Font License, Version 1.1 / OFL-1.1)
    - Crimson Pro (`@fontsource/crimson-pro`, SIL OFL-1.1) — see `licenses/OFL-crimson-pro.txt`
    - Mukta (`@fontsource/mukta`, SIL OFL-1.1) — see `licenses/OFL-mukta.txt`
+
+6. Former V.D.C. and town names (`src/lib/data/nepalVdcs.json`)
+   Copyright (c) 2017 Ashish Acharya
+   Source: https://github.com/code-geek/nepal_data (`vdc_to_gapa_napa_mapping_table.csv`, reshaped and with some spellings corrected)
+   License: MIT License

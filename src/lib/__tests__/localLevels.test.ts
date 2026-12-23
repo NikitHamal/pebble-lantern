@@ -108,6 +108,23 @@ describe("753-local-level gazetteer and district-scoped disambiguation", () => {
     expect(fuzzyRural.meta).toBe("Saptari");
   });
 
+  it("reads a former V.D.C. as itself, checked against the names its district had", () => {
+    expect(snapMunicipality("मार्पाक गा.वि.स.", "Dhading").english).toBe("Marpak VDC");
+    // A letter lost in a poor scan
+    expect(snapMunicipality("मापाक गा.वि.स.", "Dhading")).toMatchObject({
+      nepali: "मार्पाक गा.वि.स.",
+      english: "Marpak VDC",
+      snapped: true,
+    });
+    // The same name without its level, and in a district that has since been split
+    expect(snapMunicipality("मार्पाक", "Dhading").english).toBe("Marpak");
+    expect(snapMunicipality("अर्खला गा.वि.स.", "Nawalpur").english).toBe("Arkhala VDC");
+    // Nothing in the district is close, so the reading stays as it is
+    expect(snapMunicipality("अबकटपर गा.वि.स.", "Dhading").snapped).toBe(false);
+    // A municipality of today is not swapped for an older name
+    expect(snapMunicipality("नीलकण्ठ नगरपालिका", "Dhading").english).toBe("Nilkantha Municipality");
+  });
+
   it("pre-filters fuzzy matching fast enough for interactive typing", () => {
     const start = performance.now();
     for (let i = 0; i < 50; i++) {

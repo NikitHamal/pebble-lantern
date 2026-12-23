@@ -5,6 +5,7 @@
    and Nepal Land Area Conversions (Ropani, Bigha & Square Meter systems). */
 
 import rawPalikas from "./data/nepalPalikas.json";
+import rawVdcs from "./data/nepalVdcs.json";
 
 import {
   HISTORICAL_VDC_ALIASES,
@@ -138,6 +139,61 @@ interface PalikaLookupIndexes {
   vdcByNormNe: Map<string, HistoricalVdcAlias[]>;
   vdcByNormEn: Map<string, HistoricalVdcAlias[]>;
   vdcsByDistrict: Map<string, HistoricalVdcAlias[]>;
+}
+
+interface FormerVdc {
+  ne: string;
+  en: string;
+  key: string;
+}
+
+/** Districts split since the V.D.C. list was drawn up, and the name they had in it. */
+const FORMER_DISTRICT: Record<string, string> = {
+  Nawalpur: "Nawalparasi",
+  "Eastern Rukum": "Rukum",
+  "Western Rukum": "Rukum",
+};
+
+/** Without joiners, so a reph or half letter lost in a poor scan counts as one wrong letter, not two. */
+const formerVdcKey = (name: string) => normDevaKey(name).replace(/्/g, "");
+
+const formerVdcCache = new Map<string, FormerVdc[]>();
+
+/** The V.D.C.s and towns a district had before 2017, which older cards and land papers still name. */
+function formerVdcsOf(districtEn: string): FormerVdc[] {
+  const cached = formerVdcCache.get(districtEn);
+  if (cached) return cached;
+  const listed = (rawVdcs as Record<string, Record<string, string>>)[FORMER_DISTRICT[districtEn] ?? districtEn] ?? {};
+  const known = HISTORICAL_VDC_ALIASES.filter((v) => v.district === districtEn).flatMap((v) =>
+    [v.ne, ...(v.aliases ?? [])].map((ne) => [ne, v.en])
+  );
+  const byKey = new Map<string, FormerVdc>();
+  for (const [ne, en] of [...known, ...Object.entries(listed)]) {
+    const key = formerVdcKey(ne);
+    if (!byKey.has(key)) byKey.set(key, { ne, en, key });
+  }
+  const list = [...byKey.values()];
+  formerVdcCache.set(districtEn, list);
+  return list;
+}
+
+/** The one former V.D.C. closest to a reading. Two that are equally close are no answer. */
+function nearestFormerVdc(base: string, districtEn: string): { vdc: FormerVdc; dist: number } | null {
+  const key = formerVdcKey(base);
+  const limit = key.length <= 4 ? 1 : key.length >= 9 ? 3 : 2;
+  let best: FormerVdc | null = null;
+  let bestD = limit + 1;
+  let tied = false;
+  for (const vdc of formerVdcsOf(districtEn)) {
+    const dist = devaDistance(key, vdc.key, Math.min(bestD, limit));
+    if (dist > limit || dist > bestD) continue;
+    tied = dist === bestD;
+    if (!tied) {
+      best = vdc;
+      bestD = dist;
+    }
+  }
+  return best && !tied ? { vdc: best, dist: bestD } : null;
 }
 
 let palikaIndexesCache: PalikaLookupIndexes | null = null;
@@ -867,6 +923,26 @@ export function snapMunicipality(raw: string, districtHint?: string): SnapResult
   } = getPalikaIndexes();
   const normNe = normDevaKey(base);
   const exactNe = palikaByNormNe.get(normNe);
+
+  // A name printed as a V.D.C., or with no level at all, can be one that no longer exists. In a known
+  // district it wins over today's names unless one of those fits at least as well.
+  const former = districtEn && !explicitTier ? nearestFormerVdc(base, districtEn) : null;
+  if (former && !exactNe?.some((p) => p.district === districtEn)) {
+    const today = (palikasByDistrict.get(districtEn.toLowerCase()) ?? []).some((p) =>
+      [p.ne, ...(p.aliases ?? [])].some(
+        (name) => devaDistance(normNe, normDevaKey(name), former.dist) <= former.dist
+      )
+    );
+    if (isVdc || former.dist === 0 || !today) {
+      return {
+        original: raw,
+        nepali: (former.dist === 0 ? base : former.vdc.ne) + fallbackSuffixNe,
+        english: former.vdc.en + fallbackSuffixEn,
+        snapped: former.dist > 0,
+        meta: districtEn,
+      };
+    }
+  }
   if (exactNe && exactNe.length > 0) {
     const hasInDist = districtEn && exactNe.some((p) => p.district === districtEn);
     if (!hasInDist && districtEn) {
@@ -947,6 +1023,16 @@ export function snapMunicipality(raw: string, districtHint?: string): SnapResult
         return formatEntry(localRes.entry, true);
       }
     }
+  }
+
+  // The nearest name in some other district is not what a paper from this one says.
+  if (districtEn) {
+    return {
+      original: raw,
+      nepali: base + fallbackSuffixNe,
+      english: transliterateDeva(base, { titleCase: true }) + fallbackSuffixEn,
+      snapped: false,
+    };
   }
 
   let bestGlobal: PalikaEntry | null = null;
