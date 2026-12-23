@@ -52,6 +52,7 @@ import type { DocPart, PageSource } from "./lib/pageRender";
 import { nextPageRotation, rotateCanvas90, type PageRotation } from "./lib/pageRotation";
 import type { PageTranslationCoordinator } from "./lib/translationPipeline";
 import {
+  buildTableHeaderIndex,
   ensureTableCells,
   rebuildTableDerived,
   resolveColumnHeaderContext,
@@ -323,9 +324,10 @@ function hydrateTablesOffline(
 
   return tables.map((tbl) => {
     const cells = ensureTableCells(tbl);
+    const headerIndex = buildTableHeaderIndex(cells);
     const hydratedCells = cells.map((cell) => {
       if (cell.englishOverridden && cell.english !== undefined) return cell;
-      const header = resolveColumnHeaderContext(cells, cell.row, cell.col);
+      const header = headerIndex.getHeader(cell.row, cell.col);
       return {
         ...cell,
         english: normalizeCell(cell.text, { district, header, entities }),

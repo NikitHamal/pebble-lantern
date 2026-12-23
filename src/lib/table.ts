@@ -1152,41 +1152,49 @@ function isDataLikeHeaderCandidate(text: string): boolean {
   return DATA_LIKE_CELL_RE.test(trimmed) || EXPLICIT_AREA_VALUE_RE.test(trimmed);
 }
 
-/**
- * Collects column header text across leading header rows strictly above `targetRow`
- * whose `col` and `colSpan` cover `targetCol`.
- * Includes row 0 and consecutive non-data header rows (such as sub-headers beneath a
- * full-width spanned banner or rows with header labels) and stops at the first data row
- * so Devanagari data rows are never mistaken for column headers.
- */
-export function resolveColumnHeaderContext(
-  cells: readonly TableCellResult[],
-  targetRow: number,
-  targetCol: number
-): string | undefined {
-  if (targetRow <= 0 || cells.length === 0) return undefined;
+export interface TableHeaderIndex {
+  /** Highest row index (`0..MAX_LEADING_HEADER_ROWS - 1`) in the leading header band, or `-1` if empty. */
+  readonly lastHeaderRow: number;
+  /** Returns the joined column header text strictly above `targetRow` covering `targetCol`, in O(1) time. */
+  getHeader(targetRow: number, targetCol: number): string | undefined;
+  /** Returns true when `row` falls within the table's leading header band (`0 <= row <= lastHeaderRow`). */
+  isHeaderRow(row: number): boolean;
+}
 
-  const rowsMap = new Map<number, TableCellResult[]>();
-  for (const cell of cells) {
-    if (cell.row < 0 || cell.row >= targetRow) continue;
-    let bucket = rowsMap.get(cell.row);
-    if (!bucket) {
-      bucket = [];
-      rowsMap.set(cell.row, bucket);
+const EMPTY_TABLE_HEADER_INDEX: TableHeaderIndex = {
+  lastHeaderRow: -1,
+  getHeader: () => undefined,
+  isHeaderRow: () => false,
+};
+
+/**
+ * Builds a reusable O(C) multi-row column header index for a table's structured cells.
+ * Scans up to `MAX_LEADING_HEADER_ROWS` (4) leading non-data header rows (such as sub-headers
+ * beneath a full-width spanned banner or rows with header labels) and stops at the first empty,
+ * data-like, or non-header row so Devanagari data rows never act as headers.
+ */
+export function buildTableHeaderIndex(cells: readonly TableCellResult[]): TableHeaderIndex {
+  if (cells.length === 0) return EMPTY_TABLE_HEADER_INDEX;
+
+  const headerRows: TableCellResult[][] = Array.from(
+    { length: MAX_LEADING_HEADER_ROWS },
+    () => []
+  );
+  for (let i = 0; i < cells.length; i++) {
+    const cell = cells[i];
+    if (cell.row >= 0 && cell.row < MAX_LEADING_HEADER_ROWS) {
+      headerRows[cell.row].push(cell);
     }
-    bucket.push(cell);
   }
 
   let lastHeaderRow = 0;
-  const maxScanRow = Math.min(targetRow - 1, MAX_LEADING_HEADER_ROWS - 1);
-
-  for (let r = 1; r <= maxScanRow; r++) {
-    const rowCells = rowsMap.get(r) ?? [];
+  for (let r = 1; r < MAX_LEADING_HEADER_ROWS; r++) {
+    const rowCells = headerRows[r];
     const nonEmptyCells = rowCells.filter((c) => c.text.trim().length > 0);
     if (nonEmptyCells.length === 0) break;
     if (nonEmptyCells.some((c) => isDataLikeHeaderCandidate(c.text))) break;
 
-    const prevRowCells = rowsMap.get(r - 1) ?? [];
+    const prevRowCells = headerRows[r - 1];
     const prevNonEmptyCount = prevRowCells.filter((c) => c.text.trim().length > 0).length;
     const prevHasHorizontalSpan = prevRowCells.some((c) => Math.max(1, c.colSpan || 1) > 1);
     const prevSpansIntoRow = prevRowCells.some(
@@ -1213,23 +1221,71 @@ export function resolveColumnHeaderContext(
     }
   }
 
-  const parts: string[] = [];
-  const seen = new Set<string>();
+  const partsByCol = new Map<number, string[]>();
+  const seenByCol = new Map<number, Set<string>>();
+  const headersByDepth: Map<number, string>[] = [];
+
   for (let r = 0; r <= lastHeaderRow; r++) {
-    const rowCells = (rowsMap.get(r) ?? []).slice().sort((a, b) => a.col - b.col);
-    for (const cell of rowCells) {
+    const sortedRowCells = headerRows[r].slice().sort((a, b) => a.col - b.col);
+    for (let i = 0; i < sortedRowCells.length; i++) {
+      const cell = sortedRowCells[i];
+      const text = cell.text.trim();
+      if (!text) continue;
       const span = Math.max(1, cell.colSpan || 1);
-      if (targetCol >= cell.col && targetCol < cell.col + span) {
-        const text = cell.text.trim();
-        if (text && !seen.has(text)) {
+      for (let c = cell.col; c < cell.col + span; c++) {
+        let seen = seenByCol.get(c);
+        if (!seen) {
+          seen = new Set<string>();
+          seenByCol.set(c, seen);
+        }
+        if (!seen.has(text)) {
           seen.add(text);
+          let parts = partsByCol.get(c);
+          if (!parts) {
+            parts = [];
+            partsByCol.set(c, parts);
+          }
           parts.push(text);
         }
       }
     }
+
+    const depthMap = new Map<number, string>();
+    for (const [col, parts] of partsByCol) {
+      if (parts.length > 0) {
+        depthMap.set(col, parts.join(" "));
+      }
+    }
+    headersByDepth.push(depthMap);
   }
 
-  return parts.length > 0 ? parts.join(" ") : undefined;
+  return {
+    lastHeaderRow,
+    getHeader(targetRow: number, targetCol: number): string | undefined {
+      if (targetRow <= 0) return undefined;
+      const depth = Math.min(targetRow - 1, lastHeaderRow);
+      return headersByDepth[depth].get(targetCol);
+    },
+    isHeaderRow(row: number): boolean {
+      return row >= 0 && row <= lastHeaderRow;
+    },
+  };
+}
+
+/**
+ * Collects column header text across leading header rows strictly above `targetRow`
+ * whose `col` and `colSpan` cover `targetCol`.
+ * Includes row 0 and consecutive non-data header rows (such as sub-headers beneath a
+ * full-width spanned banner or rows with header labels) and stops at the first data row
+ * so Devanagari data rows are never mistaken for column headers.
+ */
+export function resolveColumnHeaderContext(
+  cells: readonly TableCellResult[],
+  targetRow: number,
+  targetCol: number
+): string | undefined {
+  if (targetRow <= 0 || cells.length === 0) return undefined;
+  return buildTableHeaderIndex(cells).getHeader(targetRow, targetCol);
 }
 
 /** Rebuilds derived Nepali and English grids and Markdown tables from structured cells while preserving spans. */

@@ -18,9 +18,9 @@ import {
 import { translateTableTerm } from "./tableTerms";
 import { translateLegalPhrase } from "./nepaliLegalGlossary";
 import {
+  buildTableHeaderIndex,
   ensureTableCells,
   rebuildTableDerived,
-  resolveColumnHeaderContext,
   type TableCellResult,
   type TableResult,
 } from "./table";
@@ -498,6 +498,7 @@ export async function translateTable(
   }
 
   const cells = ensureTableCells(table);
+  const headerIndex = buildTableHeaderIndex(cells);
 
   const nextCells = cells.map((cell) => ({ ...cell }));
   const pendingIndices: number[] = [];
@@ -514,7 +515,7 @@ export async function translateTable(
       cell.english = "";
       continue;
     }
-    const header = resolveColumnHeaderContext(cells, cell.row, cell.col);
+    const header = headerIndex.getHeader(cell.row, cell.col);
     const deterministic = tryNormalizeDeterministicCell(trimmed, {
       district: options?.district,
       header,
@@ -544,7 +545,7 @@ export async function translateTable(
       const cell = nextCells[pendingIndices[k]];
       cell.english = normalizeTableCellOffline(pendingTexts[k], {
         district: options?.district,
-        header: resolveColumnHeaderContext(cells, cell.row, cell.col),
+        header: headerIndex.getHeader(cell.row, cell.col),
         entities: options?.entities,
       });
     }
