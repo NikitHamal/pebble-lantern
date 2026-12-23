@@ -1691,12 +1691,20 @@ function formatSqmOutput(sqm: number): string {
   return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
 }
 
+const THOUSANDS_GROUPED_NUM_RE = /(?<!\d)(?:\d{1,2}(?:,\d{2})+,\d{3}|\d{1,3}(?:,\d{3})+)(?!\d)/g;
+
+/** Strip thousands-separator commas inside international (3-digit) and South Asian (2-digit) grouped numbers. */
+function normalizeAreaThousandsCommas(asciiStr: string): string {
+  return asciiStr.replace(THOUSANDS_GROUPED_NUM_RE, (match) => match.replace(/,/g, ""));
+}
+
 function parseAreaUnitPairs<T extends string>(
   asciiStr: string,
   unitPattern: string,
   classifyUnit: (rawUnit: string) => T | null,
   createInitial: () => Record<T, number>
 ): { values: Record<T, number>; count: number } {
+  const normalized = normalizeAreaThousandsCommas(asciiStr);
   // Match "<number> <unit>" while skipping numbers that are part of a preceding hyphen/slash/dot tuple.
   const numBeforeRe = new RegExp(
     `(?<!\\d\\s*[-/.]\\s*)(\\d+(?:\\.\\d+)?)\\s*[-]?\\s*(${unitPattern})`,
@@ -1710,7 +1718,7 @@ function parseAreaUnitPairs<T extends string>(
 
   const numBeforeValues = createInitial();
   let numBeforeCount = 0;
-  for (const m of asciiStr.matchAll(numBeforeRe)) {
+  for (const m of normalized.matchAll(numBeforeRe)) {
     const num = Number(m[1]);
     const key = classifyUnit(m[2]);
     if (key && Number.isFinite(num)) {
@@ -1721,7 +1729,7 @@ function parseAreaUnitPairs<T extends string>(
 
   const unitBeforeValues = createInitial();
   let unitBeforeCount = 0;
-  for (const m of asciiStr.matchAll(unitBeforeRe)) {
+  for (const m of normalized.matchAll(unitBeforeRe)) {
     const key = classifyUnit(m[1]);
     const num = Number(m[2]);
     if (key && Number.isFinite(num)) {
@@ -1740,7 +1748,7 @@ function parseAreaUnitPairs<T extends string>(
 
 /** Convert Nepal Ropani-Aana-Paisa-Dam, Bigha-Kattha-Dhur, OR Square Meter inputs into Sq. Meters & Sq. Feet. */
 export function convertNepalArea(areaStr: string, context?: NepalAreaContext): string {
-  const s = neDigitsToAscii(areaStr);
+  const s = normalizeAreaThousandsCommas(neDigitsToAscii(areaStr));
   const nums = s.match(/\d+(\.\d+)?/g)?.map(Number) || [];
   if (!nums.length) return "";
 
@@ -1838,4 +1846,98 @@ export function formatNepalAreaEnglish(areaStr: string, context?: NepalAreaConte
     .trim();
 
   return `${label} (${conv})`;
+}
+
+function isDescendingUnitBreakdown(parts: string[]): boolean {
+  if (parts.length < 2) return false;
+
+  const getUnits = (part: string): { system: "ropani" | "bigha"; ranks: number[] } | null => {
+    if (SQM_AREA_RE.test(part)) return null;
+    if (/[०-९0-9]+\s*[-/.]\s*[०-९0-9]+\s*[-/.]\s*[०-९0-9]+/.test(part)) return null;
+    const hasB = BIGHA_SYSTEM_RE.test(part);
+    const hasR = ROPANI_SYSTEM_RE.test(part);
+    if (hasB === hasR) return null;
+
+    const ascii = normalizeAreaThousandsCommas(neDigitsToAscii(part));
+    const ranks: number[] = [];
+    if (hasB) {
+      const re = new RegExp(BIGHA_UNIT_PATTERN, "gi");
+      for (const m of ascii.matchAll(re)) {
+        const low = m[0].toLowerCase();
+        if (low === "बिघा" || low === "विघा" || low === "bigha") ranks.push(0);
+        else if (low === "कट्ठा" || low === "कठ्ठा" || low === "kattha" || low === "katha") ranks.push(1);
+        else if (low === "धुर" || low === "dhur") ranks.push(2);
+      }
+      return ranks.length > 0 ? { system: "bigha", ranks } : null;
+    }
+    const re = new RegExp(ROPANI_UNIT_PATTERN, "gi");
+    for (const m of ascii.matchAll(re)) {
+      const low = m[0].toLowerCase();
+      if (low === "रोपनी" || low === "ropani") ranks.push(0);
+      else if (low === "आना" || low === "aana" || low === "ana") ranks.push(1);
+      else if (low === "पैसा" || low === "paisa") ranks.push(2);
+      else if (low === "दाम" || low === "dam") ranks.push(3);
+    }
+    return ranks.length > 0 ? { system: "ropani", ranks } : null;
+  };
+
+  let system: "ropani" | "bigha" | null = null;
+  let lastRank = -1;
+  for (const part of parts) {
+    const info = getUnits(part);
+    if (!info) return false;
+    if (system === null) system = info.system;
+    else if (info.system !== system) return false;
+    for (const r of info.ranks) {
+      if (r <= lastRank) return false;
+      lastRank = r;
+    }
+  }
+  return true;
+}
+
+/**
+ * Split a multi-parcel Nepal land area string into individual parcel tokens.
+ * Splits on semicolons, newlines, and parcel-level commas (commas followed by whitespace
+ * that separate distinct parcels rather than thousands digit groups or a single descending
+ * unit breakdown such as "2 Ropani, 4 Aana").
+ */
+export function splitNepalAreaParcels(areaStr: string): string[] {
+  const trimmed = areaStr.trim();
+  if (!trimmed) return [];
+
+  const parcels: string[] = [];
+  for (const segment of trimmed.split(/[;\r\n]+/)) {
+    const seg = segment.trim();
+    if (!seg) continue;
+
+    if (/,\s+/.test(seg)) {
+      const commaParts = seg
+        .split(/\s*,\s+/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      if (commaParts.length > 1 && !isDescendingUnitBreakdown(commaParts)) {
+        parcels.push(...commaParts);
+        continue;
+      }
+    }
+    parcels.push(seg);
+  }
+  return parcels;
+}
+
+/**
+ * Format a single-parcel or multi-parcel Nepal land area string into clean English
+ * with converted sq. m and sq. ft values, joining multiple parcels with "; ".
+ */
+export function formatNepalAreasEnglish(areaStr: string, context?: NepalAreaContext): string {
+  const parcels = splitNepalAreaParcels(areaStr);
+  if (parcels.length === 0) return "";
+  if (parcels.length === 1) {
+    return formatNepalAreaEnglish(parcels[0], context);
+  }
+  const formatted = parcels
+    .map((parcel) => formatNepalAreaEnglish(parcel, context))
+    .filter(Boolean);
+  return formatted.length > 0 ? formatted.join("; ") : "";
 }

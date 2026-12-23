@@ -521,14 +521,15 @@ function normalizeMultiFieldValues(
   fieldKey: string,
   values: string[],
   context?: { district?: string },
-  englishJoiner = ", "
+  englishJoiner = ", ",
+  nepaliJoiner = ", "
 ) {
   if (values.length <= 1) {
     return normalizeFieldValue(fieldKey, values[0] ?? "", context).patch;
   }
   const normalized = values.map((v) => normalizeFieldValue(fieldKey, v, context).patch);
   return {
-    nepali: normalized.map((n) => n.nepali).filter(Boolean).join(", "),
+    nepali: normalized.map((n) => n.nepali).filter(Boolean).join(nepaliJoiner),
     english: normalized.map((n) => n.english).filter(Boolean).join(englishJoiner),
     snapped: normalized.some((n) => n.snapped),
     badge: normalized.find((n) => n.badge)?.badge,
@@ -924,7 +925,7 @@ export function parseDocument(
       skipSummaryRows: true,
     });
     const areaMatch = tableOrLine(
-      areaTableVals.join(", "),
+      areaTableVals.join("; "),
       matchVal(sorted, /क्षेत्रफल\s*[:：\-]?/),
       sorted
     );
@@ -959,6 +960,7 @@ export function parseDocument(
       "area",
       areaTableVals.length > 1 ? areaTableVals : [rawArea],
       { district: distNorm.english || rawDist },
+      "; ",
       "; "
     );
     const gradeNorm = normalizeMultiFieldValues("landType", gradeTableVals.length > 1 ? gradeTableVals : [rawGrade]);

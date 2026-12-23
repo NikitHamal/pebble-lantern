@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { detectDocType, getDemoSample, parseDocument } from "../docParsers";
-import type { LineResult } from "../ocrClient";
+import { getDependentFieldPatches } from "../fieldNormalizer";
+import type { LineResult, TableResult } from "../ocrClient";
 
 describe("docParsers provenance tracking", () => {
   it("preserves sourceBox, sourceConfidence, initialRawOcr, and pad-TTA metadata on inline matches", () => {
@@ -343,6 +344,67 @@ describe("parseDocument — lalpurja", () => {
     const byKey = Object.fromEntries(demo.fields.map((f) => [f.key, f]));
     // 0-4-2-0 -> 4*31.8 + 2*7.95 = 143.10 sq. m
     expect(byKey.area.english).toContain("143.10 sq. m");
+  });
+
+  it("serializes multi-row Lalpurja areas with '; ' and preserves comma-formatted metric and Terai parcels across district edits", () => {
+    const lines = makeVerticalLines([
+      "नेपाल सरकार · मालपोत कार्यालय",
+      "जग्गाधनी दर्ता प्रमाण पुर्जा",
+      "जग्गाधनीको नाम थर: राम प्रसाद यादव",
+      "जिल्ला: झापा",
+    ]);
+
+    const metricTable: TableResult = {
+      box: [10, 200, 500, 120],
+      rows: 3,
+      cols: 3,
+      grid: [
+        ["कित्ता नं.", "क्षेत्रफल", "किसिम"],
+        ["१०१", "१,२५०.५० वर्ग मिटर", "अब्बल"],
+        ["१०२", "५०० वर्ग मिटर", "दोयम"],
+      ],
+      cells: [],
+      markdown: "",
+    };
+
+    const parsedMetric = parseDocument(lines, "lalpurja", [metricTable]);
+    const metricArea = parsedMetric.fields.find((f) => f.key === "area")!;
+    expect(metricArea.nepali).toBe("१,२५०.५० वर्ग मिटर; ५०० वर्ग मिटर");
+    expect(metricArea.english).toBe("1250.50 sq. m (13460.3 sq. ft); 500.00 sq. m (5381.9 sq. ft)");
+
+    const metricDep = getDependentFieldPatches(parsedMetric.fields, "district", {
+      nepali: "मोरङ",
+      english: "Morang",
+    });
+    expect(metricDep.area?.english).toBe("1250.50 sq. m (13460.3 sq. ft); 500.00 sq. m (5381.9 sq. ft)");
+
+    const teraiTable: TableResult = {
+      box: [10, 200, 500, 120],
+      rows: 3,
+      cols: 3,
+      grid: [
+        ["कित्ता नं.", "क्षेत्रफल", "किसिम"],
+        ["२०१", "०-१०-५", "अब्बल"],
+        ["२०२", "०-५-०", "दोयम"],
+      ],
+      cells: [],
+      markdown: "",
+    };
+
+    const parsedTerai = parseDocument(lines, "lalpurja", [teraiTable]);
+    const teraiArea = parsedTerai.fields.find((f) => f.key === "area")!;
+    expect(teraiArea.nepali).toBe("०-१०-५; ०-५-०");
+    expect(teraiArea.english).toBe(
+      "0-10-5 (3470.95 sq. m (37361.0 sq. ft)); 0-5-0 (1693.15 sq. m (18224.9 sq. ft))"
+    );
+
+    const teraiDep = getDependentFieldPatches(parsedTerai.fields, "district", {
+      nepali: "झापा",
+      english: "Jhapa",
+    });
+    expect(teraiDep.area?.english).toBe(
+      "0-10-5 (3470.95 sq. m (37361.0 sq. ft)); 0-5-0 (1693.15 sq. m (18224.9 sq. ft))"
+    );
   });
 });
 
