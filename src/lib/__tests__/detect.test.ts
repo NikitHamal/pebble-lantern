@@ -120,12 +120,30 @@ describe("whitenYellowPrint", () => {
       expect(Array.from(whitenYellowPrint(rgba, gray))).toEqual(plain);
     }
   });
+
+  it("preserves vermilion and warm green ink unchanged on pages with 10% yellow security print", () => {
+    const { rgba, gray, plain } = image([
+      ...repeat(70, [253, 253, 250]), // neutral white paper (70% >= 15%)
+      ...repeat(10, [242, 222, 55]),  // yellow security print (10% >= 5%)
+      ...repeat(10, [210, 45, 40]),   // vermilion header ink
+      ...repeat(10, [50, 140, 40]),   // warm green ink
+    ]);
+    whitenYellowPrint(rgba, gray);
+    // Yellow print is whitened
+    expect(gray[75]).toBe(255);
+    // Vermilion and warm green pixels keep their exact original luminance
+    for (let i = 80; i < 100; i++) {
+      expect(gray[i]).toBe(plain[i]);
+    }
+    expect(gray[85]).toBeLessThan(120);
+    expect(gray[95]).toBeLessThan(120);
+  });
 });
 
 describe("suppressChromaticStamps & shouldSuppressStamps", () => {
-  it("softly lifts red, pink, blue, and violet stamps toward paper white while keeping overlapping black ink dark", () => {
-    const w = 20,
-      h = 20;
+  it("softly lifts broad red, blue, violet, and pastel pink stamps toward paper white while keeping overlapping black ink dark", () => {
+    const w = 120,
+      h = 80;
     const rgba = new Uint8ClampedArray(w * h * 4);
     for (let i = 0; i < w * h; i++) {
       // Off-white paper (245)
@@ -135,29 +153,34 @@ describe("suppressChromaticStamps & shouldSuppressStamps", () => {
       rgba[i * 4 + 3] = 255;
     }
 
-    const paint = (x: number, y: number, r: number, g: number, b: number) => {
-      const p = (y * w + x) * 4;
-      rgba[p] = r;
-      rgba[p + 1] = g;
-      rgba[p + 2] = b;
+    const paintRect = (x0: number, y0: number, rw: number, rh: number, r: number, g: number, b: number) => {
+      for (let y = y0; y < y0 + rh; y++) {
+        for (let x = x0; x < x0 + rw; x++) {
+          const p = (y * w + x) * 4;
+          rgba[p] = r;
+          rgba[p + 1] = g;
+          rgba[p + 2] = b;
+        }
+      }
     };
 
-    // Place small stamp patches well under 12% total coverage (16 / 400 = 4%)
-    const redIdx = 2 * w + 2;
-    paint(2, 2, 190, 30, 30); // red stamp -> raw lum ~78
-    const pinkIdx = 2 * w + 6;
-    paint(6, 2, 225, 135, 155); // pink stamp -> raw lum ~164
-    const blueIdx = 2 * w + 10;
-    paint(10, 2, 40, 70, 200); // blue stamp -> raw lum ~76
-    const violetIdx = 2 * w + 14;
-    paint(14, 2, 130, 55, 185); // violet stamp -> raw lum ~92
+    // Place broad 10x10 stamp patches well under 12% total coverage (4 * 100 / 9600 = 4.2%)
+    paintRect(8, 8, 10, 10, 190, 30, 30);    // broad red stamp -> raw lum ~78
+    paintRect(30, 8, 10, 10, 225, 135, 155); // pastel pink stamp -> raw lum ~164
+    paintRect(52, 8, 10, 10, 40, 70, 200);   // broad blue stamp -> raw lum ~76
+    paintRect(74, 8, 10, 10, 130, 55, 185);  // broad violet stamp -> raw lum ~92
+
+    const redIdx = 12 * w + 12;
+    const pinkIdx = 12 * w + 34;
+    const blueIdx = 12 * w + 56;
+    const violetIdx = 12 * w + 78;
 
     // Dark black ink overlapped by semi-transparent blue stamp (mx = 60 <= minVal 75)
-    const overlappedBlackIdx = 6 * w + 10;
-    paint(10, 6, 22, 24, 60);
+    const overlappedBlackIdx = 40 * w + 56;
+    paintRect(56, 40, 1, 1, 22, 24, 60);
     // Pure black printed text
-    const blackIdx = 6 * w + 6;
-    paint(6, 6, 25, 25, 25);
+    const blackIdx = 40 * w + 34;
+    paintRect(34, 40, 1, 1, 25, 25, 25);
 
     const plain = suppressChromaticStamps(rgba, w, h, false);
     const suppressed = suppressChromaticStamps(rgba, w, h);
@@ -178,6 +201,64 @@ describe("suppressChromaticStamps & shouldSuppressStamps", () => {
     expect(suppressed[blackIdx]).toBe(25);
     // Paper stays unchanged
     expect(suppressed[0]).toBe(245);
+  });
+
+  it("preserves thin blue ballpoint, crimson, and vermilion strokes below 120 through suppressChromaticStamps + whitenYellowPrint + flatten while lifting broad rubber stamps above 200", () => {
+    const w = 240;
+    const h = 180;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      rgba[i * 4] = 248;
+      rgba[i * 4 + 1] = 248;
+      rgba[i * 4 + 2] = 245;
+      rgba[i * 4 + 3] = 255;
+    }
+
+    const paintRect = (x0: number, y0: number, rw: number, rh: number, r: number, g: number, b: number) => {
+      for (let y = y0; y < y0 + rh; y++) {
+        for (let x = x0; x < x0 + rw; x++) {
+          const p = (y * w + x) * 4;
+          rgba[p] = r;
+          rgba[p + 1] = g;
+          rgba[p + 2] = b;
+        }
+      }
+    };
+
+    // Yellow security print band (~10% of page) so whitenYellowPrint activates
+    paintRect(10, 120, 220, 20, 240, 220, 60);
+
+    // Thin 2px crimson header strokes (190, 30, 30)
+    paintRect(20, 20, 140, 2, 190, 30, 30);
+    for (let x = 28; x < 150; x += 14) paintRect(x, 22, 2, 14, 190, 30, 30);
+
+    // Thin 2px vermilion header strokes (210, 45, 40)
+    paintRect(20, 50, 140, 2, 210, 45, 40);
+    for (let x = 28; x < 150; x += 14) paintRect(x, 52, 2, 14, 210, 45, 40);
+
+    // Thin 2px blue ballpoint handwriting strokes (30, 60, 180)
+    paintRect(20, 82, 140, 2, 30, 60, 180);
+    for (let x = 28; x < 150; x += 14) paintRect(x, 84, 2, 14, 30, 60, 180);
+
+    // Broad 22x22 red rubber stamp blob and broad 22x22 blue rubber stamp blob (< 3% total)
+    paintRect(180, 20, 22, 22, 195, 35, 35);
+    paintRect(180, 62, 22, 22, 40, 70, 200);
+
+    const lum = suppressChromaticStamps(rgba, w, h, { suppress: true });
+    whitenYellowPrint(rgba, lum);
+    const { fl } = flatten(lum, w, h, true);
+
+    // Thin chromatic text strokes stay dark (< 120) after full preprocessing
+    expect(fl[20 * w + 60]).toBeLessThan(120); // crimson
+    expect(fl[50 * w + 60]).toBeLessThan(120); // vermilion
+    expect(fl[82 * w + 60]).toBeLessThan(120); // blue ballpoint
+
+    // Broad rubber stamp regions lift above 200
+    expect(fl[30 * w + 190]).toBeGreaterThan(200); // broad red stamp
+    expect(fl[72 * w + 190]).toBeGreaterThan(200); // broad blue stamp
+
+    // Yellow security print is whitened
+    expect(fl[130 * w + 100]).toBeGreaterThan(235);
   });
 
   it("returns standard luminance unchanged when chromatic coverage exceeds maxFrac (0.12)", () => {
@@ -232,7 +313,7 @@ describe("suppressChromaticStamps & shouldSuppressStamps", () => {
       expect(out[i]).toBe((i * 2) % 255);
     }
 
-    // Soft ramp: moderate chroma (chroma=48 => w=0.5) should lift less than high chroma (chroma=120 => w=1.0)
+    // Soft ramp on light/pastel blue stamp pixels (lum >= 105): moderate chroma (48 => w=0.5) lifts less than high chroma (110 => w=1.0)
     const rampRgba = new Uint8ClampedArray(w * h * 4);
     for (let i = 0; i < w * h; i++) {
       rampRgba[i * 4] = 240;
@@ -240,14 +321,14 @@ describe("suppressChromaticStamps & shouldSuppressStamps", () => {
       rampRgba[i * 4 + 2] = 240;
       rampRgba[i * 4 + 3] = 255;
     }
-    // Moderate blue chroma: r=120, g=120, b=168 -> chroma=48, b-g=48 > 16.8, w=0.5
+    // Moderate pastel blue chroma: r=120, g=120, b=168 -> lum=125, chroma=48, b-g=48 > 16.8, w=0.5
     rampRgba[4] = 120;
     rampRgba[5] = 120;
     rampRgba[6] = 168;
-    // Strong blue chroma: r=48, g=48, b=168 -> chroma=120, w=1.0
-    rampRgba[8] = 48;
-    rampRgba[9] = 48;
-    rampRgba[10] = 168;
+    // Strong pastel blue chroma: r=100, g=100, b=210 -> lum=113, chroma=110, w=1.0
+    rampRgba[8] = 100;
+    rampRgba[9] = 100;
+    rampRgba[10] = 210;
 
     const rampOut = suppressChromaticStamps(rampRgba, w, h);
     const rampPlain = suppressChromaticStamps(rampRgba, w, h, false);

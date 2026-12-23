@@ -840,6 +840,110 @@ describe("DBNet grayscale input (grayToDbTensor, detectBoxes, and cleanGray work
     expect(autoVioletOptOut.c0).toBeLessThan(0.45);
   });
 
+  it("preserves thin crimson citizenship headers and whitens yellow security print in default auto and notebook modes while suppressing broad rubber stamps", async () => {
+    const W = 200;
+    const H = 160;
+    const buildCitizenshipPage = () => {
+      const rgba = new Uint8ClampedArray(W * H * 4);
+      for (let i = 0; i < W * H; i++) {
+        rgba[i * 4] = 248;
+        rgba[i * 4 + 1] = 248;
+        rgba[i * 4 + 2] = 245;
+        rgba[i * 4 + 3] = 255;
+      }
+      const paintRect = (x0: number, y0: number, rw: number, rh: number, r: number, g: number, b: number) => {
+        for (let y = y0; y < y0 + rh; y++) {
+          for (let x = x0; x < x0 + rw; x++) {
+            const p = (y * W + x) * 4;
+            rgba[p] = r;
+            rgba[p + 1] = g;
+            rgba[p + 2] = b;
+          }
+        }
+      };
+      // Yellow security print (~10% coverage) so whitenYellowPrint triggers
+      paintRect(10, 120, 180, 18, 240, 220, 60);
+      // Thin 2px crimson citizenship header stroke (190, 30, 30)
+      paintRect(20, 24, 120, 2, 190, 30, 30);
+      // Thin 2px vermilion header stroke (210, 45, 40)
+      paintRect(20, 48, 120, 2, 210, 45, 40);
+      // Thin 2px blue ballpoint stroke (30, 60, 180)
+      paintRect(20, 72, 120, 2, 30, 60, 180);
+      // Broad 16x16 blue rubber stamp blob
+      paintRect(156, 30, 16, 16, 40, 70, 200);
+      return rgba.buffer;
+    };
+
+    const runAndCaptureDbTensor = async (
+      mode: "notebook" | "auto",
+      extraOptions: { suppressStamps?: boolean } = {}
+    ) => {
+      const { cachesApi } = makeFakeCaches();
+      vi.stubGlobal("caches", cachesApi);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          if (url.endsWith("det.onnx")) return new Response(new Uint8Array([2]));
+          if (url.endsWith("glyph-core.int8.onnx")) return new Response(new Uint8Array([1]));
+          return new Response(CHARSET_JSON);
+        })
+      );
+
+      let captured: { data: Float32Array; dims: number[] } | null = null;
+      const detSession = {
+        inputNames: ["x"],
+        outputNames: ["prob"],
+        run: vi.fn(async (feeds: Record<string, { data: Float32Array; dims: number[] }>) => {
+          captured = { data: new Float32Array(feeds.x.data), dims: [...feeds.x.dims] };
+          const [, , nh, nw] = feeds.x.dims;
+          return { prob: { dims: [1, 1, nh, nw], data: new Float32Array(nh * nw) } };
+        }),
+      };
+      createSessionImpl = async (buffer) =>
+        new Uint8Array(buffer)[0] === 2 ? detSession : makeFakeRecSession();
+
+      const { dispatch } = await loadWorker();
+      await dispatch({
+        type: "run",
+        jobId: 1,
+        baseUrl: "https://example.test/",
+        rgba: buildCitizenshipPage(),
+        width: W,
+        height: H,
+        mode,
+        options: { deskew: false, denoise: true, ...extraOptions },
+      });
+      return captured!;
+    };
+
+    for (const mode of ["auto", "notebook"] as const) {
+      const tensor = await runAndCaptureDbTensor(mode);
+      const [, , nh, nw] = tensor.dims;
+      const sx = (x: number) => Math.floor((x / W) * nw);
+      const sy = (y: number) => Math.floor((y / H) * nh);
+
+      // Thin crimson, vermilion, and blue strokes stay dark (< 120/255 ≈ 0.47)
+      expect(decodeChannelGray(tensor.data, nh, nw, sx(80), sy(25)).c0).toBeLessThan(120 / 255);
+      expect(decodeChannelGray(tensor.data, nh, nw, sx(80), sy(49)).c0).toBeLessThan(120 / 255);
+      expect(decodeChannelGray(tensor.data, nh, nw, sx(80), sy(73)).c0).toBeLessThan(120 / 255);
+
+      // Broad rubber stamp is suppressed (> 200/255 ≈ 0.78)
+      expect(decodeChannelGray(tensor.data, nh, nw, sx(164), sy(38)).c0).toBeGreaterThan(200 / 255);
+
+      // Yellow security print is whitened (> 0.90)
+      expect(decodeChannelGray(tensor.data, nh, nw, sx(100), sy(129)).c0).toBeGreaterThan(0.9);
+    }
+
+    // Even when suppressStamps is false, yellow security print is still whitened while crimson stays dark
+    const optOutTensor = await runAndCaptureDbTensor("auto", { suppressStamps: false });
+    const [, , nh, nw] = optOutTensor.dims;
+    const sx = (x: number) => Math.floor((x / W) * nw);
+    const sy = (y: number) => Math.floor((y / H) * nh);
+    expect(decodeChannelGray(optOutTensor.data, nh, nw, sx(100), sy(129)).c0).toBeGreaterThan(0.9);
+    expect(decodeChannelGray(optOutTensor.data, nh, nw, sx(80), sy(25)).c0).toBeLessThan(120 / 255);
+    expect(decodeChannelGray(optOutTensor.data, nh, nw, sx(80), sy(49)).c0).toBeLessThan(120 / 255);
+  });
+
   it("feeds table-gridline-erased cleanGray to DBNet when bordered tables are detected", async () => {
     const W = 240;
     const H = 200;

@@ -1546,7 +1546,7 @@ if (typeof self !== "undefined") {
       }
 
       const lum = suppressChromaticStamps(workRgba, workW, workH, { suppress: suppressStamps });
-      if (suppressStamps) whitenYellowPrint(workRgba, lum);
+      whitenYellowPrint(workRgba, lum);
       const { fl: rawGray } = flatten(lum, workW, workH, denoise);
       if (latestJobId !== jobId) return;
 
