@@ -6,6 +6,7 @@ import {
   createDefaultExportSelection,
   isCommercialConsentStatus,
   validateExportSelection,
+  type CommercialAllowlistLicense,
   type DatasetExportSelection,
   type ExportPageFailure,
   type SelectableConsentStatus,
@@ -16,6 +17,18 @@ const CONSENT_LABELS: Record<SelectableConsentStatus, string> = {
   internal_only: "Internal testing only",
   user_consented: "Document owner agreed to training",
   commercial_approved: "Approved for commercial training",
+};
+
+export const COMMERCIAL_LICENSE_LABELS: Record<CommercialAllowlistLicense, string> = {
+  "LicenseRef-FirstParty-ClientData": "First-party client data",
+  "LicenseRef-FirstParty-Synthetic": "First-party synthetic data",
+  "CC0-1.0": "Public domain dedication",
+  MIT: "MIT license",
+  "BSD-2-Clause": "2-Clause BSD license",
+  "BSD-3-Clause": "3-Clause BSD license",
+  "Apache-2.0": "Apache License 2.0",
+  "CC-BY-4.0": "Creative Commons Attribution 4.0",
+  "OFL-1.1": "SIL Open Font License 1.1",
 };
 
 export interface DatasetExportDialogProps {
@@ -118,7 +131,7 @@ export function DatasetExportDialog({
                 <option value={DEFAULT_EXPORT_LICENSE_STATUS}>Choose a license</option>
                 {COMMERCIAL_ALLOWLIST_LICENSES.map((lic) => (
                   <option key={lic} value={lic}>
-                    {lic}
+                    {lic} — {COMMERCIAL_LICENSE_LABELS[lic]}
                   </option>
                 ))}
               </select>

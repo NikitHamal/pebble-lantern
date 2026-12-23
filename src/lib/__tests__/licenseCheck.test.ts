@@ -2,8 +2,41 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { auditLockfileObject, auditLockfilePath, isSpdxAllowed } from "../../../scripts/check-licenses.mjs";
+import {
+  auditExportAllowlist,
+  parseCommercialAllowlistFromSource,
+  verifyAllowlistMatch,
+} from "../../../scripts/check-export-allowlist.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+
+describe("commercial export allowlist drift gate", () => {
+  it("passes on the repository datasetExport.ts and committed Glyph OCR snapshot", () => {
+    expect(auditExportAllowlist()).toEqual([]);
+  });
+
+  it("extracts identifiers from COMMERCIAL_ALLOWLIST_LICENSES source", () => {
+    const parsed = parseCommercialAllowlistFromSource(`
+      export const COMMERCIAL_ALLOWLIST_LICENSES = [
+        "LicenseRef-FirstParty-ClientData",
+        // comment with "ignored"
+        "CC-BY-4.0",
+      ] as const;
+    `);
+    expect(parsed).toEqual(["LicenseRef-FirstParty-ClientData", "CC-BY-4.0"]);
+  });
+
+  it("reports missing, extra, and duplicate identifiers", () => {
+    const errors = verifyAllowlistMatch(
+      ["MIT", "MIT", "proprietary-consented"],
+      ["MIT", "CC0-1.0"]
+    );
+    expect(errors).toHaveLength(3);
+    expect(errors.some((e) => e.includes("Duplicate") && e.includes("MIT"))).toBe(true);
+    expect(errors.some((e) => e.includes("Missing") && e.includes("CC0-1.0"))).toBe(true);
+    expect(errors.some((e) => e.includes("Disallowed") && e.includes("proprietary-consented"))).toBe(true);
+  });
+});
 
 describe("npm production license allowlist gate", () => {
   it("passes on the repository package-lock.json", () => {
