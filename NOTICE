@@ -24,15 +24,22 @@ This product includes software and model artifacts developed by third parties:
 
 4. Glyph OCR Models (`glyph-core.int8.onnx`, `charset.json`, `ne-char5.lm`)
    Copyright 2026 Glyph OCR Contributors
-   License: Apache License, Version 2.0
 
-   - Nepali Character 5-Gram Language Model (`ne-char5.lm`)
-     Built exclusively from commercially permissive corpora:
+   - Nepali Character 5-Gram Language Model (`ne-char5.lm`) and Charset (`charset.json`)
+     License: Apache License, Version 2.0
+     `ne-char5.lm` is built exclusively from commercially permissive corpora:
      - `CohleM/english-to-nepali` (Apache License, Version 2.0)
      - `Someman/news_nepali` (MIT License)
 
-   - Commercial-Safe Training Mix Dataset Attribution (CC BY 4.0)
-     Permissive datasets requiring attribution under CC BY 4.0:
+   - OCR Recognizer Weights (`glyph-core.int8.onnx`, 6.44 MB `v4-breakthrough-v2`)
+     Status: Pre-commercial / research-only checkpoint (not yet replaced by a
+     verified commercial-safe clean-room export; lacks verified commercial
+     ONNX `metadata_props` provenance). This checkpoint is not licensed as an
+     Apache-2.0 commercial-safe training mix and must be replaced by a verified
+     commercial export before commercial distribution.
+
+   - Upstream CC BY 4.0 Dataset Attribution (Glyph OCR)
+     Permissive datasets used in Glyph OCR requiring attribution under CC BY 4.0:
      - `bibekworks/nepali-gray-50k` (CC BY 4.0)
      - `rushdaismailaslami/handwritten-devanagari-character-and-word-dataset` (CC BY 4.0)
      - `HumynLabs/Handwritten-Physics-Notes-Dataset` (CC BY 4.0)

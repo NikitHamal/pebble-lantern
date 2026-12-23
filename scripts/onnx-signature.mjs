@@ -6,6 +6,10 @@
  * ONNX protobuf field numbers used (from onnx.proto):
  *   ModelProto:
  *     7  -> graph (GraphProto, wire type 2)
+ *     14 -> metadata_props (repeated StringStringEntryProto, wire type 2)
+ *   StringStringEntryProto:
+ *     1  -> key (string, wire type 2)
+ *     2  -> value (string, wire type 2)
  *   GraphProto:
  *     1  -> node (repeated NodeProto, wire type 2)
  *     5  -> initializer (repeated TensorProto, wire type 2)
@@ -98,12 +102,39 @@ function readStringField(buf, start, end, targetField) {
   return null;
 }
 
+function readMetadataEntry(buf, start, end) {
+  let pos = start;
+  let key = null;
+  let value = "";
+  while (pos < end) {
+    const tag = readVarint(buf, pos, end);
+    const fieldNumber = Math.floor(tag.value / 8);
+    const wireType = tag.value & 7;
+    pos = tag.pos;
+    if ((fieldNumber === 1 || fieldNumber === 2) && wireType === 2) {
+      const len = readVarint(buf, pos, end);
+      const next = len.pos + len.value;
+      if (len.value < 0 || next > end) {
+        throw new Error("Invalid ONNX protobuf: metadata_props string exceeds buffer bounds.");
+      }
+      const decoded = textDecoder.decode(buf.subarray(len.pos, next));
+      if (fieldNumber === 1) key = decoded;
+      else value = decoded;
+      pos = next;
+    } else {
+      pos = skipField(buf, pos, end, wireType);
+    }
+  }
+  return key !== null ? { key, value } : null;
+}
+
 /**
  * Parses an ONNX ModelProto buffer and returns its graph input names
- * (excluding initializers), output names, and operator type counts.
+ * (excluding initializers), output names, operator type counts, and
+ * top-level metadata_props key/value pairs.
  *
  * @param {Uint8Array | ArrayBuffer | ArrayBufferView} modelBytes
- * @returns {{ inputs: string[], outputs: string[], opCounts: Record<string, number> }}
+ * @returns {{ inputs: string[], outputs: string[], opCounts: Record<string, number>, metadataProps: Record<string, string> }}
  */
 export function inspectOnnxGraphSignature(modelBytes) {
   const buf = toUint8Array(modelBytes);
@@ -113,6 +144,7 @@ export function inspectOnnxGraphSignature(modelBytes) {
 
   let graphStart = -1;
   let graphEnd = -1;
+  const metadataProps = Object.create(null);
   let pos = 0;
   const end = buf.byteLength;
 
@@ -130,9 +162,21 @@ export function inspectOnnxGraphSignature(modelBytes) {
       }
       graphStart = len.pos;
       graphEnd = next;
-      break;
+      pos = next;
+    } else if (fieldNumber === 14 && wireType === 2) {
+      const len = readVarint(buf, pos, end);
+      const next = len.pos + len.value;
+      if (len.value < 0 || next > end) {
+        throw new Error("Invalid ONNX protobuf: metadata_props field exceeds buffer bounds.");
+      }
+      const entry = readMetadataEntry(buf, len.pos, next);
+      if (entry) {
+        metadataProps[entry.key] = entry.value;
+      }
+      pos = next;
+    } else {
+      pos = skipField(buf, pos, end, wireType);
     }
-    pos = skipField(buf, pos, end, wireType);
   }
 
   if (graphStart === -1) {
@@ -185,6 +229,7 @@ export function inspectOnnxGraphSignature(modelBytes) {
     inputs,
     outputs,
     opCounts: { ...opCounts },
+    metadataProps: { ...metadataProps },
   };
 }
 
@@ -237,4 +282,78 @@ export function assertOnnxGraphSignature(
   }
 
   return signature;
+}
+
+function parseBoolFlag(value) {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const norm = value.trim().toLowerCase();
+    if (norm === "true" || norm === "1" || norm === "yes") return true;
+    if (norm === "false" || norm === "0" || norm === "no") return false;
+  }
+  return null;
+}
+
+/**
+ * Validates that an ONNX model carries verified commercial provenance in its
+ * top-level `metadata_props` (`commercial_eligible="true"` and valid JSON
+ * `license_provenance` with `commercial_eligible: true`).
+ *
+ * @param {Uint8Array | ArrayBuffer | ArrayBufferView | { metadataProps?: Record<string, string> }} modelBytesOrSignature
+ * @param {string} [assetName]
+ * @returns {{ commercial_eligible: boolean, license_provenance: Record<string, unknown>, metadataProps: Record<string, string> }}
+ */
+export function assertOnnxCommercialProvenance(
+  modelBytesOrSignature,
+  assetName = "glyph-core.int8.onnx"
+) {
+  const metadataProps =
+    modelBytesOrSignature &&
+    typeof modelBytesOrSignature === "object" &&
+    !(modelBytesOrSignature instanceof Uint8Array) &&
+    !(modelBytesOrSignature instanceof ArrayBuffer) &&
+    !ArrayBuffer.isView(modelBytesOrSignature) &&
+    "metadataProps" in modelBytesOrSignature
+      ? modelBytesOrSignature.metadataProps ?? {}
+      : inspectOnnxGraphSignature(modelBytesOrSignature).metadataProps;
+
+  const commFlag = parseBoolFlag(metadataProps.commercial_eligible);
+  if (commFlag !== true) {
+    throw new Error(
+      `ONNX commercial provenance check failed for ${assetName}: metadata_props lacks commercial_eligible="true" (got ${JSON.stringify(metadataProps.commercial_eligible ?? null)}).`
+    );
+  }
+
+  const rawProv = metadataProps.license_provenance;
+  if (!rawProv || typeof rawProv !== "string") {
+    throw new Error(
+      `ONNX commercial provenance check failed for ${assetName}: metadata_props is missing "license_provenance".`
+    );
+  }
+
+  let provenance;
+  try {
+    provenance = JSON.parse(rawProv);
+  } catch (err) {
+    throw new Error(
+      `ONNX commercial provenance check failed for ${assetName}: malformed metadata_props["license_provenance"] JSON (${err instanceof Error ? err.message : String(err)}).`
+    );
+  }
+
+  if (
+    !provenance ||
+    typeof provenance !== "object" ||
+    Array.isArray(provenance) ||
+    parseBoolFlag(provenance.commercial_eligible) !== true
+  ) {
+    throw new Error(
+      `ONNX commercial provenance check failed for ${assetName}: license_provenance does not mark commercial_eligible=true.`
+    );
+  }
+
+  return {
+    commercial_eligible: true,
+    license_provenance: provenance,
+    metadataProps,
+  };
 }
