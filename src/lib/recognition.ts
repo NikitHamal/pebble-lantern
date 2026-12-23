@@ -358,13 +358,20 @@ export function makeGroups(chars: string): Groups {
   return g;
 }
 
+export type SpanLock = {
+  start: number;
+  end: number;
+  script: "lat" | "dev" | null;
+  digits: "ascii" | "dev" | null;
+};
+
 function decodeWithProbs(
   d: Float32Array,
   T: number,
   K: number,
   g: Groups,
   relaxOrtho = false
-): { ids: Int32Array; P: Float32Array; logNorm: Float64Array } {
+): { ids: Int32Array; P: Float32Array; logNorm: Float64Array; spanLocks: SpanLock[] } {
   const P = new Float32Array(T * K);
   const ids = new Int32Array(T);
   const logNorm = new Float64Array(T);
@@ -416,6 +423,7 @@ function decodeWithProbs(
       st = t + 1;
     }
   }
+  const spanLocks: SpanLock[] = [];
   for (const [a, b] of segs) {
     const em: number[] = [];
     for (let t = a; t < b; t++) if (ids[t] !== 0) em.push(ids[t]);
@@ -429,20 +437,30 @@ function decodeWithProbs(
     else if (hasLat && hasDev) script = mass(a, b, g.lat) > mass(a, b, g.dev) ? "lat" : "dev";
     else if (!hasDev && hasDd && !hasAd && em.length <= 2 && mass(a, b, g.lat) >= 0.3 * mass(a, b, g.ddig))
       script = "lat";
+    else if (hasDev && !hasLat) script = "dev";
     if (script === "lat") rearg(a, b, (k) => g.dev.has(k) || g.ddig.has(k));
-    else if (script === "dev") rearg(a, b, (k) => g.lat.has(k));
+    else if (script === "dev" && hasLat) rearg(a, b, (k) => g.lat.has(k));
     let hasA = false,
       hasD = false;
     for (let t = a; t < b; t++) {
       if (g.adig.has(ids[t])) hasA = true;
       if (g.ddig.has(ids[t])) hasD = true;
     }
+    let digits: "ascii" | "dev" | null = null;
     if (hasA && hasD) {
       const keepAscii = mass(a, b, g.adig) >= mass(a, b, g.ddig);
       rearg(a, b, (k) => (keepAscii ? g.ddig.has(k) : g.adig.has(k)));
+      digits = keepAscii ? "ascii" : "dev";
+    } else if (hasA) {
+      digits = "ascii";
+    } else if (hasD) {
+      digits = "dev";
+    }
+    if (script !== null || digits !== null) {
+      spanLocks.push({ start: a, end: b, script, digits });
     }
   }
-  if (relaxOrtho) return { ids, P, logNorm };
+  if (relaxOrtho) return { ids, P, logNorm, spanLocks };
 
   const illegal = (prev: number, cur: number) => {
     if (cur === 0) return false;
@@ -513,7 +531,7 @@ function decodeWithProbs(
     }
     if (!fixed) break;
   }
-  return { ids, P, logNorm };
+  return { ids, P, logNorm, spanLocks };
 }
 
 export function scriptDecode(
@@ -536,7 +554,75 @@ export type DecodedSummaryWithProbs = DecodedSummary & {
   ids: Int32Array;
   probs: Float32Array;
   logNorm: Float64Array;
+  spanLocks: SpanLock[];
 };
+
+/** Builds per-frame log-softmax probabilities masked by `spanLocks` for `beamDecode`.
+ *  - Locked Latin spans block Devanagari characters and Devanagari digits.
+ *  - Locked ASCII-digit spans block Devanagari digits (and Devanagari characters unless the span is also Devanagari).
+ *  - Locked Devanagari-digit spans block ASCII digits.
+ *  - Locked Devanagari spans block Latin letters.
+ *  Blank (0), space, and unmasked frames remain untouched so cross-word context and space recovery stay intact. */
+export function buildMaskedLogProbs(
+  logits: Float32Array,
+  logNorm: Float64Array,
+  T: number,
+  K: number,
+  g: Groups,
+  spanLocks: readonly SpanLock[]
+): Float32Array {
+  const logProbs = new Float32Array(T * K);
+  let si = 0;
+  for (let t = 0; t < T; t++) {
+    while (si < spanLocks.length && spanLocks[si].end <= t) si++;
+    const lock = si < spanLocks.length && t >= spanLocks[si].start ? spanLocks[si] : null;
+    const base = t * K;
+    if (!lock) {
+      const norm = logNorm[t];
+      for (let k = 0; k < K; k++) {
+        logProbs[base + k] = logits[base + k] - norm;
+      }
+      continue;
+    }
+    const banDev = lock.script === "lat" || (lock.digits === "ascii" && lock.script !== "dev");
+    const banDdig = lock.script === "lat" || lock.digits === "ascii";
+    const banAdig = lock.digits === "dev";
+    const banLat = lock.script === "dev";
+    let maxVal = -Infinity;
+    for (let k = 0; k < K; k++) {
+      const banned =
+        (banDev && g.dev.has(k)) ||
+        (banDdig && g.ddig.has(k)) ||
+        (banAdig && g.adig.has(k)) ||
+        (banLat && g.lat.has(k));
+      if (!banned) {
+        const v = logits[base + k];
+        if (v > maxVal) maxVal = v;
+      }
+    }
+    let sumExp = 0;
+    for (let k = 0; k < K; k++) {
+      const banned =
+        (banDev && g.dev.has(k)) ||
+        (banDdig && g.ddig.has(k)) ||
+        (banAdig && g.adig.has(k)) ||
+        (banLat && g.lat.has(k));
+      if (!banned) {
+        sumExp += Math.exp(logits[base + k] - maxVal);
+      }
+    }
+    const maskedNorm = maxVal + Math.log(sumExp);
+    for (let k = 0; k < K; k++) {
+      const banned =
+        (banDev && g.dev.has(k)) ||
+        (banDdig && g.ddig.has(k)) ||
+        (banAdig && g.adig.has(k)) ||
+        (banLat && g.lat.has(k));
+      logProbs[base + k] = banned ? -Infinity : logits[base + k] - maskedNorm;
+    }
+  }
+  return logProbs;
+}
 
 export type DevanagariScriptGateResult = {
   allowLm: boolean;
@@ -633,7 +719,7 @@ export function decodeAndSummarizeWithProbs(
   chars: string,
   relaxOrtho = false
 ): DecodedSummaryWithProbs {
-  const { ids, P, logNorm } = decodeWithProbs(d, T, K, g, relaxOrtho);
+  const { ids, P, logNorm, spanLocks } = decodeWithProbs(d, T, K, g, relaxOrtho);
   const vocabulary = Array.from(chars);
   let prev = 0,
     text = "",
@@ -664,7 +750,7 @@ export function decodeAndSummarizeWithProbs(
   const score = nonBlank
     ? nonBlankLogp / nonBlank + (blank ? blankLogp / blank : 0)
     : -Infinity;
-  return { text: text.normalize("NFC"), conf: n ? conf / n : 0, score, ids, probs: P, logNorm };
+  return { text: text.normalize("NFC"), conf: n ? conf / n : 0, score, ids, probs: P, logNorm, spanLocks };
 }
 
 /** Single-pass CTC decode and path scoring reusing softmax probabilities from `scriptDecode`.

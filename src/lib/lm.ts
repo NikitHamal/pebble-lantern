@@ -811,27 +811,47 @@ export function ctcAlignSummary(
 
   let s = endState;
   let sumProb = 0;
+  let runStarts = 0;
   let nonBlank = 0;
   let nonBlankLogp = 0;
   let blank = 0;
   let blankLogp = 0;
   for (let t = T - 1; t >= 0; t--) {
     const cls = ext[s];
+    const prevS = t > 0 ? bp[t * S + s] : -1;
     const lp = logProb(t, cls);
     if (cls !== 0) {
-      sumProb += probs[t * K + cls];
+      if (t === 0 || prevS !== s) {
+        sumProb += probs[t * K + cls];
+        runStarts++;
+      }
       nonBlank++;
       nonBlankLogp += lp;
     } else {
       blank++;
       blankLogp += lp;
     }
-    s = bp[t * S + s];
+    s = prevS;
   }
-  const conf = nonBlank > 0 ? sumProb / nonBlank : 0;
+  const conf = runStarts > 0 ? sumProb / runStarts : 0;
   const score =
     nonBlank > 0 ? nonBlankLogp / nonBlank + (blank > 0 ? blankLogp / blank : 0) : -Infinity;
   return { conf, score };
+}
+
+/** Per-character mean CharLM log-probability for `text`, matching `beamDecode` prefix scoring.
+ *  Length-normalized by emitted character count so scores stay comparable across crop widths. */
+export function meanLmLogProb(text: string, lm: CharLM): number {
+  const chars = Array.from(text);
+  if (chars.length === 0) return 0;
+  let prefix = "";
+  let sum = 0;
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    sum += lm.logp(prefix, ch);
+    prefix += ch;
+  }
+  return sum / chars.length;
 }
 
 /** Beam-aligned confidence via CTC forced Viterbi alignment of `text` against probabilities (T, K).

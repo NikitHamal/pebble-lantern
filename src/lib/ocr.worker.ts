@@ -39,9 +39,10 @@ import {
 import { boundedSize } from "./limits";
 import type { PageRotation } from "./pageRotation";
 import { orderRegions } from "./layout";
-import { beamDecode, CharLM, ctcAlignSummary, isIllegalDevaTransition } from "./lm";
+import { beamDecode, CharLM, ctcAlignSummary, isIllegalDevaTransition, meanLmLogProb } from "./lm";
 import {
   borderMedianGrey,
+  buildMaskedLogProbs,
   computeRetryCrop,
   computeSegmentOverlaps,
   decodeAndSummarizeWithProbs,
@@ -893,14 +894,7 @@ export async function decodeLogitsWithOptionalBeam(
   if (!lm) {
     return greedyResult;
   }
-  const logProbs = new Float32Array(steps * K);
-  for (let t = 0; t < steps; t++) {
-    const base = t * K;
-    const norm = greedy.logNorm[t];
-    for (let k = 0; k < K; k++) {
-      logProbs[base + k] = slice[base + k] - norm;
-    }
-  }
+  const logProbs = buildMaskedLogProbs(slice, greedy.logNorm, steps, K, m.groups, greedy.spanLocks);
   const beamText = beamDecode(logProbs, steps, K, m.chars, lm, {
     alpha: LM_BEAM_ALPHA,
     beta: LM_BEAM_BETA,
@@ -908,13 +902,20 @@ export async function decodeLogitsWithOptionalBeam(
     illegalFn: relaxOrtho ? null : isIllegalDevaTransition,
   });
   if (!beamText.trim()) {
-    return greedyResult;
+    const lmTerm = greedy.text.trim() ? LM_BEAM_ALPHA * meanLmLogProb(greedy.text, lm) : 0;
+    return {
+      text: greedy.text,
+      conf: greedy.conf,
+      score: Number.isFinite(greedy.score) ? greedy.score + lmTerm : greedy.score,
+    };
   }
   const aligned = ctcAlignSummary(greedy.probs, steps, K, beamText, m.chars);
+  const baseScore = Number.isFinite(aligned.score) ? aligned.score : greedy.score;
+  const lmTerm = LM_BEAM_ALPHA * meanLmLogProb(beamText, lm);
   return {
     text: beamText,
     conf: aligned.conf > 0 ? aligned.conf : greedy.conf,
-    score: Number.isFinite(aligned.score) ? aligned.score : greedy.score,
+    score: Number.isFinite(baseScore) ? baseScore + lmTerm : baseScore,
   };
 }
 
