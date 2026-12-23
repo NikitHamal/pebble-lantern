@@ -172,6 +172,25 @@ describe("Shared field normalization consistency across parsing, line assignment
     expect(normalizeFieldValue("totalPaid", "रु.").patch.english).toBe("");
     expect(normalizeFieldValue("taxableIncome", "NPR").patch.english).toBe("");
   });
+
+  it("normalizes danda/slash decimals, ।- terminators, and trailing मात्र for totalPaid, taxableIncome, and taxPaid", () => {
+    const dandaPaid = normalizeFieldValue("totalPaid", "रु. २५,०००।००");
+    expect(dandaPaid.patch.english).toBe("NPR 25,000.00");
+    expect(dandaPaid.derivedPatches?.amountWords?.english).toBe("Nepalese Rupees Twenty Five Thousand Only");
+
+    const slashPaid = normalizeFieldValue("totalPaid", "रु. २५,०००/५० मात्र");
+    expect(slashPaid.patch.english).toBe("NPR 25,000.50");
+    expect(slashPaid.derivedPatches?.amountWords?.english).toBe(
+      "Nepalese Rupees Twenty Five Thousand and Fifty Paisa Only"
+    );
+
+    const dandaDashPaid = normalizeFieldValue("totalPaid", "रू. ५०,०००।- मात्र");
+    expect(dandaDashPaid.patch.english).toBe("NPR 50,000");
+    expect(dandaDashPaid.derivedPatches?.amountWords?.english).toBe("Nepalese Rupees Fifty Thousand Only");
+
+    expect(normalizeFieldValue("taxableIncome", "५,००,०००।००").patch.english).toBe("NPR 5,00,000.00");
+    expect(normalizeFieldValue("taxPaid", "२५,५००।-").patch.english).toBe("NPR 25,500");
+  });
 });
 
 describe("Raw Nepali typing preservation and blur/Enter commit", () => {

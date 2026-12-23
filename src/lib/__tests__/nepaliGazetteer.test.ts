@@ -341,6 +341,23 @@ describe("nprToWords", () => {
     expect(twentyArabWithPaisa).toBe("Nepalese Rupees Two Thousand Crore and Seventy Five Paisa Only");
     expect(twentyArabWithPaisa).not.toContain("undefined");
   });
+
+  it("normalizes danda/slash paisa decimals, ।- terminators, and trailing मात्र without 100x inflation", () => {
+    expect(nprToWords("रु. २५,०००।००")).toBe("Nepalese Rupees Twenty Five Thousand Only");
+    expect(nprToWords("रु. २५,०००।५०")).toBe("Nepalese Rupees Twenty Five Thousand and Fifty Paisa Only");
+    expect(nprToWords("रु. २५,०००।५")).toBe("Nepalese Rupees Twenty Five Thousand and Fifty Paisa Only");
+    expect(nprToWords("रु. २५,०००/००")).toBe("Nepalese Rupees Twenty Five Thousand Only");
+    expect(nprToWords("रु. २५,०००/५०")).toBe("Nepalese Rupees Twenty Five Thousand and Fifty Paisa Only");
+    expect(nprToWords("रू. १,५००।-")).toBe("Nepalese Rupees One Thousand Five Hundred Only");
+    expect(nprToWords("रू. ५०,०००।- मात्र")).toBe("Nepalese Rupees Fifty Thousand Only");
+    expect(nprToWords("रु. ५०,०००/- मात्र")).toBe("Nepalese Rupees Fifty Thousand Only");
+    expect(nprToWords("रु. ५०,००० मात्र")).toBe("Nepalese Rupees Fifty Thousand Only");
+    expect(nprToWords("रु. ५०,००० मात्रै")).toBe("Nepalese Rupees Fifty Thousand Only");
+    expect(nprToWords("रु. २५,०००।५० मात्र")).toBe("Nepalese Rupees Twenty Five Thousand and Fifty Paisa Only");
+    expect(nprToWords("रु. ०।५०")).toBe("Nepalese Rupees Fifty Paisa Only");
+    expect(nprToWords("रु. ०।००")).toBe("");
+    expect(nprToWords("रू. ।-")).toBe("");
+  });
 });
 
 describe("formatNprAmount", () => {
@@ -361,9 +378,26 @@ describe("formatNprAmount", () => {
     expect(formatNprAmount("")).toBe("");
     expect(formatNprAmount("रु.")).toBe("");
     expect(formatNprAmount("रू. /-")).toBe("");
+    expect(formatNprAmount("रू. ।-")).toBe("");
+    expect(formatNprAmount("रू. ।- मात्र")).toBe("");
     expect(formatNprAmount("रुपैयाँ")).toBe("");
     expect(formatNprAmount("NPR")).toBe("");
     expect(formatNprAmount("Rs. /-")).toBe("");
+  });
+
+  it("normalizes danda/slash paisa decimals, ।- terminators, and trailing मात्र/मात्रै", () => {
+    expect(formatNprAmount("रु. २५,०००।००")).toBe("NPR 25,000.00");
+    expect(formatNprAmount("रु. २५,०००।५०")).toBe("NPR 25,000.50");
+    expect(formatNprAmount("रु. २५,०००।५")).toBe("NPR 25,000.5");
+    expect(formatNprAmount("रु. २५,०००/००")).toBe("NPR 25,000.00");
+    expect(formatNprAmount("रु. २५,०००/५०")).toBe("NPR 25,000.50");
+    expect(formatNprAmount("रू. १,५००।-")).toBe("NPR 1,500");
+    expect(formatNprAmount("रू. ५०,०००।- मात्र")).toBe("NPR 50,000");
+    expect(formatNprAmount("रु. ५०,०००/- मात्र")).toBe("NPR 50,000");
+    expect(formatNprAmount("रु. ५०,००० मात्र")).toBe("NPR 50,000");
+    expect(formatNprAmount("रु. ५०,००० मात्रै")).toBe("NPR 50,000");
+    expect(formatNprAmount("रु. २५,०००।५० मात्र")).toBe("NPR 25,000.50");
+    expect(formatNprAmount("५,००,०००।००")).toBe("NPR 5,00,000.00");
   });
 });
 

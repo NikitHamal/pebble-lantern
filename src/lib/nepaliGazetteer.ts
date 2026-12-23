@@ -1582,25 +1582,29 @@ export function formatBsDateWithAd(bsInput: string, adOverride?: string): string
 
 const NPR_PREFIX_RE = /(?:रुपैयाँ|रुपैया|रु\.?|रू\.?|NRs\.?|Rs\.?|NPR\.?)/gi;
 
-/** Format an NPR amount string into canonical "NPR <amount>" without duplicate prefixes or trailing "/-". */
-export function formatNprAmount(amountStr: string): string {
-  const cleaned = neDigitsToAscii(amountStr)
+function normalizeNprNumeric(amountStr: string): string {
+  return neDigitsToAscii(amountStr)
     .replace(NPR_PREFIX_RE, "")
-    .replace(/\/-.*$/, "")
+    .replace(/(?:\/-|।-).*$/, "")
+    .replace(/\s*मात्रै?(?:\s*।)?\s*$/, "")
     .replace(/^[\s:]+/, "")
-    .trim();
+    .trim()
+    .replace(/(\d)[।/](\d{1,2})$/, "$1.$2");
+}
+
+/** Format an NPR amount string into canonical "NPR <amount>" without duplicate prefixes or trailing terminators. */
+export function formatNprAmount(amountStr: string): string {
+  const cleaned = normalizeNprNumeric(amountStr);
   if (!cleaned || !/\d/.test(cleaned)) return "";
   return `NPR ${cleaned}`;
 }
 
 /** Convert NPR numeric amount to official English legal words. */
 export function nprToWords(amountStr: string): string {
-  const stripped = neDigitsToAscii(amountStr)
-    .replace(NPR_PREFIX_RE, "")
-    .replace(/\/-.*$/, "")
+  const cleaned = normalizeNprNumeric(amountStr)
     .replace(/,/g, "")
-    .trim();
-  const cleaned = stripped.replace(/[^\d.]/g, "").replace(/^\.+/, "");
+    .replace(/[^\d.]/g, "")
+    .replace(/^\.+/, "");
   if (!cleaned) return "";
 
   const [intPart = "", fracPart = ""] = cleaned.split(".");
