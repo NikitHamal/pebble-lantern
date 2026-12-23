@@ -943,6 +943,7 @@ export type TableCellResult = {
   confidence?: number;
   rawConfidence?: number;
   usedPadTta?: boolean;
+  review?: boolean;
   initialRawOcr?: string;
   userEdited?: boolean;
 };
@@ -979,6 +980,7 @@ export function ensureTableCells(table: TableResult): TableCellResult[] {
       ...(c.confidence !== undefined ? { confidence: c.confidence } : {}),
       ...(c.rawConfidence !== undefined ? { rawConfidence: c.rawConfidence } : {}),
       ...(c.usedPadTta !== undefined ? { usedPadTta: c.usedPadTta } : {}),
+      ...(c.review !== undefined ? { review: c.review } : {}),
       ...(c.initialRawOcr !== undefined ? { initialRawOcr: c.initialRawOcr } : {}),
       ...(c.userEdited !== undefined ? { userEdited: c.userEdited } : {}),
     }));

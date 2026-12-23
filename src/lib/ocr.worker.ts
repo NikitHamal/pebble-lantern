@@ -1782,6 +1782,11 @@ if (typeof self !== "undefined") {
                 : undefined;
             const usedPadTta =
               linesForMeta.length > 0 ? linesForMeta.some((l) => Boolean(l.usedPadTta)) : undefined;
+            const review =
+              linesForMeta.length > 0
+                ? linesForMeta.some((l) => Boolean(l.review)) ||
+                  (confidence !== undefined && confidence < REVIEW_CONFIDENCE_THRESHOLD)
+                : undefined;
 
             cellResults.push({
               row: cell.row,
@@ -1794,6 +1799,7 @@ if (typeof self !== "undefined") {
               ...(confidence !== undefined ? { confidence } : {}),
               ...(rawConfidence !== undefined ? { rawConfidence } : {}),
               ...(usedPadTta !== undefined ? { usedPadTta } : {}),
+              ...(review !== undefined ? { review } : {}),
               initialRawOcr: text,
               userEdited: false,
             });

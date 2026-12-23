@@ -2,7 +2,15 @@
    from unclear text. The field list and the document both show these. */
 import type { ExtractedField } from "./docMeta";
 import { isAssumed, type CertificatePageInput } from "./fieldMerge";
-import { neDigitsToAscii, parseAdDate } from "./nepaliGazetteer";
+import {
+  BS_UNAMBIGUOUS_YEAR_MIN,
+  bsToAd,
+  isLikelyBsDate,
+  neDigitsToAscii,
+  parseAdDate,
+  parseBsDate,
+} from "./nepaliGazetteer";
+import { REVIEW_CONFIDENCE_THRESHOLD } from "./recognition";
 
 export interface FieldReading {
   page: number;
@@ -53,14 +61,64 @@ function editDistance(a: string, b: string): number {
   return row[b.length];
 }
 
-const adOf = (value: string) => parseAdDate(value.match(/\(([^)]+)\)/)?.[1] ?? value);
+type CalendarDate = { year: number; month: number; day: number; calendar: "ad" | "bs" };
+
+const EXPLICIT_AD_RE = /(?<![A-Za-z])(?:A\.?\s*D\.?|C\.?\s*E\.?)(?![A-Za-z])|ई\.?\s*सं\.?/i;
+const EXPLICIT_BS_RE = /(?<![A-Za-z])B\.?\s*S\.?(?![A-Za-z])|वि\.?\s*सं\.?|बि\.?\s*सं\.?/i;
+
+function resolveDate(value: string): CalendarDate | null {
+  const paren = value.match(/\(([^)]+)\)/)?.[1];
+  if (paren) {
+    const resolvedParen = resolveDate(paren);
+    if (resolvedParen) return resolvedParen;
+  }
+
+  const trimmed = value.replace(/\([^)]*\)/g, " ").trim();
+  if (!trimmed) return null;
+
+  const isExplicitAd = EXPLICIT_AD_RE.test(trimmed);
+  const isBs = !isExplicitAd && (EXPLICIT_BS_RE.test(trimmed) || isLikelyBsDate(trimmed));
+
+  if (isBs) {
+    const bs = parseBsDate(trimmed);
+    if (bs) {
+      const converted = bsToAd(bs.iso);
+      const ad = converted ? parseAdDate(converted) : null;
+      if (ad) return { ...ad, calendar: "ad" };
+      return { year: bs.year, month: bs.month, day: bs.day, calendar: "bs" };
+    }
+    const fallback = parseAdDate(trimmed);
+    if (fallback) return { ...fallback, calendar: "bs" };
+    return null;
+  }
+
+  const ad = parseAdDate(trimmed);
+  if (ad) {
+    if (!isExplicitAd && ad.year >= BS_UNAMBIGUOUS_YEAR_MIN) {
+      const bsIso = `${ad.year}-${String(ad.month).padStart(2, "0")}-${String(ad.day).padStart(2, "0")}`;
+      const converted = bsToAd(bsIso);
+      const convertedAd = converted ? parseAdDate(converted) : null;
+      if (convertedAd) return { ...convertedAd, calendar: "ad" };
+      return { ...ad, calendar: "bs" };
+    }
+    return { ...ad, calendar: "ad" };
+  }
+
+  const bs = parseBsDate(trimmed);
+  if (bs) {
+    const converted = bsToAd(bs.iso);
+    const convertedAd = converted ? parseAdDate(converted) : null;
+    if (convertedAd) return { ...convertedAd, calendar: "ad" };
+    return { year: bs.year, month: bs.month, day: bs.day, calendar: "bs" };
+  }
+
+  return null;
+}
 
 function sameDate(a: string, b: string): boolean {
-  const [x, y] = [adOf(a), adOf(b)];
+  const [x, y] = [resolveDate(a), resolveDate(b)];
   if (!x || !y) return digits(a) === digits(b);
-  // A year this far ahead is B.S. on one side only, which cannot be compared.
-  if (Math.abs(x.year - y.year) > 50) return true;
-  return x.year === y.year && x.month === y.month && x.day === y.day;
+  return x.calendar === y.calendar && x.year === y.year && x.month === y.month && x.day === y.day;
 }
 
 export function sameReading(key: string, a: string, b: string): boolean {
@@ -81,11 +139,16 @@ const isEdited = (f: ExtractedField) => Boolean(f.userEdited || f.englishUserEdi
 function unclearPage(field: ExtractedField, pages: readonly CertificatePageInput[]): number | undefined {
   const box = field.sourceBox?.join();
   if (!box) return undefined;
-  return pages.find(
-    (pg) =>
-      pg.fields.some((f) => f.key === field.key && f.sourceBox?.join() === box) &&
-      Boolean(pg.lines?.some((line) => line.review && line.box.join() === box))
-  )?.page;
+  const matchingPage = pages.find((pg) =>
+    pg.fields.some((f) => f.key === field.key && f.sourceBox?.join() === box)
+  );
+  if (!matchingPage) return undefined;
+  if (field.sourceReview === true) return matchingPage.page;
+  if (field.sourceReview === false) return undefined;
+  const rawLineUnclear = Boolean(matchingPage.lines?.some((line) => line.review && line.box.join() === box));
+  const lowConfidence =
+    typeof field.sourceConfidence === "number" && field.sourceConfidence < REVIEW_CONFIDENCE_THRESHOLD;
+  return rawLineUnclear || lowConfidence ? matchingPage.page : undefined;
 }
 
 /**
