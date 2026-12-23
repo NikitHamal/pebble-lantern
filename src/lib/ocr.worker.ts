@@ -267,7 +267,7 @@ function post(msg: WorkerOut, transfer?: Transferable[]) {
   }
 }
 
-function deskewRgbaForWorker(
+export function deskewRgbaForWorker(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
@@ -288,7 +288,11 @@ function deskewRgbaForWorker(
       const dst = new OffscreenCanvas(outW, outH);
       const dctx = dst.getContext("2d", { willReadFrequently: true });
       if (sctx && dctx) {
-        sctx.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0);
+        const srcPixels: Uint8ClampedArray<ArrayBuffer> =
+          rgba.buffer instanceof ArrayBuffer
+            ? (rgba as Uint8ClampedArray<ArrayBuffer>)
+            : new Uint8ClampedArray(rgba);
+        sctx.putImageData(new ImageData(srcPixels, width, height), 0, 0);
         dctx.fillStyle = "#ffffff";
         dctx.fillRect(0, 0, outW, outH);
         dctx.save();
@@ -299,9 +303,9 @@ function deskewRgbaForWorker(
         dctx.rotate(rad);
         dctx.drawImage(src, -width / 2, -height / 2);
         dctx.restore();
-        const outData = dctx.getImageData(0, 0, outW, outH).data;
         src.width = 0;
         src.height = 0;
+        const outData = dctx.getImageData(0, 0, outW, outH).data;
         dst.width = 0;
         dst.height = 0;
         return { rgba: outData, width: outW, height: outH };
@@ -1418,166 +1422,253 @@ export async function checkCached(baseUrl: string): Promise<boolean> {
   }
 }
 
-if (typeof self !== "undefined") {
-(self as unknown as DedicatedWorkerGlobalScope).onmessage = async (ev: MessageEvent<WorkerIn>) => {
-  const msg = ev.data;
+type RunJobParams = {
+  jobId: number;
+  baseUrl: string;
+  width: number;
+  height: number;
+  mode: LayoutMode;
+  denoise: boolean;
+  suppressStamps: boolean;
+  enableDeskew: boolean;
+  enableAutoCrop: boolean;
+  enableAutoOrient: boolean;
+  enableBlurBoost: boolean;
+  enableTables: boolean;
+  useLm?: boolean;
+};
 
-  if (msg.type === "init") {
-    const cached = await checkCached(msg.baseUrl);
-    post({ type: "cache-status", cached });
-    return;
+type PreparePageParams = {
+  inputBuffer: ArrayBuffer;
+  jobId: number;
+  width: number;
+  height: number;
+  effectiveMode: Exclude<LayoutMode, "auto">;
+  denoise: boolean;
+  suppressStamps: boolean;
+  enableDeskew: boolean;
+  enableAutoCrop: boolean;
+  enableAutoOrient: boolean;
+  enableBlurBoost: boolean;
+  pendingModel: Promise<LoadedModel>;
+};
+
+type PreparedPage = {
+  rawGray: Uint8Array;
+  workW: number;
+  workH: number;
+};
+
+function toTransferableBuffer(view: Uint8ClampedArray): ArrayBuffer {
+  if (
+    view.buffer instanceof ArrayBuffer &&
+    view.byteOffset === 0 &&
+    view.byteLength === view.buffer.byteLength
+  ) {
+    return view.buffer;
+  }
+  return view.slice().buffer;
+}
+
+async function preparePageForInference(params: PreparePageParams): Promise<PreparedPage | null> {
+  const {
+    inputBuffer,
+    jobId,
+    width,
+    height,
+    effectiveMode,
+    denoise,
+    suppressStamps,
+    enableDeskew,
+    enableAutoCrop,
+    enableAutoOrient,
+    enableBlurBoost,
+    pendingModel,
+  } = params;
+
+  post({ type: "status", jobId, text: "Preparing & deskewing page…", downloadPct: null });
+  let workRgba: Uint8ClampedArray = new Uint8ClampedArray(inputBuffer);
+  let workW = width;
+  let workH = height;
+  let cropped = false;
+  let coarseRotation: PageRotation = 0;
+  let deskewAngle = 0;
+  let toSource: Affine = [1, 0, 0, 1, 0, 0];
+
+  if (effectiveMode !== "line") {
+    if (enableAutoCrop) {
+      const cropBox = detectSheetCropBox(workRgba, workW, workH);
+      if (cropBox) {
+        const croppedPage = cropRgba(workRgba, workW, workH, cropBox);
+        workRgba = croppedPage.rgba;
+        workW = croppedPage.width;
+        workH = croppedPage.height;
+        toSource = [1, 0, 0, 1, Math.round(cropBox[0]), Math.round(cropBox[1])];
+        cropped = true;
+      }
+    }
+
+    if (enableAutoOrient) {
+      const detectedRot = await detectCoarseOrientationForWorker(
+        workRgba,
+        workW,
+        workH,
+        pendingModel,
+        jobId
+      );
+      if (latestJobId !== jobId) return null;
+      if (detectedRot !== 0) {
+        const rotated = rotateRgbaOrthogonal(workRgba, workW, workH, detectedRot);
+        toSource = chain(undoTurn(detectedRot, workW, workH, rotated.width, rotated.height), toSource);
+        workRgba = rotated.rgba;
+        workW = rotated.width;
+        workH = rotated.height;
+        coarseRotation = detectedRot;
+      }
+    }
+
+    if (enableDeskew) {
+      const skew = estimateRgbaSkew(workRgba, workW, workH, 15);
+      if (Math.abs(skew) >= 0.5) {
+        const rotated = deskewRgbaForWorker(workRgba, workW, workH, -skew);
+        toSource = chain(undoTurn(-skew, workW, workH, rotated.width, rotated.height), toSource);
+        workRgba = rotated.rgba;
+        workW = rotated.width;
+        workH = rotated.height;
+        deskewAngle = skew;
+      }
+    }
   }
 
-  if (msg.type === "cancel") {
-    if (msg.jobId >= latestJobId) latestJobId = msg.jobId + 1;
-    return;
+  let lum: Uint8Array;
+  if (enableBlurBoost) {
+    const boostedRgba = applySoftBlurBoost(workRgba);
+    lum = suppressChromaticStamps(boostedRgba, workW, workH, { suppress: suppressStamps });
+    if (suppressStamps) whitenYellowPrint(boostedRgba, lum);
+  } else {
+    lum = suppressChromaticStamps(workRgba, workW, workH, { suppress: suppressStamps });
+    if (suppressStamps) whitenYellowPrint(workRgba, lum);
   }
 
-  if (msg.type === "run") {
-    const { jobId, baseUrl, width, height, mode, options } = msg;
-    latestJobId = jobId;
-    const rgba = new Uint8ClampedArray(msg.rgba);
-    const denoise = options?.denoise ?? true;
-    const suppressStamps = shouldSuppressStamps(mode, options?.suppressStamps ?? options?.suppressRed);
-    const enableDeskew = options?.deskew ?? true;
-    const enableAutoCrop = options?.autoCrop ?? enableDeskew;
-    const enableAutoOrient = options?.autoOrient ?? enableDeskew;
-    const enableBlurBoost = options?.blurBoost ?? msg.blurBoost ?? false;
-    const useLm = options?.useLm;
-    const loadLm = () => getLanguageModel(baseUrl);
+  if (effectiveMode !== "line" && (cropped || coarseRotation !== 0 || Math.abs(deskewAngle) >= 0.5)) {
+    if (latestJobId !== jobId) return null;
+    const preparedBuffer = toTransferableBuffer(workRgba);
+    post(
+      {
+        type: "prepared",
+        jobId,
+        deskewAngle,
+        width: workW,
+        height: workH,
+        rgba: preparedBuffer,
+        toSource,
+        ...(cropped ? { cropped: true } : {}),
+        ...(coarseRotation !== 0 ? { coarseRotation } : {}),
+      },
+      [preparedBuffer]
+    );
+  }
 
-    try {
-      if (!width || !height || rgba.length !== width * height * 4) {
-        throw new Error("Invalid page dimensions.");
-      }
+  const { fl: rawGray } = flatten(lum, workW, workH, denoise);
+  if (latestJobId !== jobId) return null;
+  return { rawGray, workW, workH };
+}
 
-      const tStart = performance.now();
-      const aspect = width / Math.max(1, height);
-      const effectiveMode: Exclude<LayoutMode, "auto"> =
-        mode !== "auto" ? mode : aspect > 4.2 && height < 220 ? "line" : "notebook";
+async function handleInitMessage(baseUrl: string): Promise<void> {
+  const cached = await checkCached(baseUrl);
+  post({ type: "cache-status", cached });
+}
 
-      if (!modelPromise) downloadProgress.register(MODEL_FILE, MODEL_BYTES);
-      if (effectiveMode !== "line" && !detectorPromise) downloadProgress.register(DET_FILE, DET_BYTES);
+async function runOcrJob(inputBuffer: ArrayBuffer | null, params: RunJobParams): Promise<void> {
+  const {
+    jobId,
+    baseUrl,
+    width,
+    height,
+    mode,
+    denoise,
+    suppressStamps,
+    enableDeskew,
+    enableAutoCrop,
+    enableAutoOrient,
+    enableBlurBoost,
+    enableTables,
+    useLm,
+  } = params;
+  latestJobId = jobId;
+  const loadLm = () => getLanguageModel(baseUrl);
 
-      const pendingModel = getModel(baseUrl, jobId);
-      pendingModel.catch(() => {});
-      const pendingDetector = effectiveMode !== "line" ? getDetector(baseUrl, jobId) : null;
-      pendingDetector?.catch(() => {});
-      if ((effectiveMode !== "line" || useLm === true) && useLm !== false) {
-        getLanguageModel(baseUrl).catch(() => {});
-      }
+  try {
+    const expectedBytes = width * height * 4;
+    if (!width || !height || !inputBuffer || inputBuffer.byteLength !== expectedBytes) {
+      inputBuffer = null;
+      throw new Error("Invalid page dimensions.");
+    }
 
-      post({ type: "status", jobId, text: "Preparing & deskewing page…", downloadPct: null });
-      let workRgba: Uint8ClampedArray = rgba;
-      let workW = width;
-      let workH = height;
-      let cropped = false;
-      let coarseRotation: PageRotation = 0;
-      let deskewAngle = 0;
-      let toSource: Affine = [1, 0, 0, 1, 0, 0];
+    const tStart = performance.now();
+    const aspect = width / Math.max(1, height);
+    const effectiveMode: Exclude<LayoutMode, "auto"> =
+      mode !== "auto" ? mode : aspect > 4.2 && height < 220 ? "line" : "notebook";
 
-      if (effectiveMode !== "line") {
-        if (enableAutoCrop) {
-          const cropBox = detectSheetCropBox(workRgba, workW, workH);
-          if (cropBox) {
-            const croppedPage = cropRgba(workRgba, workW, workH, cropBox);
-            workRgba = croppedPage.rgba;
-            workW = croppedPage.width;
-            workH = croppedPage.height;
-            toSource = [1, 0, 0, 1, Math.round(cropBox[0]), Math.round(cropBox[1])];
-            cropped = true;
-          }
-        }
+    if (!modelPromise) downloadProgress.register(MODEL_FILE, MODEL_BYTES);
+    if (effectiveMode !== "line" && !detectorPromise) downloadProgress.register(DET_FILE, DET_BYTES);
 
-        if (enableAutoOrient) {
-          const detectedRot = await detectCoarseOrientationForWorker(
-            workRgba,
-            workW,
-            workH,
-            pendingModel,
-            jobId
-          );
-          if (latestJobId !== jobId) return;
-          if (detectedRot !== 0) {
-            const rotated = rotateRgbaOrthogonal(workRgba, workW, workH, detectedRot);
-            toSource = chain(undoTurn(detectedRot, workW, workH, rotated.width, rotated.height), toSource);
-            workRgba = rotated.rgba;
-            workW = rotated.width;
-            workH = rotated.height;
-            coarseRotation = detectedRot;
-          }
-        }
+    const pendingModel = getModel(baseUrl, jobId);
+    pendingModel.catch(() => {});
+    const pendingDetector = effectiveMode !== "line" ? getDetector(baseUrl, jobId) : null;
+    pendingDetector?.catch(() => {});
+    if ((effectiveMode !== "line" || useLm === true) && useLm !== false) {
+      getLanguageModel(baseUrl).catch(() => {});
+    }
 
-        if (enableDeskew) {
-          const skew = estimateRgbaSkew(workRgba, workW, workH, 15);
-          if (Math.abs(skew) >= 0.5) {
-            const rotated = deskewRgbaForWorker(workRgba, workW, workH, -skew);
-            toSource = chain(undoTurn(-skew, workW, workH, rotated.width, rotated.height), toSource);
-            workRgba = rotated.rgba;
-            workW = rotated.width;
-            workH = rotated.height;
-            deskewAngle = skew;
-          }
-        }
+    const preparePromise = preparePageForInference({
+      inputBuffer,
+      jobId,
+      width,
+      height,
+      effectiveMode,
+      denoise,
+      suppressStamps,
+      enableDeskew,
+      enableAutoCrop,
+      enableAutoOrient,
+      enableBlurBoost,
+      pendingModel,
+    });
+    inputBuffer = null;
+    const prepared = await preparePromise;
+    if (!prepared || latestJobId !== jobId) return;
+    const { rawGray, workW, workH } = prepared;
+    const mapBox = (b: Box): Box => b;
 
-        if (cropped || coarseRotation !== 0 || Math.abs(deskewAngle) >= 0.5) {
-          if (latestJobId !== jobId) return;
-          const preparedBuffer = workRgba.slice().buffer;
-          post(
-            {
-              type: "prepared",
-              jobId,
-              deskewAngle,
-              width: workW,
-              height: workH,
-              rgba: preparedBuffer,
-              toSource,
-              ...(cropped ? { cropped: true } : {}),
-              ...(coarseRotation !== 0 ? { coarseRotation } : {}),
-            },
-            [preparedBuffer]
-          );
-        }
-      }
-      const mapBox = (b: Box): Box => b;
+    const rawResults: LineResult[] = [];
+    const droppedLines: LineResult[] = [];
+    const tableResults: TableResult[] = [];
+    const docBlocks: DocBlock[] = [];
 
-      if (enableBlurBoost) {
-        workRgba = applySoftBlurBoost(workRgba);
-      }
+    const mapLine = (rawLine: LineResult): LineResult => ({
+      ...rawLine,
+      box: mapBox(rawLine.box),
+      recognitionBox: rawLine.recognitionBox ? mapBox(rawLine.recognitionBox) : undefined,
+    });
 
-      const lum = suppressChromaticStamps(workRgba, workW, workH, { suppress: suppressStamps });
-      if (suppressStamps) whitenYellowPrint(workRgba, lum);
-      const { fl: rawGray } = flatten(lum, workW, workH, denoise);
+    if (effectiveMode === "line") {
+      const model = await pendingModel;
       if (latestJobId !== jobId) return;
-
-      const rawResults: LineResult[] = [];
-      const droppedLines: LineResult[] = [];
-      const tableResults: TableResult[] = [];
-      const docBlocks: DocBlock[] = [];
-
-      const mapLine = (rawLine: LineResult): LineResult => ({
-        ...rawLine,
-        box: mapBox(rawLine.box),
-        recognitionBox: rawLine.recognitionBox ? mapBox(rawLine.recognitionBox) : undefined,
-      });
-
-      if (effectiveMode === "line") {
-        const model = await pendingModel;
-        if (latestJobId !== jobId) return;
-        post({ type: "status", jobId, text: "Recognizing line…" });
-        const line = await recognizeBox(model, rawGray, workW, workH, [0, 0, workW, workH], false, UNPADDED_CROP, undefined, loadLm, useLm);
-        if (latestJobId !== jobId) return;
-        if (keepLine(line)) {
-          rawResults.push(line);
-          docBlocks.push({ box: line.box, text: line.text, kind: "prose" });
-          post({ type: "line", jobId, line });
-        } else {
-          droppedLines.push(line);
-        }
+      post({ type: "status", jobId, text: "Recognizing line…" });
+      const line = await recognizeBox(model, rawGray, workW, workH, [0, 0, workW, workH], false, UNPADDED_CROP, undefined, loadLm, useLm);
+      if (latestJobId !== jobId) return;
+      if (keepLine(line)) {
+        rawResults.push(line);
+        docBlocks.push({ box: line.box, text: line.text, kind: "prose" });
+        post({ type: "line", jobId, line });
       } else {
-        // 1. Detect bordered tables and erase their gridlines cleanly before recognition
-        const { tables: detectedTables, cleanGray } =
-          effectiveMode === "notebook" && options?.tables !== false ? detectTables(rawGray, workW, workH) : { tables: [], cleanGray: rawGray };
+        droppedLines.push(line);
+      }
+    } else {
+      // 1. Detect bordered tables and erase their gridlines cleanly before recognition
+      const { tables: detectedTables, cleanGray } =
+        effectiveMode === "notebook" && enableTables ? detectTables(rawGray, workW, workH) : { tables: [], cleanGray: rawGray };
 
         const det = await pendingDetector!;
         if (latestJobId !== jobId) return;
@@ -1850,6 +1941,40 @@ if (typeof self !== "undefined") {
         message: err instanceof Error ? err.message : "Failed to run on-device OCR.",
       });
     }
-  }
-};
+}
+
+if (typeof self !== "undefined") {
+  (self as unknown as DedicatedWorkerGlobalScope).onmessage = (ev: MessageEvent<WorkerIn>) => {
+    const msg = ev.data;
+
+    if (msg.type === "init") {
+      return handleInitMessage(msg.baseUrl);
+    }
+
+    if (msg.type === "cancel") {
+      if (msg.jobId >= latestJobId) latestJobId = msg.jobId + 1;
+      return;
+    }
+
+    if (msg.type === "run") {
+      const { jobId, baseUrl, width, height, mode, options } = msg;
+      const inputBuffer = msg.rgba;
+      const enableDeskew = options?.deskew ?? true;
+      return runOcrJob(inputBuffer, {
+        jobId,
+        baseUrl,
+        width,
+        height,
+        mode,
+        denoise: options?.denoise ?? true,
+        suppressStamps: shouldSuppressStamps(mode, options?.suppressStamps ?? options?.suppressRed),
+        enableDeskew,
+        enableAutoCrop: options?.autoCrop ?? enableDeskew,
+        enableAutoOrient: options?.autoOrient ?? enableDeskew,
+        enableBlurBoost: options?.blurBoost ?? msg.blurBoost ?? false,
+        enableTables: options?.tables !== false,
+        useLm: options?.useLm,
+      });
+    }
+  };
 }

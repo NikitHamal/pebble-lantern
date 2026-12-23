@@ -1,8 +1,34 @@
 import { createHash } from "node:crypto";
+import v8 from "node:v8";
+import vm from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { estimateRgbaSkew, rotateRgbaBounded } from "../detect";
 import { LIMITS } from "../limits";
 import { OcrClient } from "../ocrClient";
+
+v8.setFlagsFromString("--expose_gc");
+const forceGc = vm.runInNewContext("gc") as () => void;
+
+let onDetSessionRun: (() => Promise<void>) | null = null;
+let onRecSessionRun: (() => Promise<void>) | null = null;
+let onSuppressChromaticStamps: ((rgba: Uint8ClampedArray, lum: Uint8Array) => void) | null = null;
+
+vi.mock("../detect", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../detect")>();
+  return {
+    ...actual,
+    suppressChromaticStamps: (
+      rgba: Uint8ClampedArray,
+      w: number,
+      h: number,
+      opts?: Parameters<typeof actual.suppressChromaticStamps>[3]
+    ) => {
+      const lum = actual.suppressChromaticStamps(rgba, w, h, opts);
+      onSuppressChromaticStamps?.(rgba, lum);
+      return lum;
+    },
+  };
+});
 
 const CHARSET_JSON = JSON.stringify({
   chars: "abc",
@@ -61,6 +87,7 @@ vi.mock("onnxruntime-web/wasm", () => ({
           inputNames: ["x"],
           outputNames: ["prob"],
           run: vi.fn(async (feeds: Record<string, { dims: number[] }>) => {
+            if (onDetSessionRun) await onDetSessionRun();
             const [, , nh, nw] = feeds.x.dims;
             const prob = new Float32Array(nh * nw);
             for (let y = Math.floor(nh * 0.3); y < Math.floor(nh * 0.45); y++) {
@@ -75,9 +102,12 @@ vi.mock("onnxruntime-web/wasm", () => ({
       return {
         inputNames: ["input"],
         outputNames: ["output"],
-        run: vi.fn(async () => ({
-          output: { dims: [1, 2, 4], data: new Float32Array([-5, 5, -5, -5, 5, -5, -5, -5]) },
-        })),
+        run: vi.fn(async () => {
+          if (onRecSessionRun) await onRecSessionRun();
+          return {
+            output: { dims: [1, 2, 4], data: new Float32Array([-5, 5, -5, -5, 5, -5, -5, -5]) },
+          };
+        }),
       };
     },
   },
@@ -224,7 +254,11 @@ describe("ocr.worker prepared deskew message protocol", () => {
   });
 
   afterEach(() => {
+    onDetSessionRun = null;
+    onRecSessionRun = null;
+    onSuppressChromaticStamps = null;
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   async function loadWorker() {
@@ -295,6 +329,240 @@ describe("ocr.worker prepared deskew message protocol", () => {
 
     expect(posted.some((p) => p.msg.type === "prepared")).toBe(false);
     expect(posted.some((p) => p.msg.type === "done")).toBe(true);
+  });
+
+  it("passes rgba directly to ImageData without cloning and releases src before getImageData in deskewRgbaForWorker", async () => {
+    const events: string[] = [];
+    let imageDataInput: Uint8ClampedArray | null = null;
+    let srcCanvasInstance: { width: number; height: number } | null = null;
+    let dstCanvasInstance: { width: number; height: number } | null = null;
+
+    class FakeImageData {
+      constructor(
+        public data: Uint8ClampedArray,
+        public width: number,
+        public height: number
+      ) {
+        imageDataInput = data;
+      }
+    }
+
+    class FakeOffscreenCanvas {
+      private _w: number;
+      private _h: number;
+      readonly role: "src" | "dst";
+      constructor(width: number, height: number) {
+        this._w = width;
+        this._h = height;
+        if (!srcCanvasInstance) {
+          this.role = "src";
+          srcCanvasInstance = this;
+        } else {
+          this.role = "dst";
+          dstCanvasInstance = this;
+        }
+      }
+      get width() {
+        return this._w;
+      }
+      set width(v: number) {
+        this._w = v;
+        if (v === 0) events.push(`${this.role}.width=0`);
+      }
+      get height() {
+        return this._h;
+      }
+      set height(v: number) {
+        this._h = v;
+        if (v === 0) events.push(`${this.role}.height=0`);
+      }
+      getContext() {
+        return {
+          fillStyle: "",
+          putImageData: () => events.push(`${this.role}.putImageData`),
+          fillRect: () => {},
+          save: () => {},
+          translate: () => {},
+          scale: () => {},
+          rotate: () => {},
+          drawImage: () => events.push(`${this.role}.drawImage`),
+          restore: () => events.push(`${this.role}.restore`),
+          getImageData: (_x: number, _y: number, w: number, h: number) => {
+            events.push(`${this.role}.getImageData`);
+            return { data: new Uint8ClampedArray(w * h * 4) };
+          },
+        };
+      }
+    }
+
+    vi.stubGlobal("ImageData", FakeImageData);
+    vi.stubGlobal("OffscreenCanvas", FakeOffscreenCanvas);
+
+    vi.resetModules();
+    const { deskewRgbaForWorker } = await import("../ocr.worker");
+    const rgba = new Uint8ClampedArray(40 * 30 * 4);
+    rgba.fill(200);
+
+    const out = deskewRgbaForWorker(rgba, 40, 30, -5);
+    expect(imageDataInput).toBe(rgba);
+    expect(imageDataInput!.buffer).toBe(rgba.buffer);
+
+    const drawIdx = events.indexOf("dst.drawImage");
+    const srcWidthZeroIdx = events.indexOf("src.width=0");
+    const srcHeightZeroIdx = events.indexOf("src.height=0");
+    const getImageDataIdx = events.indexOf("dst.getImageData");
+    const dstWidthZeroIdx = events.indexOf("dst.width=0");
+    const dstHeightZeroIdx = events.indexOf("dst.height=0");
+
+    expect(drawIdx).toBeGreaterThanOrEqual(0);
+    expect(srcWidthZeroIdx).toBeGreaterThan(drawIdx);
+    expect(srcHeightZeroIdx).toBeGreaterThan(drawIdx);
+    expect(getImageDataIdx).toBeGreaterThan(srcWidthZeroIdx);
+    expect(getImageDataIdx).toBeGreaterThan(srcHeightZeroIdx);
+    expect(dstWidthZeroIdx).toBeGreaterThan(getImageDataIdx);
+    expect(dstHeightZeroIdx).toBeGreaterThan(getImageDataIdx);
+    expect(out.rgba.byteLength).toBe(out.width * out.height * 4);
+  });
+
+  it("transfers workRgba.buffer directly without calling slice() on the prepared preview path and preserves un-boosted preview pixels when blurBoost is enabled", async () => {
+    const { posted, dispatch } = await loadWorker();
+    const { rgba } = makeTiltedRgba(400, 500, 8);
+    const sliceSpy = vi.spyOn(Uint8ClampedArray.prototype, "slice");
+
+    await dispatch({
+      type: "run",
+      jobId: 3,
+      baseUrl: "https://example.test/",
+      rgba: rgba.buffer,
+      width: 400,
+      height: 500,
+      mode: "auto",
+      options: { deskew: true, autoCrop: false, autoOrient: false, denoise: true, blurBoost: true },
+    });
+
+    const preparedIdx = posted.findIndex((p) => p.msg.type === "prepared");
+    const linesIdx = posted.findIndex((p) => p.msg.type === "lines");
+    const doneIdx = posted.findIndex((p) => p.msg.type === "done");
+    expect(preparedIdx).toBeGreaterThanOrEqual(0);
+    expect(linesIdx).toBeGreaterThan(preparedIdx);
+    expect(doneIdx).toBeGreaterThan(linesIdx);
+
+    // No Uint8ClampedArray.prototype.slice() copy should occur for the prepared preview buffer.
+    expect(sliceSpy).not.toHaveBeenCalled();
+
+    const prepared = posted[preparedIdx];
+    const preparedBuf = prepared.msg.rgba as ArrayBuffer;
+    expect(prepared.transfer).toEqual([preparedBuf]);
+    expect(preparedBuf.byteLength).toBe(
+      (prepared.msg.width as number) * (prepared.msg.height as number) * 4
+    );
+    // Background pixels in makeTiltedRgba are 248; applySoftBlurBoost maps 248 -> 249.
+    // Confirm the transferred preview contains the un-boosted deskewed RGBA pixels (248, not 249).
+    const previewBytes = new Uint8ClampedArray(preparedBuf);
+    const cx = Math.floor((prepared.msg.width as number) / 2);
+    const cy = Math.floor((prepared.msg.height as number) * 0.1);
+    const sample = previewBytes[(cy * (prepared.msg.width as number) + cx) * 4];
+    expect(sample === 248 || sample === 255).toBe(true);
+    expect(sample).not.toBe(249);
+  });
+
+  it("releases incoming msg.rgba, intermediate RGBA, and lum buffers before detectBoxes and recognizeBoxes", async () => {
+    const settleGc = async () => {
+      for (let i = 0; i < 4; i++) {
+        forceGc();
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    const runLifecycleCase = async (options: { deskew: boolean; blurBoost: boolean; jobId: number }) => {
+      vi.resetModules();
+      let preparedTransferred = false;
+      const fakeSelf: Record<string, unknown> = {
+        crossOriginIsolated: false,
+        postMessage: (msg: Record<string, unknown>, transfer?: Transferable[]) => {
+          if (msg.type === "prepared" && transfer) {
+            for (const t of transfer) {
+              if (t instanceof ArrayBuffer) {
+                structuredClone(t, { transfer: [t] });
+                preparedTransferred = t.byteLength === 0;
+              }
+            }
+          }
+        },
+        onmessage: null,
+      };
+      vi.stubGlobal("self", fakeSelf);
+      await import("../ocr.worker");
+      const handler = fakeSelf.onmessage as (ev: { data: Record<string, unknown> }) => Promise<void>;
+
+      let inputBufferRef!: WeakRef<ArrayBufferLike>;
+      let lumRgbaBufferRef: WeakRef<ArrayBufferLike> | null = null;
+      let lumBufferRef: WeakRef<ArrayBufferLike> | null = null;
+      let detChecked = false;
+      let recChecked = false;
+      let detUnreachable = false;
+      let recUnreachable = false;
+
+      onSuppressChromaticStamps = (rgba, lum) => {
+        lumRgbaBufferRef = new WeakRef(rgba.buffer as ArrayBuffer);
+        lumBufferRef = new WeakRef(lum.buffer as ArrayBuffer);
+      };
+
+      onDetSessionRun = async () => {
+        await settleGc();
+        detChecked = true;
+        detUnreachable =
+          inputBufferRef.deref() === undefined &&
+          lumRgbaBufferRef?.deref() === undefined &&
+          lumBufferRef?.deref() === undefined;
+      };
+
+      onRecSessionRun = async () => {
+        await settleGc();
+        recChecked = true;
+        recUnreachable =
+          inputBufferRef.deref() === undefined &&
+          lumRgbaBufferRef?.deref() === undefined &&
+          lumBufferRef?.deref() === undefined;
+      };
+
+      const startJob = () => {
+        const { rgba } = makeTiltedRgba(480, 640, options.deskew ? 8 : 0);
+        const inputBuf = rgba.buffer;
+        inputBufferRef = new WeakRef(inputBuf);
+        return handler({
+          data: {
+            type: "run",
+            jobId: options.jobId,
+            baseUrl: "https://example.test/",
+            rgba: inputBuf,
+            width: 480,
+            height: 640,
+            mode: "notebook",
+            options: {
+              deskew: options.deskew,
+              autoCrop: false,
+              autoOrient: false,
+              denoise: false,
+              tables: false,
+              blurBoost: options.blurBoost,
+            },
+          },
+        });
+      };
+
+      await startJob();
+      expect(detChecked).toBe(true);
+      expect(recChecked).toBe(true);
+      expect(detUnreachable).toBe(true);
+      expect(recUnreachable).toBe(true);
+      if (options.deskew) {
+        expect(preparedTransferred).toBe(true);
+      }
+    };
+
+    await runLifecycleCase({ deskew: false, blurBoost: true, jobId: 11 });
+    await runLifecycleCase({ deskew: true, blurBoost: false, jobId: 12 });
   });
 });
 
