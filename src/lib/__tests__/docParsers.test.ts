@@ -528,3 +528,131 @@ describe("parseDocument — tax_clearance exact district fallback", () => {
     expect(byKey.district.rawOcr).toBe("काठमान्डौ");
   });
 });
+
+describe("parseDocument — tax_clearance applicantName extraction", () => {
+  it("ignores Taxpayer Service Office letterhead and extracts the taxpayer name", () => {
+    const lines = makeVerticalLines([
+      "नेपाल सरकार",
+      "आन्तरिक राजस्व विभाग",
+      "करदाता सेवा कार्यालय, बालाजु",
+      "कर चुक्ता प्रमाणपत्र",
+      "च.नं.: ४१९२",
+      "मिति: २०८२-०१-२२",
+      "करदाताको नाम: रमेश अधिकारी",
+      "स्थायी लेखा नं.: ६०९८२१४५३",
+      "आर्थिक वर्ष: २०८०/०८१",
+    ]);
+
+    const parsed = parseDocument(lines, "tax_clearance");
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+    expect(byKey.applicantName.nepali).toBe("रमेश अधिकारी");
+    expect(byKey.applicantName.english).toBe("Ramesh Adhikari");
+    expect(byKey.applicantName.sourcePrefixStripped).toBe(true);
+    expect(byKey.municipality.nepali).toContain("करदाता सेवा कार्यालय");
+  });
+
+  it("ignores mid-line Taxpayer Service Office headers", () => {
+    const lines = makeVerticalLines([
+      "नेपाल सरकार · करदाता सेवा कार्यालय, बालाजु",
+      "कर चुक्ता प्रमाणपत्र",
+      "च.नं.: ४१९२",
+      "निवेदकको नाम: सीता गुरुङ",
+      "स्थायी लेखा नं.: ६०९८२१४५३",
+      "आर्थिक वर्ष: २०८०/०८१",
+    ]);
+
+    const parsed = parseDocument(lines, "tax_clearance");
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+    expect(byKey.applicantName.nepali).toBe("सीता गुरुङ");
+    expect(byKey.applicantName.english).toBe("Sita Gurung");
+  });
+
+  it("ignores श्रीमान् salutations and officer titles", () => {
+    const lines = makeVerticalLines([
+      "करदाता सेवा कार्यालय, बालाजु",
+      "श्रीमान् प्रमुख कर अधिकृत ज्यू",
+      "श्री प्रमुख कर अधिकृत",
+      "कर चुक्ता प्रमाणपत्र",
+      "च.नं.: ४१९२",
+      "नाम थर: लक्ष्मण खड्का",
+      "स्थायी लेखा नं.: ६०९८२१४५३",
+      "आर्थिक वर्ष: २०८०/०८१",
+    ]);
+
+    const parsed = parseDocument(lines, "tax_clearance");
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+    expect(byKey.applicantName.nepali).toBe("लक्ष्मण खड्का");
+    expect(byKey.applicantName.english).toBe("Laxman Khadka");
+  });
+
+  it("resolves split-box करदाताको नाम: labels via right-neighbor lookup", () => {
+    const lines: LineResult[] = [
+      { box: [20, 20, 320, 26], text: "करदाता सेवा कार्यालय, बालाजु", confidence: 0.95, ms: 8 },
+      { box: [20, 56, 260, 26], text: "कर चुक्ता प्रमाणपत्र", confidence: 0.95, ms: 8 },
+      { box: [20, 92, 160, 26], text: "करदाताको नाम:", confidence: 0.95, ms: 8 },
+      { box: [195, 92, 200, 26], text: "हरि बहादुर थापा", confidence: 0.94, ms: 8 },
+      { box: [20, 128, 260, 26], text: "स्थायी लेखा नं.: ६०९८२१४५३", confidence: 0.95, ms: 8 },
+      { box: [20, 164, 240, 26], text: "आर्थिक वर्ष: २०८०/०८१", confidence: 0.95, ms: 8 },
+    ];
+
+    const parsed = parseDocument(lines, "tax_clearance");
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+    expect(byKey.applicantName.nepali).toBe("हरि बहादुर थापा");
+    expect(byKey.applicantName.english).toBe("Hari Bahadur Thapa");
+    expect(byKey.applicantName.sourceBox).toEqual([195, 92, 200, 26]);
+    expect(byKey.applicantName.sourcePrefixStripped).toBe(false);
+  });
+
+  it("extracts valid honorific-only names with श्री, सुश्री, or श्रीमती", () => {
+    for (const [honorific, nameNe, nameEn] of [
+      ["श्री", "कमल श्रेष्ठ", "Kamal Shrestha"],
+      ["सुश्री", "अनिता राई", "Anita Rai"],
+      ["श्रीमती", "गीता पौडेल", "Gita Poudel"],
+    ] as const) {
+      const lines = makeVerticalLines([
+        "करदाता सेवा कार्यालय, बालाजु",
+        "श्रीमान् प्रमुख कर अधिकृत ज्यू",
+        "कर चुक्ता प्रमाणपत्र",
+        `${honorific} ${nameNe}`,
+        "स्थायी लेखा नं.: ६०९८२१४५३",
+        "आर्थिक वर्ष: २०८०/०८१",
+      ]);
+
+      const parsed = parseDocument(lines, "tax_clearance");
+      const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+      expect(byKey.applicantName.nepali).toBe(nameNe);
+      expect(byKey.applicantName.english).toBe(nameEn);
+    }
+  });
+
+  it("matches bounded करदाता: with punctuation while skipping करदाता सेवा कार्यालय", () => {
+    const lines = makeVerticalLines([
+      "करदाता सेवा कार्यालय, बालाजु",
+      "कर चुक्ता प्रमाणपत्र",
+      "करदाता: बिनोद कार्की",
+      "स्थायी लेखा नं.: ६०९८२१४५३",
+      "आर्थिक वर्ष: २०८०/०८१",
+    ]);
+
+    const parsed = parseDocument(lines, "tax_clearance");
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+    expect(byKey.applicantName.nepali).toBe("बिनोद कार्की");
+    expect(byKey.applicantName.english).toBe("Binod Karki");
+  });
+
+  it("prefers explicit करदाताको नाम: label over an earlier श्री line", () => {
+    const lines = makeVerticalLines([
+      "करदाता सेवा कार्यालय, बालाजु",
+      "श्री राम बहादुर थापा",
+      "कर चुक्ता प्रमाणपत्र",
+      "करदाताको नाम: लक्ष्मण खड्का",
+      "स्थायी लेखा नं.: ६०९८२१४५३",
+      "आर्थिक वर्ष: २०८०/०८१",
+    ]);
+
+    const parsed = parseDocument(lines, "tax_clearance");
+    const byKey = Object.fromEntries(parsed.fields.map((f) => [f.key, f]));
+    expect(byKey.applicantName.nepali).toBe("लक्ष्मण खड्का");
+    expect(byKey.applicantName.english).toBe("Laxman Khadka");
+  });
+});
