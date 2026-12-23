@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ExtractedField } from "../docParsers";
+import { resolvePersonDocName, type ExtractedField } from "../docMeta";
 import {
   buildExportFilename,
   buildExportPayload,
@@ -536,5 +536,382 @@ describe("cross-page field merging", () => {
     ];
     expect(resolveDocumentType(pages, "tax_clearance")).toBe("citizenship");
     expect(resolveDocumentType([{ page: 1, docType: "lalpurja", fields: [] }], "lalpurja")).toBe("lalpurja");
+  });
+});
+
+describe("multi-page citizenship exports and flag serialization", () => {
+  const citizenshipPage1: ExportPageData = {
+    page: 1,
+    documentType: "citizenship",
+    fields: [
+      makeField({
+        key: "fullName",
+        label: "Full Name",
+        nepali: "आभास बस्नेत",
+        english: "Abhas Basnet",
+        sourceConfidence: 0.85,
+        confirmed: false,
+      }),
+      makeField({
+        key: "wardNo",
+        label: "Permanent Ward No.",
+        nepali: "५",
+        english: "5",
+        sourceConfidence: 0.72,
+        userEdited: true,
+        englishUserEdited: true,
+        group: "address",
+      }),
+      makeField({
+        key: "dateOfBirth",
+        label: "Date of Birth",
+        nepali: "२०५७-१०-१६",
+        english: "2057-10-16 B.S.",
+        sourceConfidence: 0.9,
+      }),
+      makeField({
+        key: "issuingOffice",
+        label: "Issuing Authority",
+        nepali: "",
+        english: "District Administration Office",
+        group: "office",
+      }),
+    ],
+    tables: [
+      {
+        box: [10, 100, 300, 80],
+        rows: 2,
+        cols: 2,
+        grid: [
+          ["Detail", "Value"],
+          ["Ward", "5"],
+        ],
+        cells: [],
+        markdown: "| Detail | Value |\n| --- | --- |\n| Ward | 5 |",
+      },
+    ],
+    lines: [
+      { box: [10, 10, 200, 20], text: "नाम थर: आभास बस्नेत", confidence: 0.91, ms: 8 },
+    ],
+    translatedText: "Front side citizenship details.",
+  };
+
+  const citizenshipPage2: ExportPageData = {
+    page: 2,
+    documentType: "citizenship",
+    fields: [
+      makeField({
+        key: "fullName",
+        label: "Full Name",
+        nepali: "",
+        english: "ABHAS BASNET",
+        sourceConfidence: 0.97,
+        confirmed: true,
+      }),
+      makeField({
+        key: "wardNo",
+        label: "Permanent Ward No.",
+        nepali: "",
+        english: "8",
+        sourceConfidence: 0.96,
+        group: "address",
+      }),
+      makeField({
+        key: "dateOfBirth",
+        label: "Date of Birth",
+        nepali: "",
+        english: "2001-01-29 A.D.",
+        sourceConfidence: 0.95,
+      }),
+      makeField({
+        key: "issuingOffice",
+        label: "Issuing Authority",
+        nepali: "",
+        english: "District Administration Office, Kathmandu",
+        sourceBox: [12, 120, 240, 24],
+        sourceConfidence: 0.93,
+        group: "office",
+      }),
+    ],
+    tables: [],
+    lines: [
+      { box: [10, 10, 220, 20], text: "Full Name: ABHAS BASNET", confidence: 0.97, ms: 7 },
+    ],
+    translatedText: "Back side citizenship details.",
+  };
+
+  it("emits one top-level merged field table and per-page evidence in buildMultiPageMarkdown for citizenship", () => {
+    const md = buildMultiPageMarkdown("ABHAS BASNET.pdf", 2, [citizenshipPage2, citizenshipPage1]);
+
+    expect(md).toContain("# Citizenship Certificate — ABHAS BASNET.pdf (2 pages)");
+
+    // Top-level merged field table matches mergePageFields and precedes Page 1
+    const tableIndex = md.indexOf("| Field | Nepali | English |");
+    const page1Index = md.indexOf("## Page 1 — Citizenship Certificate");
+    const page2Index = md.indexOf("## Page 2 — Citizenship Certificate");
+    expect(tableIndex).toBeGreaterThan(-1);
+    expect(tableIndex).toBeLessThan(page1Index);
+    expect(page1Index).toBeLessThan(page2Index);
+
+    // Only one field table header in the whole document (no contradictory per-page field tables)
+    expect(md.match(/\| Field \| Nepali \| English \|/g)).toHaveLength(1);
+
+    // Merged rows match mergePageFields
+    expect(md).toContain("| Full Name | आभास बस्नेत | ABHAS BASNET |");
+    expect(md).toContain("| Permanent Ward No. | ५ | 5 |");
+    expect(md).toContain("| Date of Birth | २०५७-१०-१६ | 2057-10-16 B.S. (2001-01-29 A.D.) |");
+    expect(md).toContain("| Issuing Authority | — | District Administration Office, Kathmandu |");
+
+    // Contradictory per-page values are omitted from field rows
+    expect(md).not.toContain("| Full Name | आभास बस्नेत | Abhas Basnet |");
+    expect(md).not.toContain("| Permanent Ward No. | — | 8 |");
+    expect(md).not.toContain("| Issuing Authority | — | District Administration Office |");
+
+    // Per-page translated text, detected tables, and raw OCR lines are retained
+    expect(md).toContain("### Translated Text\n\nFront side citizenship details.");
+    expect(md).toContain("### Detected Tables\n\n| Detail | Value |");
+    expect(md).toContain("- नाम थर: आभास बस्नेत");
+    expect(md).toContain("### Translated Text\n\nBack side citizenship details.");
+    expect(md).toContain("- Full Name: ABHAS BASNET");
+  });
+
+  it("emits top-level merged fields and preserves confirmed/edit flags in buildMultiPageExportPayload", () => {
+    const payload = buildMultiPageExportPayload({
+      file: "ABHAS BASNET.pdf",
+      pageCount: 2,
+      pages: [citizenshipPage2, citizenshipPage1],
+      translationProvider: "offline-glossary",
+    });
+
+    expect(payload.documentType).toBe("citizenship");
+    expect(payload.scannedPages).toBe(2);
+    expect(payload.fields).toEqual({
+      fullName: {
+        nepali: "आभास बस्नेत",
+        english: "ABHAS BASNET",
+        confirmed: true,
+      },
+      wardNo: {
+        nepali: "५",
+        english: "5",
+        userEdited: true,
+        englishUserEdited: true,
+      },
+      dateOfBirth: {
+        nepali: "२०५७-१०-१६",
+        english: "2057-10-16 B.S. (2001-01-29 A.D.)",
+      },
+      issuingOffice: {
+        nepali: "",
+        english: "District Administration Office, Kathmandu",
+      },
+    });
+
+    // Optional flags are omitted when false/absent
+    expect("confirmed" in payload.fields!.dateOfBirth).toBe(false);
+    expect("userEdited" in payload.fields!.fullName).toBe(false);
+    expect("confirmed" in payload.pages[0].fields.fullName).toBe(false);
+
+    // Per-page provenance and flags are preserved in pages array
+    expect(payload.pages[0].fields.fullName).toEqual({
+      nepali: "आभास बस्नेत",
+      english: "Abhas Basnet",
+    });
+    expect(payload.pages[0].fields.wardNo).toEqual({
+      nepali: "५",
+      english: "5",
+      userEdited: true,
+      englishUserEdited: true,
+    });
+    expect(payload.pages[1].fields.fullName).toEqual({
+      nepali: "",
+      english: "ABHAS BASNET",
+      confirmed: true,
+    });
+
+    // JSON round-trip matches payload
+    expect(
+      JSON.parse(
+        buildMultiPageExportJson({
+          file: "ABHAS BASNET.pdf",
+          pageCount: 2,
+          pages: [citizenshipPage2, citizenshipPage1],
+          translationProvider: "offline-glossary",
+        })
+      )
+    ).toEqual(payload);
+  });
+
+  it("serializes optional flags on single-page buildExportPayload only when true", () => {
+    const payload = buildExportPayload({
+      file: "card.png",
+      page: 1,
+      pageCount: 1,
+      documentType: "citizenship",
+      fields: [
+        makeField({
+          key: "fullName",
+          label: "Full Name",
+          nepali: "आभास बस्नेत",
+          english: "Abhas Basnet",
+          confirmed: true,
+        }),
+        makeField({
+          key: "wardNo",
+          label: "Ward No.",
+          nepali: "५",
+          english: "5",
+          confirmed: false,
+          userEdited: false,
+          englishUserEdited: false,
+          group: "address",
+        }),
+      ],
+      tables: [],
+      lines: [],
+    });
+
+    expect(payload.fields.fullName).toEqual({
+      nepali: "आभास बस्नेत",
+      english: "Abhas Basnet",
+      confirmed: true,
+    });
+    expect(payload.fields.wardNo).toEqual({
+      nepali: "५",
+      english: "5",
+    });
+    expect(Object.keys(payload.fields.wardNo)).toEqual(["nepali", "english"]);
+  });
+
+  it("keeps multi-page lalpurja Markdown and JSON per-page without top-level merged fields", () => {
+    const lalpurjaPages: ExportPageData[] = [
+      {
+        page: 1,
+        documentType: "lalpurja",
+        fields: [
+          makeField({
+            key: "kittaNo",
+            label: "Plot / Parcel (Kitta) No.",
+            nepali: "१२३",
+            english: "123",
+            group: "property",
+          }),
+        ],
+        tables: [],
+        lines: [{ box: [0, 0, 100, 20], text: "कित्ता नं. १२३", confidence: 0.94, ms: 5 }],
+      },
+      {
+        page: 2,
+        documentType: "lalpurja",
+        fields: [
+          makeField({
+            key: "kittaNo",
+            label: "Plot / Parcel (Kitta) No.",
+            nepali: "४५६",
+            english: "456",
+            group: "property",
+          }),
+        ],
+        tables: [],
+        lines: [{ box: [0, 0, 100, 20], text: "कित्ता नं. ४५६", confidence: 0.92, ms: 5 }],
+      },
+    ];
+
+    const md = buildMultiPageMarkdown("lalpurja.pdf", 2, lalpurjaPages);
+    expect(md.match(/\| Field \| Nepali \| English \|/g)).toHaveLength(2);
+    expect(md).toContain("| Plot / Parcel (Kitta) No. | १२३ | 123 |");
+    expect(md).toContain("| Plot / Parcel (Kitta) No. | ४५६ | 456 |");
+
+    const payload = buildMultiPageExportPayload({
+      file: "lalpurja.pdf",
+      pageCount: 2,
+      pages: lalpurjaPages,
+    });
+    expect(payload.documentType).toBe("lalpurja");
+    expect("fields" in payload).toBe(false);
+    expect(payload.pages[0].fields.kittaNo.english).toBe("123");
+    expect(payload.pages[1].fields.kittaNo.english).toBe("456");
+  });
+
+  it("prioritizes confirmed fullName ahead of userEdited/englishUserEdited in resolvePersonDocName", () => {
+    const page1Edited = {
+      fields: [
+        makeField({
+          key: "fullName",
+          label: "Full Name",
+          english: "Abhas Edited",
+          userEdited: true,
+        }),
+      ],
+    };
+    const page2Confirmed = {
+      fields: [
+        makeField({
+          key: "fullName",
+          label: "Full Name",
+          english: "ABHAS BASNET",
+          confirmed: true,
+        }),
+      ],
+    };
+
+    // Confirmed Page 2 beats edited Page 1
+    expect(resolvePersonDocName("scan.pdf", "scan.pdf", [page1Edited, page2Confirmed])).toBe(
+      "ABHAS BASNET.pdf"
+    );
+
+    // Confirmed Page 1 beats edited Page 2
+    const page1Confirmed = {
+      fields: [
+        makeField({
+          key: "fullName",
+          label: "Full Name",
+          english: "Abhas Basnet",
+          confirmed: true,
+        }),
+      ],
+    };
+    const page2Edited = {
+      fields: [
+        makeField({
+          key: "fullName",
+          label: "Full Name",
+          english: "ABHAS EDITED",
+          englishUserEdited: true,
+          confirmed: false,
+        }),
+      ],
+    };
+    expect(resolvePersonDocName("scan.pdf", "scan.pdf", [page1Confirmed, page2Edited])).toBe(
+      "Abhas Basnet.pdf"
+    );
+
+    // Without confirmation, edited beats unedited back side
+    const page2Plain = {
+      fields: [
+        makeField({
+          key: "fullName",
+          label: "Full Name",
+          english: "ABHAS BACK",
+        }),
+      ],
+    };
+    expect(resolvePersonDocName("scan.pdf", "scan.pdf", [page1Edited, page2Plain])).toBe(
+      "Abhas Edited.pdf"
+    );
+
+    // Without confirmation or edits, back side wins over front side
+    const page1Plain = {
+      fields: [
+        makeField({
+          key: "fullName",
+          label: "Full Name",
+          english: "Abhas Front",
+        }),
+      ],
+    };
+    expect(resolvePersonDocName("scan.pdf", "scan.pdf", [page1Plain, page2Plain])).toBe(
+      "ABHAS BACK.pdf"
+    );
   });
 });

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DocType, ExtractedField } from "../docMeta";
-import { findDoubts, sameReading } from "../fieldDoubts";
+import { findConfirmedOtherPage, findDoubts, sameReading } from "../fieldDoubts";
 import { mergePageFields, type CertificatePageInput } from "../fieldMerge";
 
 const field = (key: string, english: string, extra: Partial<ExtractedField> = {}): ExtractedField => ({
@@ -101,5 +101,43 @@ describe("findDoubts", () => {
       page(2, [field("wardNo", "3")], "tax_clearance"),
     ];
     expect(findDoubts(pages[0].fields, pages, true).size).toBe(0);
+  });
+});
+
+describe("findConfirmedOtherPage", () => {
+  it("returns the confirmed reading from another citizenship page on a non-winning page", () => {
+    const pages = [
+      page(1, [field("fullName", "Abhas Basnet", { nepali: "आभास बस्नेत", confirmed: false })]),
+      page(2, [field("fullName", "ABHAS BASNET", { confirmed: true })]),
+    ];
+
+    expect(findConfirmedOtherPage(pages, 1, "fullName")).toEqual({
+      page: 2,
+      english: "ABHAS BASNET",
+      nepali: "",
+    });
+    expect(findConfirmedOtherPage(pages, 2, "fullName")).toBeNull();
+  });
+
+  it("returns an empty reading when another page confirmed the field as blank", () => {
+    const pages = [
+      page(1, [field("spouseName", "Sita Rai", { confirmed: false })]),
+      page(2, [field("spouseName", "", { confirmed: true })]),
+    ];
+
+    expect(findConfirmedOtherPage(pages, 1, "spouseName")).toEqual({
+      page: 2,
+      english: "",
+      nepali: "",
+    });
+  });
+
+  it("returns null for non-citizenship documents", () => {
+    const pages = [
+      page(1, [field("wardNo", "9")], "tax_clearance"),
+      page(2, [field("wardNo", "3", { confirmed: true })], "tax_clearance"),
+    ];
+
+    expect(findConfirmedOtherPage(pages, 1, "wardNo")).toBeNull();
   });
 });

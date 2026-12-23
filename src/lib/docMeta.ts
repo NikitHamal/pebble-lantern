@@ -166,3 +166,20 @@ export function createEmptyFields(docType: DocType): ExtractedField[] {
     group,
   }));
 }
+
+/** Resolves a person-card document name, preferring confirmed fullName, then user-edited, then back-side English. */
+export function resolvePersonDocName(
+  fallbackName: string,
+  fileName: string,
+  pages: readonly { fields: readonly ExtractedField[] }[]
+): string {
+  // The back prints the name in English, so later pages come first.
+  const names = [...pages]
+    .reverse()
+    .flatMap((pg) => pg.fields.filter((f) => f.key === "fullName" && f.english.trim()));
+  const best =
+    names.find((f) => f.confirmed) ??
+    names.find((f) => f.userEdited || f.englishUserEdited) ??
+    names[0];
+  return best ? best.english.trim() + (fileName.match(/\.[^.]+$/)?.[0] ?? "") : fallbackName;
+}

@@ -152,17 +152,22 @@ export function mergePageFields(pages: readonly CertificatePageInput[]): Extract
     const {
       userEdited: _baseUserEdited,
       englishUserEdited: _baseEnglishUserEdited,
+      confirmed: _baseConfirmed,
       ...baseRest
     } = base;
     const userEdited = Boolean(
       bestNepaliCandidate?.field.userEdited || bestEnglishCandidate?.field.userEdited
     );
     const englishUserEdited = Boolean(bestEnglishCandidate?.field.englishUserEdited);
+    const confirmed = Boolean(
+      bestEnglishCandidate?.field.confirmed || bestNepaliCandidate?.field.confirmed || base.confirmed
+    );
 
     merged.push({
       ...baseRest,
       nepali,
       english,
+      ...(confirmed ? { confirmed: true } : {}),
       ...(userEdited ? { userEdited: true } : {}),
       ...(englishUserEdited ? { englishUserEdited: true } : {}),
     });

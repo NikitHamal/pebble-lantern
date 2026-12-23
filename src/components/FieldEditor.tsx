@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { RotateCcw } from "lucide-react";
 import type { ExtractedField } from "../lib/docMeta";
-import { findDoubts } from "../lib/fieldDoubts";
+import { findConfirmedOtherPage, findDoubts } from "../lib/fieldDoubts";
 import type { CertificatePageInput } from "../lib/fieldMerge";
 import { Button } from "./ui";
 import type { DistrictEntry } from "../lib/nepalDistricts";
@@ -178,6 +178,7 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({
               .map((f) => {
                 const isDistrict = f.key === "district" || f.key === "birthDistrict";
                 const doubt = doubts.get(f.key);
+                const confirmedOther = doubt ? null : findConfirmedOtherPage(pages, page, f.key);
                 return (
                   <div key={f.key} data-field={f.key} className={`${ROW_GRID} scroll-mt-12 gap-y-0.5`} onFocus={() => onFocusField(f.key)}>
                     <div className="col-span-2 flex min-w-0 items-center gap-1.5 @xl:col-span-1 @xl:min-h-9">
@@ -252,6 +253,25 @@ export const FieldEditor: React.FC<FieldEditorProps> = ({
                             {`Use ${other.english} from page ${other.page}`}
                           </Button>
                         ))}
+                      </div>
+                    )}
+
+                    {confirmedOther && (
+                      <div className="col-span-2 mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted @xl:col-start-2">
+                        <span className="min-w-0 break-words">
+                          {confirmedOther.english
+                            ? `Using ${confirmedOther.english} from page ${confirmedOther.page}`
+                            : confirmedOther.nepali
+                              ? `Using ${confirmedOther.nepali} from page ${confirmedOther.page}`
+                              : `Using blank from page ${confirmedOther.page}`}
+                        </span>
+                        <Button
+                          variant="quiet"
+                          className="h-auto! min-h-7 px-2 py-0.5 text-sm text-action"
+                          onClick={() => onConfirmField(f.key, page)}
+                        >
+                          {`Use page ${page}`}
+                        </Button>
                       </div>
                     )}
                   </div>
