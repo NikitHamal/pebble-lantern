@@ -57,6 +57,16 @@ describe("printed citizenship card with separate label and value boxes", () => {
     expect(f("municipality").english).toBe("Panauti Municipality");
   });
 
+  it("shows the office as not read when only a stray mark stands where its district should be", () => {
+    const lines = [at(480, 20, 60, "दो ो"), at(400, 80, 420, "जिल्ला प्रशासन कार्यालय, nch"), ...card()];
+    const office = parse(lines)("issuingOffice");
+    expect(office.english).toBe("District Administration Office, Kavrepalanchok");
+    expect(office.sourceBox).toBeUndefined();
+    const own = parse([at(480, 20, 160, "दोलखा"), at(400, 80, 420, "जिल्ला प्रशासन कार्यालय"), ...card()])("issuingOffice");
+    expect(own.english).toBe("District Administration Office, Dolakha");
+    expect(own.sourceBox).toBeDefined();
+  });
+
   it("does not turn a V.D.C. into the municipality that later took its name", () => {
     const f = parse(card().map((l) => (l.text.includes("खोपासी") ? { ...l, text: "गा.वि.स. : पनौती" } : l)));
     expect(f("birthMunicipality").english).toBe("Panauti VDC");

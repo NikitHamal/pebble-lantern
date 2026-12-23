@@ -16,6 +16,7 @@ import {
   snapDistrict,
 } from "./nepaliGazetteer";
 import { repairCardLabels } from "./cardLabels";
+import { cardName, cardNumber, cardPlace, cardSex, cardType, cardWard, officePlace } from "./cardValues";
 import { normalizeFieldValue } from "./fieldNormalizer";
 
 import {
@@ -346,6 +347,15 @@ function firstMatch(...cands: MatchedValue[]): MatchedValue {
   return EMPTY_MATCH;
 }
 
+/** The first reading that can be the field's value, as cleaned by `clean`. */
+function firstValue(clean: (raw: string) => string, ...cands: MatchedValue[]): MatchedValue {
+  for (const c of cands) {
+    const value = c.value && clean(c.value);
+    if (value) return { ...c, value };
+  }
+  return EMPTY_MATCH;
+}
+
 function detectSubstringStripping(fullText: string, value: string): { prefixStripped: boolean; suffixStripped: boolean } {
   const full = fullText.trim();
   const val = value.trim();
@@ -615,7 +625,8 @@ export function parseDocument(
     const holderLines = fatherTop
       ? frontLines.filter((l) => centerY(l) < centerY(fatherTop) - 0.5 * fatherTop.box[3])
       : frontLines;
-    const noMatch = firstMatch(
+    const noMatch = firstValue(
+      cardNumber,
       matchVal(holderLines, /ना\.?\s*प्र\.?\s*नं?\.?\s*[:：\-/]?/, undefined, hasDigit),
       matchVal(backLines, /Citizens?\s*hip\s*Certificate\s*No\.?\s*[:：\-]?/i, /\s*S[eo][xc]\b.*$/i),
       matchVal(nepaliBack, /ना\.?\s*प्र\.?\s*प\.?\s*नं?\.?\s*[:：]?\s*-?/, undefined, hasDigit),
@@ -625,11 +636,11 @@ export function parseDocument(
     const rawNo = noMatch.value;
 
     // Holder Full Name (Nepali front + English back exact spelling)
-    const nameNeMatch = onlyBack ? matchVal(sorted, /बाहक\S*\s*नाम\s*[:：\-]?/) : matchVal(
+    const nameNeMatch = firstValue(cardName, onlyBack ? matchVal(sorted, /बाहक\S*\s*नाम\s*[:：\-]?/) : matchVal(
       frontLines.filter((l) => !/([बव]ा[बव]ु?को|आमाको|पतिको|पत्नी|अधिकार(?!ी(?!को)))/.test(l.text)),
       /नाम\s*,?\s*थर\s*[:：\-;.]?/,
       /लि[ङ्गङग]+.*$/
-    );
+    ));
     const nameEnMatch = matchVal(backLines, /Fu\w{1,2}\s*Name\s*[:：.\-]*/i);
     const rawNameNe = nameNeMatch.value;
     // The reader sometimes sees the first letter twice. Names do start with two vowels, as in "Aarati".
@@ -637,7 +648,8 @@ export function parseDocument(
     const nameSourceLine = nameNeMatch.line ?? nameEnMatch.line;
 
     // Sex (Nepali front or English back)
-    const sexMatch = firstMatch(
+    const sexMatch = firstValue(
+      cardSex,
       matchVal(frontLines, /लि[ङ्गङग]+\s*[:：\-]?/),
       matchVal(backLines, /Sex\s*[:：\-]?/i)
     );
@@ -689,12 +701,14 @@ export function parseDocument(
       matchVal(backBirthLines, /District\s*[:：\-]?/i)
     );
     const rawBirthDist = birthDistMatch.value;
-    const birthMunMatch = firstMatch(
+    const birthMunMatch = firstValue(
+      cardPlace,
       matchVal(birthLines, MUN_LABEL_NE_RE, /[बव]डा.*$/),
       matchVal(backBirthLines, MUN_LABEL_EN_RE, WARD_EN_RE)
     );
     const rawBirthMun = birthMunMatch.value;
-    const birthWardMatch = firstMatch(
+    const birthWardMatch = firstValue(
+      cardWard,
       matchVal(birthLines, /[बव]?डा\s*(?:नं?)?\.?\s*[:：\-]?/),
       matchVal(backBirthLines, /W{1,2}a[rn]d\s*No\.?\s*[:：\-]?/i)
     );
@@ -706,43 +720,50 @@ export function parseDocument(
       matchVal(frontLines, /जिल्ला\s*[:：\-]?/, /[बव]डा.*$/)
     );
     const rawDist = distMatch.value;
-    const munMatch = firstMatch(
+    const munMatch = firstValue(
+      cardPlace,
       matchVal(permLines, MUN_LABEL_NE_RE, /[बव]डा.*$/),
       matchVal(backPermLines, MUN_LABEL_EN_RE, WARD_EN_RE),
       matchVal(frontLines, MUN_LABEL_NE_RE, /[बव]डा.*$/)
     );
     const rawMun = munMatch.value;
-    const wardMatch = firstMatch(
-      matchVal(permLines, /[बव]डा\s*(?:नं?)?\.?\s*[:：\-]?/),
+    const permWard = matchVal(permLines, /[बव]डा\s*(?:नं?)?\.?\s*[:：\-]?/);
+    const wardMatch = firstValue(
+      cardWard,
+      permWard,
       matchVal(backPermLines, /W{1,2}a[rn]d\s*No\.?\s*[:：\-]?/i),
-      matchVal(frontLines, /[बव]डा\s*(?:नं?)?\.?\s*[:：\-]?/)
+      permWard.value ? EMPTY_MATCH : matchVal(frontLines, /[बव]डा\s*(?:नं?)?\.?\s*[:：\-]?/)
     );
     const rawWard = wardMatch.value;
 
     // Family section (Father + CC No., Mother, Spouse)
     const fatherIdx = frontLines.findIndex((l) => /[बव]ा[बव][ु्]?को\s*नाम/.test(l.text));
-    const fatherMatch = matchVal(frontLines, /[बव]ा[बव][ु्]?को\s*नाम\s*(?:थर)?\s*[:：\-]?/);
+    const fatherMatch = firstValue(cardName, matchVal(frontLines, /[बव]ा[बव][ु्]?को\s*नाम\s*(?:थर)?\s*[:：\-]?/));
     const rawFather = plainBlank(fatherMatch.value);
     const fatherRowLines = fatherIdx >= 0 ? frontLines.slice(fatherIdx, fatherIdx + 3) : [];
-    const fatherNoMatch = matchVal(fatherRowLines, /ना\.?\s*प्र\.?\s*नं?\.?\s*[:：\-]?/);
+    const fatherNoMatch = firstValue((raw) => (/^\s*x/i.test(raw) ? raw : cardNumber(raw)), matchVal(fatherRowLines, /ना\.?\s*प्र\.?\s*नं?\.?\s*[:：\-]?/));
     const rawFatherNo = plainBlank(fatherNoMatch.value);
-    const motherMatch = firstMatch(
+    const motherMatch = firstValue(
+      cardName,
       matchVal(frontLines, /आमाको\s*नाम\s*(?:थर)?\s*[:：\-]?/),
       fatherIdx >= 0
         ? matchVal(frontLines.slice(fatherIdx + 2, fatherIdx + 9), /को\s*नाम\s*थर\s*[:：.\-]?/)
         : EMPTY_MATCH
     );
     const rawMother = plainBlank(motherMatch.value);
-    const spouseMatch = matchVal(onlyBack ? sorted : frontLines, /(?:पति\s*\/?\s*पत्नीको|पतिको|पत्नीको)\s*नाम\s*(?:थर)?\s*[:：\-]?/);
+    const spouseMatch = firstValue(cardName, matchVal(onlyBack ? sorted : frontLines, /(?:पति\s*\/?\s*पत्नीको|पतिको|पत्नीको)\s*नाम\s*(?:थर)?\s*[:：\-]?/));
     const rawSpouse = plainBlank(spouseMatch.value);
 
     const typeFallbackLine = sorted.find((l) => /[बव]ंशज|वशज|तशज/.test(l.text)) ?? null;
-    const typeMatch = firstMatch(
+    const typeMatch = firstValue(
+      cardType,
       matchVal(sorted, /ना\.?\s*कि\.?\s*[:：,\-]?|किसिम\s*[:：\-]?|किसम\s*[:：\-]?/),
       typeFallbackLine ? { value: "वंशज", line: typeFallbackLine } : EMPTY_MATCH
     );
     const rawType = typeMatch.value;
-    const officeLineObj = frontLines.find((l) => /प्रशासन\s*का(?:र्?या?|या?र्?)लय/.test(l.text)) ?? null;
+    // The back asks the finder to hand the card in "at the nearest district administration office".
+    const officeLineObj =
+      frontLines.find((l) => /प्रशासन\s*का(?:र्?या?|या?र्?)लय(?!मा)/.test(l.text) && !/नजिक|प्रहरी/.test(l.text)) ?? null;
     // "प्रथम प्रतिलिपि" is often stamped over the start of the office name.
     const rawOffice = (officeLineObj?.text ?? "").replace(
       /^(?!.*(?:जिल्ला|इलाका)\s*प्रशासन).*प्रतिलिपि.*?(?=प्रशासन)/,
@@ -752,9 +773,10 @@ export function parseDocument(
     const titleIdx = frontLines.findIndex((l) => /नागरिकता/.test(l.text));
     const officeDistrict = frontLines
       .slice(0, Math.max(0, titleIdx))
-      .map((line) => ({ line, ne: snapDistrict(line.text).nepali }))
-      .find(({ line, ne }) => ne && line.text.trim() === ne);
-    const officerMatch = matchVal(officerLines, /नाम\s*,?\s*थर\s*[:：;.\-/]?/);
+      .map((line) => ({ line, ne: snapDistrict(line.text, { exactOnly: true }) }))
+      .filter(({ ne }) => ne.meta)
+      .map(({ line, ne }) => ({ line, ne: ne.nepali }))[0];
+    const officerMatch = firstValue(cardName, matchVal(officerLines, /नाम\s*,?\s*थर\s*[:：;.\-/]?/));
     const rawOfficer = officerMatch.value;
     const desigFallbackLine = officerLines.find((l) => /प्रशासकीय\s*अधिकृत/.test(l.text)) ?? null;
     const desigMatch = firstMatch(
@@ -774,7 +796,8 @@ export function parseDocument(
     const officerNorm = normalizeFieldValue("issuingOfficer", rawOfficer).patch;
 
     const birthDistNorm = normalizeFieldValue("birthDistrict", rawBirthDist).patch;
-    const distSource = rawDist || rawOffice.replace(/जिल्ला\s*प्रशासन\s*का(?:र्?या?|या?र्?)लय/, "");
+    const ownPlace = officePlace(rawOffice.replace(/^.*प्रशासन\s*का(?:र्?या?|या?र्?)लय/, "")) || officeDistrict?.ne;
+    const distSource = rawDist || ownPlace || "";
     const distNorm = normalizeFieldValue("district", distSource).patch;
     const birthMunNorm = normalizeFieldValue("birthMunicipality", withVdc(birthMunMatch), {
       district: birthDistNorm.english || distNorm.english,
@@ -813,8 +836,14 @@ export function parseDocument(
     const sexNorm = normalizeFieldValue("sex", rawSex).patch;
     const ctzTypeNorm = normalizeFieldValue("citizenshipType", rawType || "वंशज").patch;
     const desigNorm = normalizeFieldValue("issuingDesignation", rawDesig).patch;
-    const officeDistrictNe = officeDistrict?.ne ?? distNorm.nepali;
-    const officeSource = rawOffice || (officeDistrictNe ? `जिल्ला प्रशासन कार्यालय, ${officeDistrictNe}` : "");
+    // Without a district of its own the office is only assumed, and shown as not read.
+    const districtOffice = !rawOffice || /जिल्ला\s*प्रशासन/.test(rawOffice);
+    const officePlaceNe = ownPlace || (distNorm.badge ? distNorm.nepali : "");
+    const officeSource =
+      districtOffice && (rawOffice || officePlaceNe)
+        ? `जिल्ला प्रशासन कार्यालय${officePlaceNe ? `, ${officePlaceNe}` : ""}`
+        : rawOffice;
+    const officeRead = districtOffice && !ownPlace ? undefined : (officeLineObj ?? officeDistrict?.line);
     const officeNorm = normalizeFieldValue("issuingOffice", officeSource, { district: distNorm.english }).patch;
     const ctzNoNorm = normalizeFieldValue("citizenshipNo", rawNo).patch;
     const birthWardNorm = normalizeFieldValue("birthWardNo", rawBirthWard).patch;
@@ -838,7 +867,7 @@ export function parseDocument(
       { key: "fatherCitizenshipNo", label: "Father's C.C. No.", labelNe: "बाबुको ना.प्र.नं.", nepali: fatherNoNorm.nepali, english: fatherNoNorm.english, ...provenanceFrom(fatherNoMatch.line, rawFatherNo, fatherNoMatch), group: "family" },
       { key: "motherName", label: "Mother's Full Name", labelNe: "आमाको नाम थर", nepali: motherNorm.nepali, english: motherNorm.english, snapped: motherNorm.snapped, rawOcr: rawMother, ...provenanceFrom(motherMatch.line, rawMother, motherMatch), group: "family" },
       { key: "spouseName", label: "Spouse's Name", labelNe: "पति / पत्नीको नाम", nepali: spouseNorm.nepali, english: spouseNorm.english, snapped: spouseNorm.snapped, rawOcr: rawSpouse, ...provenanceFrom(spouseMatch.line, rawSpouse, spouseMatch), group: "family" },
-      { key: "issuingOffice", label: "Issuing Authority", labelNe: "जारी गर्ने कार्यालय", nepali: officeNorm.nepali, english: officeNorm.english || "District Administration Office", snapped: officeNorm.snapped, ...provenanceFrom(officeLineObj ?? officeDistrict?.line, rawOffice), group: "office" },
+      { key: "issuingOffice", label: "Issuing Authority", labelNe: "जारी गर्ने कार्यालय", nepali: officeNorm.nepali, english: officeNorm.english || "District Administration Office", snapped: officeNorm.snapped, ...provenanceFrom(officeRead, rawOffice), group: "office" },
       { key: "issuingOfficer", label: "Issuing Officer", labelNe: "जारी गर्ने अधिकारी", nepali: officerNorm.nepali, english: officerNorm.english, snapped: officerNorm.snapped, rawOcr: rawOfficer, ...provenanceFrom(officerMatch.line, rawOfficer, officerMatch), group: "office" },
       { key: "issuingDesignation", label: "Officer Designation", labelNe: "दर्जा", nepali: desigNorm.nepali, english: desigNorm.english, ...provenanceFrom(desigMatch.line, rawDesig, desigMatch), group: "office" },
       { key: "issueDate", label: "Issued Date", labelNe: "जारी मिति", nepali: issueNorm.nepali, english: issueNorm.english, ...provenanceFrom(issueMatch.line, rawIssue, issueMatch), badge: issueNorm.badge, group: "office" },

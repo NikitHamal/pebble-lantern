@@ -469,7 +469,7 @@ export function neDigitsToAscii(s: string): string {
 }
 
 /** Confusion-aware Devanagari normalization (collapses ब/व, श/ष/स, ण/न, ि/ी, ु/ू, ँ/ं). */
-function normalizeDeva(s: string): string {
+export function normalizeDeva(s: string): string {
   return s
     .normalize("NFC")
     .replace(/व/g, "ब")
@@ -548,7 +548,7 @@ function getPalikaLengthBuckets(): Map<number, Array<{ norm: string; entry: Pali
 let dpBuf = new Int32Array(64);
 
 /** Bounded edit distance on pre-normalized Devanagari strings with length pruning and reusable DP buffer. */
-function devaDistance(s1: string, s2: string, maxDist: number): number {
+export function devaDistance(s1: string, s2: string, maxDist: number): number {
   if (maxDist < 0) return maxDist + 1;
   if (s1 === s2) return 0;
   const m = s1.length;
