@@ -150,7 +150,7 @@ export const LM_RETRY_BASE_MS = 5_000;
 export const LM_RETRY_MAX_MS = 60_000;
 const SHA256_HEADER = "X-Glyph-SHA256";
 const MODEL_BYTES = manifest.assets.find((entry) => entry.name === MODEL_FILE)?.bytes ?? 6_310_595;
-const DET_BYTES = manifest.assets.find((entry) => entry.name === DET_FILE)?.bytes ?? 2_429_873;
+const DET_BYTES = manifest.assets.find((entry) => entry.name === DET_FILE)?.bytes ?? 901_746;
 
 class SecureContextRequiredError extends Error {}
 
