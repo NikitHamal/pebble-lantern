@@ -10,11 +10,12 @@ import * as ort from "onnxruntime-web/wasm";
 import manifest from "../../models.lock.json";
 import {
   applySoftBlurBoost,
+  canSkipInvertedOrientationProbes,
   cropRgba,
   dbBoxes,
   dbInputSize,
   detectSheetCropBox,
-  detectTextAxis,
+  detectTextAxisFromFlattened,
   downsampleRgbaToGray,
   estimateRgbaSkew,
   extractOrientationProbeBoxes,
@@ -60,6 +61,7 @@ import {
   stitchWideSegments,
   UNPADDED_CROP,
   validTimesteps,
+  type BatchRuntimeContext,
   type CropPadding,
   type Groups,
   type LineResult,
@@ -1346,21 +1348,27 @@ export function finalizeDocumentOrder(
 }
 
 /** Runs fast coarse 4-way orientation detection (0 / 90 / 180 / 270 deg) inside the worker:
- *  1. Compares horizontal vs vertical projection-profile gradient energy.
+ *  1. Downsamples and flattens the page once at 960px, then compares horizontal vs vertical
+ *     projection-profile gradient energy via `detectTextAxisFromFlattened`.
  *  2. Extracts up to 3 high-ink horizontal candidate text-line strips (after a 90° CW preview
  *     rotation when lines run vertically).
- *  3. Waits for `pendingModel` only when candidate strips exist, and runs fast greedy CTC
- *     decoding (`useLm = false`) on both opposite orientations to select the winner. */
-async function detectCoarseOrientationForWorker(
+ *  3. Waits for `pendingModel` only when candidate strips exist, runs width-bucketed greedy CTC
+ *     decoding (`useLm = false`) on Phase A, short-circuits Phase B on upright horizontal pages
+ *     when `selectCoarseOrientation` can no longer flip to 180°, and otherwise batches Phase B. */
+export async function detectCoarseOrientationForWorker(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
   pendingModel: Promise<LoadedModel>,
-  jobId: number
+  jobId: number,
+  batchRuntime?: BatchRuntimeContext
 ): Promise<PageRotation> {
-  const { axis } = detectTextAxis(rgba, width, height);
+  if (width < 40 || height < 40 || rgba.length < width * height * 4) {
+    return 0;
+  }
   const { gray, width: sw, height: sh } = downsampleRgbaToGray(rgba, width, height, 960);
   const { fl } = flatten(gray, sw, sh, false);
+  const { axis } = detectTextAxisFromFlattened(fl, sw, sh);
 
   let probeGray: ArrayLike<number> = fl;
   let probeW = sw;
@@ -1381,19 +1389,53 @@ async function detectCoarseOrientationForWorker(
   if (latestJobId !== jobId) return 0;
 
   const geoH = model.geo.height;
-  const probesA: OrientationProbeScore[] = [];
-  const probesB: OrientationProbeScore[] = [];
-  for (const [bx, by, bw, bh] of probeBoxes) {
+  const policy = resolveBatchPolicy(model.session, ort, batchRuntime);
+
+  const runProbePhase = async (
+    strips: readonly { idx: number; outW: number; data: Float32Array }[]
+  ): Promise<OrientationProbeScore[] | null> => {
+    const scores: OrientationProbeScore[] = new Array(strips.length);
+    const buckets = groupWidthBucketsWithPolicy(strips, policy);
+    for (const bucket of buckets) {
+      if (latestJobId !== jobId) return null;
+      const resized = bucket.items.map((item) => ({
+        data: item.data,
+        outW: item.outW,
+        relaxOrtho: false,
+      }));
+      const batchOut = await inferBatch(model, resized, bucket.width, undefined, false);
+      if (latestJobId !== jobId) return null;
+      for (let i = 0; i < bucket.items.length; i++) {
+        const res = batchOut[i];
+        scores[bucket.items[i].idx] = { text: res.text, conf: res.conf };
+      }
+    }
+    return scores;
+  };
+
+  const itemsA = probeBoxes.map(([bx, by, bw, bh], idx) => {
     const outW = computeOutWidth(bw, bh, model.geo);
-    const stripA = resizeRegion(probeGray, probeW, probeH, bx, by, bw, bh, outW, geoH, DEFAULT_BORDER_FILL);
-    const stripB = rotateFloat180(stripA);
-    const resA = await infer(model, stripA, outW, false, undefined, false);
-    if (latestJobId !== jobId) return 0;
-    const resB = await infer(model, stripB, outW, false, undefined, false);
-    if (latestJobId !== jobId) return 0;
-    probesA.push({ text: resA.text, conf: resA.conf });
-    probesB.push({ text: resB.text, conf: resB.conf });
+    return {
+      idx,
+      outW,
+      data: resizeRegion(probeGray, probeW, probeH, bx, by, bw, bh, outW, geoH, DEFAULT_BORDER_FILL),
+    };
+  });
+
+  const probesA = await runProbePhase(itemsA);
+  if (!probesA) return 0;
+
+  if (canSkipInvertedOrientationProbes(axis, probesA)) {
+    return 0;
   }
+
+  const itemsB = itemsA.map((item) => ({
+    idx: item.idx,
+    outW: item.outW,
+    data: rotateFloat180(item.data),
+  }));
+  const probesB = await runProbePhase(itemsB);
+  if (!probesB) return 0;
 
   return selectCoarseOrientation(axis, probesA, probesB);
 }

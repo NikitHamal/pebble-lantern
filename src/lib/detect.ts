@@ -1927,22 +1927,26 @@ export function rotateFloat180(src: Float32Array): Float32Array {
   return out;
 }
 
-/** Compares horizontal vs vertical projection-profile gradient energy on a downsampled flattened page
- *  to classify whether text lines run horizontally (0/180 deg) or vertically (90/270 deg). */
-export function detectTextAxis(
-  rgba: Uint8ClampedArray,
+/** Compares horizontal vs vertical projection-profile gradient energy on a pre-flattened grayscale
+ *  buffer (downsampled to <=360px on the longest side) to classify whether text lines run
+ *  horizontally (0/180 deg) or vertically (90/270 deg). */
+export function detectTextAxisFromFlattened(
+  fl: ArrayLike<number>,
   w: number,
   h: number
 ): TextAxisResult {
-  if (w < 40 || h < 40 || rgba.length < w * h * 4) {
+  if (w < 8 || h < 8 || fl.length < w * h) {
     return { axis: "horizontal", ratio: 1, horizontalEnergy: 0, verticalEnergy: 0 };
   }
-  const { gray, width: sw, height: sh } = downsampleRgbaToGray(rgba, w, h, 360);
-  const { fl } = flatten(gray, sw, sh, false);
+  const maxDim = Math.max(w, h);
+  const scale = maxDim > 360 ? 360 / maxDim : 1;
+  const sw = scale < 1 ? Math.max(1, Math.round(w * scale)) : w;
+  const sh = scale < 1 ? Math.max(1, Math.round(h * scale)) : h;
+  const small: ArrayLike<number> = scale < 1 ? downsampleGray(fl, w, h, sw, sh) : fl;
 
   const sn = sw * sh;
   let lumSum = 0;
-  for (let i = 0; i < sn; i++) lumSum += fl[i];
+  for (let i = 0; i < sn; i++) lumSum += small[i];
   const meanLum = lumSum / Math.max(1, sn);
   const inkThr = Math.min(210, meanLum - 18);
 
@@ -1957,7 +1961,7 @@ export function detectTextAxis(
   for (let y = marginY; y < sh - marginY; y++) {
     const off = y * sw;
     for (let x = marginX; x < sw - marginX; x++) {
-      const v = fl[off + x];
+      const v = small[off + x];
       if (v < inkThr) {
         xs.push(x - cx);
         ys.push(y - cy);
@@ -2004,6 +2008,21 @@ export function detectTextAxis(
   const ratio = horizontalEnergy > 0 ? verticalEnergy / horizontalEnergy : verticalEnergy > 0 ? Infinity : 1;
   const axis: TextAxis = verticalEnergy > horizontalEnergy * 1.15 ? "vertical" : "horizontal";
   return { axis, ratio, horizontalEnergy, verticalEnergy };
+}
+
+/** Compares horizontal vs vertical projection-profile gradient energy on a downsampled flattened page
+ *  to classify whether text lines run horizontally (0/180 deg) or vertically (90/270 deg). */
+export function detectTextAxis(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number
+): TextAxisResult {
+  if (w < 40 || h < 40 || rgba.length < w * h * 4) {
+    return { axis: "horizontal", ratio: 1, horizontalEnergy: 0, verticalEnergy: 0 };
+  }
+  const { gray, width: sw, height: sh } = downsampleRgbaToGray(rgba, w, h, 360);
+  const { fl } = flatten(gray, sw, sh, false);
+  return detectTextAxisFromFlattened(fl, sw, sh);
 }
 
 /** Extracts up to `maxBoxes` high-ink horizontal candidate text-line strips from a flattened grayscale page
@@ -2164,5 +2183,18 @@ export function selectCoarseOrientation(
     return 270;
   }
   return 90;
+}
+
+const WORST_CASE_INVERTED_PROBES: readonly OrientationProbeScore[] = [{ text: "aa", conf: 1 }];
+
+/** Returns true when `selectCoarseOrientation(axis, probesA, probesB)` is guaranteed to return `0`
+ *  for every possible inverted probe list `probesB` (horizontal pages with `a.mean > 0.88`),
+ *  allowing Phase B (180-degree) strip rotation and inference to be skipped without altering accuracy. */
+export function canSkipInvertedOrientationProbes(
+  axis: TextAxis,
+  probesA: readonly OrientationProbeScore[]
+): boolean {
+  if (axis !== "horizontal" || probesA.length === 0) return false;
+  return selectCoarseOrientation(axis, probesA, WORST_CASE_INVERTED_PROBES) === 0;
 }
 
