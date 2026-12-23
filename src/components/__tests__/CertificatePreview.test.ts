@@ -11,6 +11,7 @@ import {
 } from "../CertificatePreview";
 import type { ExtractedField } from "../../lib/docParsers";
 import type { TableResult } from "../../lib/ocrClient";
+import { updateTableCell } from "../../lib/table";
 
 function makeField(overrides: Partial<ExtractedField> & Pick<ExtractedField, "key" | "label" | "english">): ExtractedField {
   return {
@@ -502,5 +503,116 @@ describe("doubtful fields in the document", () => {
     const html = buildMultiPageCertificateDocHtml(pages, "citizenship", pages[0].fields);
     expect(html).not.toContain("XXX");
     expect(html).not.toContain("Not read");
+  });
+});
+
+describe("cleared englishOverridden table cells and AD (BS) dual dates", () => {
+  it("renders blank placeholders for cleared englishOverridden cells instead of raw Devanagari across Word HTML, plain text, and preview", () => {
+    const baseTable: TableResult = {
+      box: [0, 0, 400, 120],
+      rows: 2,
+      cols: 2,
+      grid: [
+        ["विवरण", "रकम"],
+        ["भूमि कर", "५,०००"],
+      ],
+      cells: [
+        { row: 0, col: 0, rowSpan: 1, colSpan: 1, text: "विवरण", english: "Particulars" },
+        { row: 0, col: 1, rowSpan: 1, colSpan: 1, text: "रकम", english: "Amount" },
+        { row: 1, col: 0, rowSpan: 1, colSpan: 1, text: "भूमि कर", english: "Land Tax" },
+        // Untranslated cell (englishOverridden not set) should still fall back to raw text
+        { row: 1, col: 1, rowSpan: 1, colSpan: 1, text: "५,०००", english: "" },
+      ],
+      markdown: "",
+    };
+
+    const clearedTable = updateTableCell(baseTable, 1, 0, { english: "" });
+    const fields = [makeField({ key: "panNo", label: "PAN", english: "609821453" })];
+
+    const html = buildCertificateDocHtml("tax_receipt", fields, [clearedTable]);
+    expect(html).not.toContain("भूमि कर");
+    expect(html).toContain(">—</td>");
+    expect(html).toContain("५,०००");
+
+    const plain = buildCertificatePlainText("tax_receipt", fields, undefined, "all", [clearedTable]);
+    expect(plain).not.toContain("भूमि कर");
+    expect(plain).toContain("— | ५,०००");
+
+    const markup = renderToStaticMarkup(
+      React.createElement(CertificatePreview, {
+        docType: "tax_receipt",
+        fields,
+        tables: [clearedTable],
+      })
+    );
+    expect(markup).not.toContain("भूमि कर");
+    expect(markup).toContain(">—</td>");
+    expect(markup).toContain("५,०००");
+  });
+
+  it("omits schedule tables when every cell has been cleared via englishOverridden", () => {
+    const allCleared: TableResult = {
+      box: [0, 0, 200, 80],
+      rows: 1,
+      cols: 2,
+      grid: [["क", "ख"]],
+      cells: [
+        { row: 0, col: 0, rowSpan: 1, colSpan: 1, text: "क", english: "", englishOverridden: true },
+        { row: 0, col: 1, rowSpan: 1, colSpan: 1, text: "ख", english: "   ", englishOverridden: true },
+      ],
+      markdown: "",
+    };
+    const fields = [makeField({ key: "panNo", label: "PAN", english: "609821453" })];
+
+    const html = buildCertificateDocHtml("tax_receipt", fields, [allCleared]);
+    expect(html).not.toContain("Tax Payment Schedule");
+    expect(html).not.toContain("क");
+    expect(html).not.toContain("ख");
+
+    const plain = buildCertificatePlainText("tax_receipt", fields, undefined, "all", [allCleared]);
+    expect(plain).not.toContain("Tax Payment Schedule");
+    expect(plain).not.toContain("क");
+
+    const markup = renderToStaticMarkup(
+      React.createElement(CertificatePreview, {
+        docType: "tax_receipt",
+        fields,
+        tables: [allCleared],
+      })
+    );
+    expect(markup).not.toContain("Tax Payment Schedule");
+    expect(markup).not.toContain("क");
+  });
+
+  it("renders AD (BS) birth dates in the correct BS and AD rows in CertificatePreview and Word HTML", () => {
+    const fields = [
+      makeField({ key: "fullName", label: "Full Name", english: "Sita Sharma" }),
+      makeField({ key: "dateOfBirth", label: "Date of Birth", english: "1998-05-12 A.D. (2055-01-29 B.S.)" }),
+    ];
+
+    const html = buildCertificateDocHtml("citizenship", fields);
+    expect(html).toContain(
+      "<tr><td>Date of Birth:</td><td colspan=\"2\">Year: 2055 &nbsp;&nbsp; Month: 01 &nbsp;&nbsp; Day: 29</td></tr>"
+    );
+    expect(html).toContain(
+      "<tr><td style=\"font-weight:bold;\">Date of Birth (AD):</td><td colspan=\"2\"><strong>Year:</strong> 1998 &nbsp;&nbsp; <strong>Month:</strong> 05 &nbsp;&nbsp; <strong>Day:</strong> 12</td></tr>"
+    );
+
+    const markup = renderToStaticMarkup(
+      React.createElement(CertificatePreview, {
+        docType: "citizenship",
+        fields,
+      })
+    );
+    const dobBsIdx = markup.indexOf("Date of Birth:");
+    const dobAdIdx = markup.indexOf("Date of Birth (AD):");
+    expect(dobBsIdx).toBeGreaterThan(-1);
+    expect(dobAdIdx).toBeGreaterThan(dobBsIdx);
+    const frontSection = markup.slice(dobBsIdx, dobAdIdx);
+    const backSection = markup.slice(dobAdIdx);
+    expect(frontSection).toContain("2055");
+    expect(frontSection).not.toContain("1998");
+    expect(backSection).toContain("1998");
+    expect(backSection).not.toContain("2055");
   });
 });

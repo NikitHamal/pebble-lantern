@@ -113,6 +113,46 @@ describe("CertificatePreview dual BS/AD date splitting and Word .doc export", ()
     });
   });
 
+  it("detects AD (BS) parenthesized dates with explicit markers or BS_UNAMBIGUOUS_YEAR_MIN and preserves ambiguous historical BS (AD) order", () => {
+    expect(splitDualDateParts("1998-05-12 A.D. (2055-01-29 B.S.)")).toEqual({
+      bs: { year: "2055", month: "01", day: "29" },
+      ad: { year: "1998", month: "05", day: "12" },
+    });
+
+    expect(splitDualDateParts("May 12, 1998 A.D. (2055-01-29)")).toEqual({
+      bs: { year: "2055", month: "01", day: "29" },
+      ad: { year: "1998", month: "May", day: "12" },
+    });
+
+    expect(splitDualDateParts("1998-05-12 (2055-01-29 B.S.)")).toEqual({
+      bs: { year: "2055", month: "01", day: "29" },
+      ad: { year: "1998", month: "05", day: "12" },
+    });
+
+    // Without explicit markers, year >= BS_UNAMBIGUOUS_YEAR_MIN (2036) inside parentheses identifies AD (BS)
+    expect(splitDualDateParts("1998-05-12 (2055-01-29)")).toEqual({
+      bs: { year: "2055", month: "01", day: "29" },
+      ad: { year: "1998", month: "05", day: "12" },
+    });
+
+    expect(splitDualDateParts("July 28, 1999 (2056-04-12)")).toEqual({
+      bs: { year: "2056", month: "04", day: "12" },
+      ad: { year: "1999", month: "July", day: "28" },
+    });
+
+    // Explicit markers still handle historical pre-2036 BS dates in AD (BS) order
+    expect(splitDualDateParts("1973-04-13 A.D. (2030-01-01 B.S.)")).toEqual({
+      bs: { year: "2030", month: "01", day: "01" },
+      ad: { year: "1973", month: "04", day: "13" },
+    });
+
+    // Without markers and both years below BS_UNAMBIGUOUS_YEAR_MIN, keep default BS (AD) mapping
+    expect(splitDualDateParts("2030-01-01 (1973-04-13)")).toEqual({
+      bs: { year: "2030", month: "01", day: "01" },
+      ad: { year: "1973", month: "04", day: "13" },
+    });
+  });
+
   it("renders B.S. parts on front Date of Birth row and A.D. parts on back Date of Birth (AD) row in .doc export", () => {
     const doc = getDemoSample("citizenship");
     const html = buildCertificateDocHtml("citizenship", doc.fields);
@@ -122,6 +162,20 @@ describe("CertificatePreview dual BS/AD date splitting and Word .doc export", ()
     );
     expect(html).toContain(
       "<tr><td style=\"font-weight:bold;\">Date of Birth (AD):</td><td colspan=\"2\"><strong>Year:</strong> 1999 &nbsp;&nbsp; <strong>Month:</strong> July &nbsp;&nbsp; <strong>Day:</strong> 28</td></tr>"
+    );
+
+    // Also verify AD (BS) formatted DOB does not swap years in citizenship Word HTML
+    const adFirstFields = doc.fields.map((f) =>
+      f.key === "dateOfBirth"
+        ? { ...f, english: "1998-05-12 A.D. (2055-01-29 B.S.)" }
+        : f
+    );
+    const adFirstHtml = buildCertificateDocHtml("citizenship", adFirstFields);
+    expect(adFirstHtml).toContain(
+      "<tr><td>Date of Birth:</td><td colspan=\"2\">Year: 2055 &nbsp;&nbsp; Month: 01 &nbsp;&nbsp; Day: 29</td></tr>"
+    );
+    expect(adFirstHtml).toContain(
+      "<tr><td style=\"font-weight:bold;\">Date of Birth (AD):</td><td colspan=\"2\"><strong>Year:</strong> 1998 &nbsp;&nbsp; <strong>Month:</strong> 05 &nbsp;&nbsp; <strong>Day:</strong> 12</td></tr>"
     );
   });
 });

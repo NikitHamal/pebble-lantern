@@ -2,7 +2,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { TablePreview, groupTableCellsByRow } from "../TablePreview";
-import { ensureTableCells, type TableCellResult, type TableResult } from "../../lib/table";
+import { ensureTableCells, updateTableCell, type TableCellResult, type TableResult } from "../../lib/table";
 
 function legacyRowCells(table: TableResult, row: number): TableCellResult[] {
   return ensureTableCells(table)
@@ -110,5 +110,39 @@ describe("TablePreview row grouping and memoization", () => {
     for (let r = 0; r < 2; r++) {
       expect(grouped.get(r) ?? []).toEqual(legacyRowCells(table, r));
     }
+  });
+
+  it("does not render raw Devanagari in the read-only English view when a cell is cleared via englishOverridden", () => {
+    const baseTable: TableResult = {
+      box: [0, 0, 300, 120],
+      rows: 2,
+      cols: 2,
+      grid: [
+        ["विवरण", "रकम"],
+        ["भूमि कर", "५,०००"],
+      ],
+      cells: [
+        { row: 0, col: 0, rowSpan: 1, colSpan: 1, text: "विवरण", english: "Particulars" },
+        { row: 0, col: 1, rowSpan: 1, colSpan: 1, text: "रकम", english: "Amount" },
+        { row: 1, col: 0, rowSpan: 1, colSpan: 1, text: "भूमि कर", english: "Land Tax" },
+        // Untranslated cell (englishOverridden not set) should still fall back to raw Nepali text
+        { row: 1, col: 1, rowSpan: 1, colSpan: 1, text: "५,०००", english: "" },
+      ],
+      markdown: "",
+    };
+
+    const clearedTable = updateTableCell(baseTable, 1, 0, { english: "" });
+    const html = renderToStaticMarkup(React.createElement(TablePreview, { tables: [clearedTable] }));
+
+    const tdMatches = [...html.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)];
+    expect(tdMatches).toHaveLength(2);
+
+    // Cleared cell: Nepali div shows raw text, English div stays empty (no Devanagari fallback)
+    const clearedCellDivs = [...tdMatches[0][1].matchAll(/<div[^>]*>([\s\S]*?)<\/div>/g)].map((m) => m[1]);
+    expect(clearedCellDivs).toEqual(["भूमि कर", ""]);
+
+    // Untranslated cell: both Nepali div and English fallback div show raw text
+    const untranslatedCellDivs = [...tdMatches[1][1].matchAll(/<div[^>]*>([\s\S]*?)<\/div>/g)].map((m) => m[1]);
+    expect(untranslatedCellDivs).toEqual(["५,०००", "५,०००"]);
   });
 });

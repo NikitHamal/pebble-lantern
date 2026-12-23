@@ -3,6 +3,7 @@ import type { TableResult } from "../lib/ocrClient";
 import {
   ensureTableCells,
   getPreferredEnglishTableMarkdown,
+  resolveCellEnglishText,
   toMarkdownTable,
   type TableCellResult,
 } from "../lib/table";
@@ -138,7 +139,7 @@ export const TablePreview = React.memo(function TablePreview({
                             ) : (
                               <>
                                 {showNepali && <div className="px-2 py-1">{cell.text}</div>}
-                                {showEnglish && <div className="px-2 py-1">{cell.english || cell.text}</div>}
+                                {showEnglish && <div className="px-2 py-1">{resolveCellEnglishText(cell)}</div>}
                               </>
                             )}
                           </Tag>
