@@ -7,13 +7,11 @@
 
 import type { ExtractedField } from "./docParsers";
 import {
-  bsToAd,
-  formatBsDateWithAd,
   formatNepalAreaEnglish,
   formatNprAmount,
   isLikelyBsDate,
   neDigitsToAscii,
-  parseBsDate,
+  scanBsDateSpans,
 } from "./nepaliGazetteer";
 import { translateTableTerm } from "./tableTerms";
 import { translateLegalPhrase } from "./nepaliLegalGlossary";
@@ -144,19 +142,24 @@ export function protectEntities(
     maskedText = maskedText.replace(pattern, () => token);
   }
 
-  // 2. Lock inline B.S. dates (e.g. "२०८१-०९-१५" or "2081/09/15") while preserving Gregorian A.D. dates.
-  maskedText = maskedText.replace(
-    /(?:२०|१९|20|19)[०-९0-9]{2}[-/.][०-९0-9]{1,2}[-/.][०-९0-9]{1,2}/g,
-    (match, offset: number, fullStr: string) => {
-      const localContext = getDateLocalContext(fullStr, offset, match.length);
-      if (!isLikelyBsDate(match, localContext)) {
-        return match;
+  // 2. Lock inline B.S. dates (YYYY-MM-DD, DD-MM-YYYY, named Nepali dates) while preserving Gregorian A.D. dates.
+  const dateSpans = scanBsDateSpans(maskedText);
+  if (dateSpans.length > 0) {
+    let cursor = 0;
+    let nextText = "";
+    for (const span of dateSpans) {
+      nextText += maskedText.slice(cursor, span.start);
+      const localContext = getDateLocalContext(maskedText, span.start, span.end - span.start);
+      if (isLikelyBsDate(span.raw, localContext)) {
+        nextText += lockValue(span.formatted);
+      } else {
+        nextText += span.raw;
       }
-      const ad = bsToAd(match);
-      const formatted = ad ? `${neDigitsToAscii(match)} B.S. (${ad})` : neDigitsToAscii(match);
-      return lockValue(formatted);
+      cursor = span.end;
     }
-  );
+    nextText += maskedText.slice(cursor);
+    maskedText = nextText;
+  }
 
   // 3. Lock inline NPR amounts (e.g. "रु. ४,८५०", "रू ४८५०/-", "NPR 4,850").
   maskedText = maskedText.replace(
@@ -392,9 +395,9 @@ export interface TablesTranslationResult {
   error?: string;
 }
 
-const BS_DATE_CELL_RE = /^(?:२०|१९|20|19)[०-९0-9]{2}[-/.][०-९0-9]{1,2}[-/.][०-९0-9]{1,2}$/;
 const EXPLICIT_AREA_CELL_RE =
   /रोपनी|आना|पैसा|दाम|बिघा|विघा|कट्ठा|कठ्ठा|धुर|वर्ग\s*मि(?:टर|\.)?|व\.?\s*मि\.?|ropani|aana|bigha|kattha|dhur|sq\.?\s*m/i;
+const AREA_HEADER_RE = /क्षेत्रफल|area|रोपनी|बिघा|विघा|ropani|bigha/i;
 const FOUR_PART_AREA_CELL_RE =
   /^[०-९0-9]+\s*[-/.]\s*[०-९0-9]+\s*[-/.]\s*[०-९0-9]+\s*[-/.]\s*[०-९0-9]+$/;
 const THREE_PART_AREA_CELL_RE =
@@ -403,24 +406,52 @@ const NPR_AMOUNT_CELL_RE =
   /^(?:रुपैयाँ|रुपैया|रु\.?|रू\.?|NRs\.?|Rs\.?|NPR\.?)\s*[०-९0-9][०-९0-9,]*(?:\.[०-९0-9]{1,2})?(?:\/-)?$/i;
 const DEVANAGARI_LETTER_RE = /[\u0900-\u0963\u0970-\u097F]/;
 
+function isValidRopaniTuple(trimmed: string): boolean {
+  const parts = neDigitsToAscii(trimmed).split(/\s*[-/.]\s*/);
+  if (parts.length !== 4) return false;
+  const [ropani, aana, paisa, dam] = parts.map((p) => parseInt(p, 10));
+  if (
+    !Number.isFinite(ropani) ||
+    !Number.isFinite(aana) ||
+    !Number.isFinite(paisa) ||
+    !Number.isFinite(dam)
+  ) {
+    return false;
+  }
+  // Reject 4-digit years in the first segment (e.g. "2081-09-15-0421", "2081-02-01-03").
+  if (parts[0].length === 4 && ropani >= 1900 && ropani <= 2100) {
+    return false;
+  }
+  // Ropani sub-unit bounds: 1 Ropani = 16 Aana, 1 Aana = 4 Paisa, 1 Paisa = 4 Dam.
+  return aana < 16 && paisa < 4 && dam < 4;
+}
+
 function tryNormalizeDeterministicCell(
   trimmed: string,
   context?: { district?: string; header?: string }
 ): string | null {
   if (!trimmed) return "";
 
-  // 1. Standalone B.S. date -> B.S. (A.D.)
-  if (BS_DATE_CELL_RE.test(trimmed) && isLikelyBsDate(trimmed, context?.header)) {
-    const parsed = parseBsDate(trimmed);
-    const ad = parsed ? bsToAd(trimmed) : "";
-    return formatBsDateWithAd(trimmed, ad);
+  // 1. Standalone B.S. date (YYYY-MM-DD, DD-MM-YYYY, or named Nepali date) -> B.S. (A.D.)
+  const dateSpans = scanBsDateSpans(trimmed);
+  if (
+    dateSpans.length === 1 &&
+    dateSpans[0].start === 0 &&
+    dateSpans[0].end === trimmed.length &&
+    isLikelyBsDate(trimmed, context?.header)
+  ) {
+    return dateSpans[0].formatted;
   }
 
-  // 2. Land area (4-part Ropani tuple, explicit unit keywords, or 3-part tuple under Area header)
-  const isAreaHeader = Boolean(context?.header && /क्षेत्रफल|area/i.test(context.header));
+  // 2. Land area (explicit unit keywords, guarded 4-part Ropani tuple, or 3-part tuple under Area header)
+  const hasHeader = Boolean(context?.header && context.header.trim().length > 0);
+  const isAreaHeader = Boolean(context?.header && AREA_HEADER_RE.test(context.header));
+  const isFourPartArea =
+    FOUR_PART_AREA_CELL_RE.test(trimmed) &&
+    (isAreaHeader || (!hasHeader && isValidRopaniTuple(trimmed)));
   if (
     EXPLICIT_AREA_CELL_RE.test(trimmed) ||
-    FOUR_PART_AREA_CELL_RE.test(trimmed) ||
+    isFourPartArea ||
     (isAreaHeader && THREE_PART_AREA_CELL_RE.test(trimmed))
   ) {
     const formatted = formatNepalAreaEnglish(trimmed, context?.district ? { district: context.district } : undefined);
