@@ -28,6 +28,7 @@ import {
   rotateRgbaBounded,
   rotateRgbaOrthogonal,
   selectCoarseOrientation,
+  selectEarlyCoarseOrientation,
   shouldSuppressStamps,
   splitTallBoxes,
   splitWideBox,
@@ -1345,13 +1346,17 @@ export function finalizeDocumentOrder(
   return { orderedLines, plainText, proseText };
 }
 
+export const ORIENTATION_PROBE_MAX_WIDTH = 640;
+
 /** Runs fast coarse 4-way orientation detection (0 / 90 / 180 / 270 deg) inside the worker:
  *  1. Compares horizontal vs vertical projection-profile gradient energy.
  *  2. Extracts up to 3 high-ink horizontal candidate text-line strips (after a 90° CW preview
  *     rotation when lines run vertically).
- *  3. Waits for `pendingModel` only when candidate strips exist, and runs fast greedy CTC
- *     decoding (`useLm = false`) on both opposite orientations to select the winner. */
-async function detectCoarseOrientationForWorker(
+ *  3. Waits for `pendingModel` only when candidate strips exist, caps probe width via horizontal
+ *     center-windowing (`<= ORIENTATION_PROBE_MAX_WIDTH`), batches opposite strips via `inferBatch`
+ *     when `widths` batching is active and within `policy.maxBatchWidthSum`, and exits early after
+ *     probe 1 when `selectEarlyCoarseOrientation` returns a decisive result. */
+export async function detectCoarseOrientationForWorker(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
@@ -1381,18 +1386,61 @@ async function detectCoarseOrientationForWorker(
   if (latestJobId !== jobId) return 0;
 
   const geoH = model.geo.height;
+  const maxProbeW = Math.min(model.geo.wmax, ORIENTATION_PROBE_MAX_WIDTH);
+  const policy = resolveBatchPolicy(model.session, ort);
+  const widthMaskSupported = supportsWidthMask(model.session);
   const probesA: OrientationProbeScore[] = [];
   const probesB: OrientationProbeScore[] = [];
   for (const [bx, by, bw, bh] of probeBoxes) {
-    const outW = computeOutWidth(bw, bh, model.geo);
-    const stripA = resizeRegion(probeGray, probeW, probeH, bx, by, bw, bh, outW, geoH, DEFAULT_BORDER_FILL);
+    const rawOutW = computeOutWidth(bw, bh, model.geo);
+    let winX = bx;
+    let winW = bw;
+    let outW = rawOutW;
+    if (rawOutW > maxProbeW) {
+      outW = maxProbeW;
+      const stretch = Math.max(1e-3, model.geo.wstretch);
+      winW = Math.min(bw, Math.max(1, Math.round((outW * Math.max(1, bh)) / (geoH * stretch))));
+      winX = bx + Math.floor((bw - winW) / 2);
+    }
+
+    const stripA = resizeRegion(probeGray, probeW, probeH, winX, by, winW, bh, outW, geoH, DEFAULT_BORDER_FILL);
     const stripB = rotateFloat180(stripA);
-    const resA = await infer(model, stripA, outW, false, undefined, false);
-    if (latestJobId !== jobId) return 0;
-    const resB = await infer(model, stripB, outW, false, undefined, false);
-    if (latestJobId !== jobId) return 0;
-    probesA.push({ text: resA.text, conf: resA.conf });
-    probesB.push({ text: resB.text, conf: resB.conf });
+
+    const canBatchPair =
+      widthMaskSupported &&
+      2 * outW <= policy.maxBatchWidthSum &&
+      (policy.maxBatchSize >= 2 || (policy.narrowMaxBatchSize >= 2 && outW <= policy.narrowMaxWidth));
+
+    let resA: InferResult;
+    let resB: InferResult;
+    if (canBatchPair) {
+      [resA, resB] = await inferBatch(
+        model,
+        [
+          { data: stripA, outW, relaxOrtho: false },
+          { data: stripB, outW, relaxOrtho: false },
+        ],
+        outW,
+        undefined,
+        false
+      );
+      if (latestJobId !== jobId) return 0;
+    } else {
+      resA = await infer(model, stripA, outW, false, undefined, false);
+      if (latestJobId !== jobId) return 0;
+      resB = await infer(model, stripB, outW, false, undefined, false);
+      if (latestJobId !== jobId) return 0;
+    }
+
+    const scoreA: OrientationProbeScore = { text: resA.text, conf: resA.conf };
+    const scoreB: OrientationProbeScore = { text: resB.text, conf: resB.conf };
+    probesA.push(scoreA);
+    probesB.push(scoreB);
+
+    if (probesA.length === 1) {
+      const early = selectEarlyCoarseOrientation(axis, scoreA, scoreB);
+      if (early !== null) return early;
+    }
   }
 
   return selectCoarseOrientation(axis, probesA, probesB);
