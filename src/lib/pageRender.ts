@@ -10,9 +10,9 @@ import type { PdfDocumentCache } from "./pagePreparationCache";
 import { rotateCanvas90, type PageRotation } from "./pageRotation";
 
 /** PDF points to pixels: about 160 dpi for a whole page, up to 360 dpi for a small document on it. */
-const PAGE_SCALE = 2.2;
-const MAX_CONTENT_SCALE = 5;
-const PROBE_SIDE = 800;
+export const PAGE_SCALE = 2.2;
+export const MAX_CONTENT_SCALE = 5;
+export const PROBE_SIDE = 800;
 
 /** One page of a document: a page of its file, or the area of that page holding one card. */
 export interface DocPart {
@@ -45,7 +45,11 @@ interface Drawn {
   area: Box;
 }
 
-const WHOLE_PAGE: Box = [0, 0, 1, 1];
+export const WHOLE_PAGE: Box = [0, 0, 1, 1];
+
+function isWholePage(box: Box): boolean {
+  return box === WHOLE_PAGE || (box[0] === 0 && box[1] === 0 && box[2] === 1 && box[3] === 1);
+}
 
 function createCanvas(width: number, height: number, failure: string) {
   const canvas = document.createElement("canvas");
@@ -76,7 +80,7 @@ function probeContent(page: HTMLCanvasElement, within: Box): Box {
   const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height);
   release(canvas);
   // An area already cut out for one card is drawn again in any case, so any trimming helps.
-  const box = findContentBox(data, width, height, within !== WHOLE_PAGE);
+  const box = findContentBox(data, width, height, !isWholePage(within));
   if (!box) return within;
   return [
     within[0] + (box[0] / width) * within[2],
@@ -86,25 +90,71 @@ function probeContent(page: HTMLCanvasElement, within: Box): Box {
   ];
 }
 
-async function renderPdfPage(page: PDFPageProxy, within: Box): Promise<Drawn> {
+export async function renderPdfPage(
+  page: PDFPageProxy,
+  within: Box,
+  probeCanvas?: HTMLCanvasElement
+): Promise<Drawn> {
   const failure = "Unable to render this PDF page.";
   const base = page.getViewport({ scale: 1 });
-  const desired = boundedSize(base.width * PAGE_SCALE, base.height * PAGE_SCALE);
-  const scale = Math.min(desired.width / base.width, desired.height / base.height);
-  const viewport = page.getViewport({ scale });
-  const whole = createCanvas(
-    Math.min(desired.width, viewport.width),
-    Math.min(desired.height, viewport.height),
-    failure
-  );
-  await page.render({ canvasContext: whole.ctx, viewport }).promise;
 
-  const area = probeContent(whole.canvas, within);
-  if (area === WHOLE_PAGE) return { canvas: whole.canvas, area };
-  const [x, y, w, h] = [area[0] * base.width, area[1] * base.height, area[2] * base.width, area[3] * base.height];
+  let area: Box;
+  if (isWholePage(within)) {
+    const desired = boundedSize(base.width * PAGE_SCALE, base.height * PAGE_SCALE);
+    const scale = Math.min(desired.width / base.width, desired.height / base.height);
+    const viewport = page.getViewport({ scale });
+    const whole = createCanvas(
+      Math.min(desired.width, viewport.width),
+      Math.min(desired.height, viewport.height),
+      failure
+    );
+    await page.render({ canvasContext: whole.ctx, viewport }).promise;
+
+    area = probeContent(whole.canvas, within);
+    if (isWholePage(area)) return { canvas: whole.canvas, area: WHOLE_PAGE };
+    release(whole.canvas);
+  } else if (probeCanvas && probeCanvas.width > 0 && probeCanvas.height > 0) {
+    area = probeContent(probeCanvas, within);
+  } else {
+    const [wx, wy, ww, wh] = [
+      within[0] * base.width,
+      within[1] * base.height,
+      Math.max(1, within[2] * base.width),
+      Math.max(1, within[3] * base.height),
+    ];
+    const rawProbeScale = Math.min(PAGE_SCALE, PROBE_SIDE / Math.max(ww, wh));
+    const probeSize = boundedSize(ww * rawProbeScale, wh * rawProbeScale, PROBE_SIDE);
+    const probeScale = Math.min(probeSize.width / ww, probeSize.height / wh);
+    const probe = createCanvas(ww * probeScale, wh * probeScale, failure);
+    await page.render({
+      canvasContext: probe.ctx,
+      viewport: page.getViewport({
+        scale: probeScale,
+        offsetX: -wx * probeScale,
+        offsetY: -wy * probeScale,
+      }),
+    }).promise;
+    const { data, width, height } = probe.ctx.getImageData(0, 0, probe.canvas.width, probe.canvas.height);
+    release(probe.canvas);
+    const box = findContentBox(data, width, height, true);
+    area = box
+      ? [
+          within[0] + (box[0] / width) * within[2],
+          within[1] + (box[1] / height) * within[3],
+          (box[2] / width) * within[2],
+          (box[3] / height) * within[3],
+        ]
+      : within;
+  }
+
+  const [x, y, w, h] = [
+    area[0] * base.width,
+    area[1] * base.height,
+    Math.max(1, area[2] * base.width),
+    Math.max(1, area[3] * base.height),
+  ];
   const size = boundedSize(w * MAX_CONTENT_SCALE, h * MAX_CONTENT_SCALE);
   const zoom = Math.min(size.width / w, size.height / h);
-  release(whole.canvas);
   const part = createCanvas(w * zoom, h * zoom, failure);
   await page.render({
     canvasContext: part.ctx,
@@ -127,7 +177,7 @@ async function renderImage(file: File, within: Box): Promise<Drawn> {
     whole.ctx.drawImage(bmp, 0, 0, whole.canvas.width, whole.canvas.height);
 
     const area = probeContent(whole.canvas, within);
-    if (area === WHOLE_PAGE) return { canvas: whole.canvas, area };
+    if (isWholePage(area)) return { canvas: whole.canvas, area: WHOLE_PAGE };
     const [x, y, w, h] = [area[0] * bmp.width, area[1] * bmp.height, area[2] * bmp.width, area[3] * bmp.height];
     const size = boundedSize(w, h);
     release(whole.canvas);
@@ -144,7 +194,8 @@ export async function renderPage(
   { file, parts }: PageSource,
   pdfCache: PdfDocumentCache,
   pageNumber = 1,
-  rotation: PageRotation = 0
+  rotation: PageRotation = 0,
+  probeCanvas?: HTMLCanvasElement
 ): Promise<RenderedPage> {
   validateFile(file);
 
@@ -160,7 +211,7 @@ export async function renderPage(
     }
     const page = await pdf.getPage(Math.max(1, Math.min(part?.page ?? pageNumber, pageCount)));
     try {
-      drawn = await renderPdfPage(page, within);
+      drawn = await renderPdfPage(page, within, probeCanvas);
     } finally {
       page.cleanup();
     }
@@ -187,7 +238,8 @@ export async function renderPageForReading(
   source: PageSource,
   pdfCache: PdfDocumentCache,
   pageNumber = 1,
-  rotation: PageRotation = 0
+  rotation: PageRotation = 0,
+  probeCanvas?: HTMLCanvasElement
 ): Promise<{
   canvas: HTMLCanvasElement;
   rgba: ArrayBuffer;
@@ -203,7 +255,8 @@ export async function renderPageForReading(
     source,
     pdfCache,
     pageNumber,
-    rotation
+    rotation,
+    probeCanvas
   );
   const rotatedCtx = rotatedCanvas.getContext("2d", { willReadFrequently: true });
   if (!rotatedCtx) {

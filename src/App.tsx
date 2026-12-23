@@ -38,13 +38,13 @@ import { canvasToBlobUrl, collectBlobUrls, revokeRemovedBlobUrls } from "./lib/b
 import { ocrClient, type LineResult, type TableResult } from "./lib/ocrClient";
 import { boundedSize, LIMITS, validateFile } from "./lib/limits";
 import {
-  PdfDocumentCache,
   evictOldestPreparedCanvases,
   getMatchingPreparedCanvas,
   preparedCanvasKey,
   releaseAllPreparedCanvases,
   releasePreparedDocCanvases,
   storePreparedCanvasEntry,
+  type PdfDocumentCache,
   type PreparedCanvasEntry,
 } from "./lib/pagePreparationCache";
 import type { Affine } from "./lib/affine";
@@ -476,7 +476,12 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const rawCanvasesRef = useRef<Map<string, PreparedCanvasEntry>>(new Map());
-  const pdfCacheRef = useRef<PdfDocumentCache>(new PdfDocumentCache());
+  const pdfCacheRef = useRef<PdfDocumentCache | null>(null);
+  const getPdfCache = useCallback(async (): Promise<PdfDocumentCache> => {
+    if (pdfCacheRef.current) return pdfCacheRef.current;
+    const { PdfDocumentCache: Cache } = await import("./lib/pdfDocumentCache");
+    return (pdfCacheRef.current ??= new Cache());
+  }, []);
   const scanTokenRef = useRef(0);
   const stoppedRef = useRef(new Set<string>());
   const readQueueRef = useRef<Promise<unknown>>(Promise.resolve());
@@ -543,7 +548,6 @@ export default function App() {
 
   useEffect(() => {
     const canvases = rawCanvasesRef.current;
-    const pdfCache = pdfCacheRef.current;
     const batchControllers = batchAbortControllersRef.current;
     const exportControllers = exportAbortControllersRef.current;
     return () => {
@@ -554,7 +558,7 @@ export default function App() {
       exportControllers.clear();
       translationCoordinatorRef.current?.abortAll();
       releaseAllPreparedCanvases(canvases);
-      void pdfCache.releaseAll();
+      void pdfCacheRef.current?.releaseAll();
     };
   }, []);
 
@@ -777,6 +781,7 @@ export default function App() {
         statusPrefix?: string;
         skipTranslation?: boolean;
         onPageScanned?: (pageNumber: number, page: PageCache) => void;
+        probeCanvas?: HTMLCanvasElement;
       }
     ): Promise<boolean> => {
       const preserveCurrentPage = Boolean(options?.preserveCurrentPage);
@@ -835,7 +840,14 @@ export default function App() {
           shouldDeskew = !cachedEntry.deskewed;
           toPage = cachedEntry.toPage;
         } else {
-          const rendered = await renderPageToCanvas(docId, source, pdfCacheRef.current, pageNum, rotation);
+          const rendered = await renderPageToCanvas(
+            docId,
+            source,
+            await getPdfCache(),
+            pageNum,
+            rotation,
+            options?.probeCanvas
+          );
           createdUrl = rendered.url;
           if (isStale()) {
             if (rendered.url.startsWith("blob:")) URL.revokeObjectURL(rendered.url);
@@ -1131,7 +1143,7 @@ export default function App() {
   );
 
   const scanAllRemainingPages = useCallback(
-    async (docId: string): Promise<boolean> => {
+    async (docId: string, probeCanvases?: ReadonlyMap<number, HTMLCanvasElement>): Promise<boolean> => {
       const initialDoc = packetRef.current.find((d) => d.id === docId);
       if (!initialDoc) return false;
 
@@ -1171,6 +1183,7 @@ export default function App() {
           }
           if (currentDoc.pages[pageNum]) continue;
           const rot = currentDoc.rotations[pageNum] ?? 0;
+          const sourcePage = currentDoc.parts?.[pageNum - 1]?.page ?? pageNum;
           const ok = await scanPage(
             docId,
             currentDoc,
@@ -1183,6 +1196,7 @@ export default function App() {
               preserveCurrentPage: true,
               skipTranslation: true,
               statusPrefix: `Page ${pageNum} of ${currentDoc.pageCount}`,
+              probeCanvas: probeCanvases?.get(sourcePage),
               onPageScanned: (scannedPageNum, pg) => {
                 if (batchController.signal.aborted || batchCancelRef.current.has(docId)) return;
                 const provider = activeProviderRef.current;
@@ -1389,10 +1403,23 @@ export default function App() {
       if (!stoppedRef.current.has(docId)) await scanAllRemainingPages(docId);
       const doc = find();
       if (!doc || Object.keys(doc.pages).length < doc.pageCount) return;
-      const { separate } = await import("./lib/splitCards");
-      const parts = separate(doc);
-      if (!parts || !find()) return;
-      const created = parts.map((part) => createDoc(doc.file, part));
+      const { prepareSeparatedDocs } = await import("./lib/splitCards");
+      const prepared = await prepareSeparatedDocs(
+        doc,
+        (pageNum) => rawCanvasesRef.current.get(preparedCanvasKey(docId, pageNum)),
+        OFFLINE_PROVIDER_ID
+      );
+      if (!prepared || !mountedRef.current || !find()) {
+        prepared?.revoke();
+        return;
+      }
+
+      const created = prepared.docs.map((part) => createDoc(doc.file, part as Partial<PacketDoc>));
+
+      // Share the open PDFDocumentProxy across all split person documents before releasing the original.
+      for (const person of created) {
+        pdfCacheRef.current?.retain(person.id, doc.file);
+      }
 
       // Edits made while the pages were being read stay in the original, which is not separated again.
       const keep = hasUserEdits(doc);
@@ -1400,14 +1427,32 @@ export default function App() {
       setPacket((prev) =>
         prev.flatMap((d) => (d.id !== docId ? [d] : keep ? [...created, { ...d, ...original }] : created))
       );
+
       if (!keep) {
         setActiveId((id) => (id === docId ? created[0].id : id));
-        releaseDocCanvases(docId);
-        void pdfCacheRef.current.release(docId);
+        void pdfCacheRef.current?.release(docId);
       }
-      for (const person of created) {
-        if (!person.pages[1]) await scanPage(person.id, person, 1, blurBoost, undefined, person.rotations[1], notebookMode);
-        await scanAllRemainingPages(person.id);
+
+      try {
+        for (const person of created) {
+          if (!person.pages[1]) {
+            await scanPage(
+              person.id,
+              person,
+              1,
+              blurBoost,
+              undefined,
+              person.rotations[1],
+              notebookMode,
+              { probeCanvas: prepared.probeCanvases.get(person.parts?.[0]?.page ?? 1) }
+            );
+          }
+          await scanAllRemainingPages(person.id, prepared.probeCanvases);
+        }
+      } finally {
+        if (!keep) {
+          releaseDocCanvases(docId);
+        }
       }
     },
     [blurBoost, notebookMode, releaseDocCanvases, scanAllRemainingPages, scanPage]
@@ -2365,7 +2410,7 @@ export default function App() {
               const rendered = await renderPageCanvasOnly(
                 doc.id,
                 doc,
-                pdfCacheRef.current,
+                await getPdfCache(),
                 pageNumber,
                 pg.rotation
               );
@@ -2439,7 +2484,7 @@ export default function App() {
       ocrClient.cancel();
     }
     releaseDocCanvases(doc.id);
-    void pdfCacheRef.current.release(doc.id);
+    void pdfCacheRef.current?.release(doc.id);
     setPacket((prev) => {
       const next = prev.filter((x) => x.id !== doc.id);
       if (activeId === doc.id) setActiveId(next[0]?.id ?? null);

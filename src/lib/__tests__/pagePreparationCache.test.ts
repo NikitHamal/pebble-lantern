@@ -109,6 +109,113 @@ describe("PdfDocumentCache", () => {
     expect(mock.destroy).toHaveBeenCalledTimes(1);
     expect(cache.has("doc-huge")).toBe(false);
   });
+
+  it("shares one PDFDocumentProxy per File across N split documents and destroys only after all release", async () => {
+    const mock = makeMockPdf(4);
+    const loader = vi.fn(async () => ({ promise: Promise.resolve(mock.pdf) }));
+    const cache = new PdfDocumentCache(loader);
+    const sharedFile = new File([new Uint8Array([1, 2, 3, 4])], "multi-person.pdf", {
+      type: "application/pdf",
+    });
+
+    const origPdf = await cache.getDocument("doc-orig", sharedFile);
+    expect(origPdf).toBe(mock.pdf);
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    // Split into 3 person documents sharing the same File before releasing the original
+    expect(cache.retain("person-1", sharedFile)).toBe(true);
+    expect(cache.retain("person-2", sharedFile)).toBe(true);
+    expect(cache.retain("person-3", sharedFile)).toBe(true);
+
+    await cache.release("doc-orig");
+    expect(cache.has("doc-orig")).toBe(false);
+    expect(cache.has("person-1")).toBe(true);
+    expect(cache.has("person-2")).toBe(true);
+    expect(cache.has("person-3")).toBe(true);
+    expect(mock.destroy).not.toHaveBeenCalled();
+
+    // Person documents fetching the shared PDF reuse the same proxy without calling loader again
+    const [p1, p2, p3] = await Promise.all([
+      cache.getDocument("person-1", sharedFile),
+      cache.getDocument("person-2", sharedFile),
+      cache.getDocument("person-3", sharedFile),
+    ]);
+    expect(p1).toBe(mock.pdf);
+    expect(p2).toBe(mock.pdf);
+    expect(p3).toBe(mock.pdf);
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    await cache.release("person-1");
+    await cache.release("person-2");
+    expect(mock.destroy).not.toHaveBeenCalled();
+    expect(cache.has("person-3")).toBe(true);
+
+    await cache.release("person-3");
+    expect(mock.destroy).toHaveBeenCalledTimes(1);
+    expect(cache.has("person-3")).toBe(false);
+  });
+
+  it("keeps an in-flight load alive when one referencing docId releases while another still awaits it", async () => {
+    const mock = makeMockPdf(2);
+    let resolveLoad!: (pdf: PDFDocumentProxy) => void;
+    const handleDestroy = vi.fn(async () => {});
+    const loader = vi.fn(async () => ({
+      promise: new Promise<PDFDocumentProxy>((resolve) => {
+        resolveLoad = resolve;
+      }),
+      destroy: handleDestroy,
+    }));
+    const cache = new PdfDocumentCache(loader);
+    const sharedFile = new File([new Uint8Array([9])], "shared-inflight.pdf", {
+      type: "application/pdf",
+    });
+
+    const p1 = cache.getDocument("doc-a", sharedFile);
+    const p2 = cache.getDocument("doc-b", sharedFile);
+    expect(p1).toBe(p2);
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    await cache.release("doc-a");
+    expect(handleDestroy).not.toHaveBeenCalled();
+    expect(cache.has("doc-a")).toBe(false);
+    expect(cache.has("doc-b")).toBe(true);
+
+    resolveLoad(mock.pdf);
+    expect(await p2).toBe(mock.pdf);
+    expect(mock.destroy).not.toHaveBeenCalled();
+
+    await cache.release("doc-b");
+    expect(mock.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("evicts the least-recently-used idle PDFDocumentProxy when exceeding maxEntries", async () => {
+    const mocks = [makeMockPdf(2), makeMockPdf(2), makeMockPdf(2)];
+    let idx = 0;
+    const loader = vi.fn(async () => ({ promise: Promise.resolve(mocks[idx++].pdf) }));
+    const cache = new PdfDocumentCache(loader, 2);
+
+    const file1 = new File([new Uint8Array([1])], "one.pdf", { type: "application/pdf" });
+    const file2 = new File([new Uint8Array([2])], "two.pdf", { type: "application/pdf" });
+    const file3 = new File([new Uint8Array([3])], "three.pdf", { type: "application/pdf" });
+
+    await cache.getDocument("doc-1", file1);
+    await cache.getDocument("doc-2", file2);
+    // Touch file1 so file2 becomes the least-recently-used entry
+    await cache.getDocument("doc-1", file1);
+
+    await cache.getDocument("doc-3", file3);
+
+    expect(mocks[1].destroy).toHaveBeenCalledTimes(1);
+    expect(mocks[0].destroy).not.toHaveBeenCalled();
+    expect(mocks[2].destroy).not.toHaveBeenCalled();
+    expect(cache.has("doc-2")).toBe(false);
+    expect(cache.has("doc-1")).toBe(true);
+    expect(cache.has("doc-3")).toBe(true);
+
+    await cache.releaseAll();
+    expect(mocks[0].destroy).toHaveBeenCalledTimes(1);
+    expect(mocks[2].destroy).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("PreparedCanvasEntry cache reuse and cleanup", () => {

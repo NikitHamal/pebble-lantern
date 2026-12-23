@@ -1,11 +1,16 @@
 /* Sorts the citizenship cards in a file by person. Works on text that has already been read. */
 
 import { chain, mapBoxToPage, turnOf, type Affine } from "./affine";
+import { canvasToBlobUrl } from "./blobPreview";
 import { ACT, BACK_MARKS, ENGLISH_NUMBER, FRONT_MARKS, marksIn, sideOf, TITLE, type Side } from "./cardSides";
 import type { Box } from "./detect";
+import { parseDocument, type ParsedDocument } from "./docParsers";
 import type { LineResult } from "./ocrClient";
+import type { PreparedCanvasEntry } from "./pagePreparationCache";
 import type { DocPart } from "./pageRender";
 import type { PageRotation } from "./pageRotation";
+import { collectEntitiesFromFields, computeTranslationFingerprint } from "./translationGate";
+import { defaultOfflineTranslator, translateTextWithProtection } from "./translator";
 
 /** Marks wide enough that one card cannot have them on both its left and right halves. */
 const WIDE_MARKS: readonly RegExp[] = [TITLE, ENGLISH_NUMBER, ACT];
@@ -201,8 +206,106 @@ export interface SplitResult {
   otherPages: number[];
 }
 
-/** One entry per person, front before back, or null when the file does not hold several people. */
-export function splitByPerson(pages: readonly SplitPage[]): SplitResult | null {
+export interface CardCropRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** Integer pixel crop bounds clamped inside a page canvas. */
+export function computeCardCropRect(box: Box, pageW: number, pageH: number): CardCropRect {
+  const safeW = Math.max(1, Math.floor(pageW));
+  const safeH = Math.max(1, Math.floor(pageH));
+  const x0 = Math.max(0, Math.min(safeW - 1, Math.floor(box[0])));
+  const y0 = Math.max(0, Math.min(safeH - 1, Math.floor(box[1])));
+  const x1 = Math.max(x0 + 1, Math.min(safeW, Math.ceil(box[0] + box[2])));
+  const y1 = Math.max(y0 + 1, Math.min(safeH, Math.ceil(box[1] + box[3])));
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+function shiftBoxToCrop(box: Box, crop: CardCropRect): Box {
+  const x0 = Math.max(0, Math.min(crop.w, box[0] - crop.x));
+  const y0 = Math.max(0, Math.min(crop.h, box[1] - crop.y));
+  const x1 = Math.max(x0, Math.min(crop.w, box[0] + box[2] - crop.x));
+  const y1 = Math.max(y0, Math.min(crop.h, box[1] + box[3] - crop.y));
+  return [x0, y0, x1 - x0, y1 - y0];
+}
+
+/** Shifts OCR line boxes (and optional recognitionBox) into card-local pixel coordinates. */
+export function localizeLinesToCrop(lines: readonly LineResult[], crop: CardCropRect): LineResult[] {
+  return lines.map((line) => ({
+    ...line,
+    box: shiftBoxToCrop(line.box, crop),
+    ...(line.recognitionBox ? { recognitionBox: shiftBoxToCrop(line.recognitionBox, crop) } : {}),
+  }));
+}
+
+/** Prepends the crop translation onto the source page's affine chain so card pixels map to exact page fractions. */
+export function cardCropToPage(crop: CardCropRect, origToPage: readonly Affine[]): readonly Affine[] {
+  return [[1, 0, 0, 1, crop.x, crop.y], ...origToPage];
+}
+
+/** True when a canvas's affine chain maps its full rectangle directly onto the unrotated [0, 1] x [0, 1] page. */
+export function isFullPageAffine(toPage: readonly Affine[], w: number, h: number): boolean {
+  if (!toPage.length || w <= 0 || h <= 0) return false;
+  const [a, b, c, d, e, f] = toPage.reduce(chain);
+  const tol = 0.005;
+  return (
+    Math.abs(e) <= tol &&
+    Math.abs(f) <= tol &&
+    Math.abs(a * w - 1) <= tol &&
+    Math.abs(d * h - 1) <= tol &&
+    Math.abs(b * w) <= tol &&
+    Math.abs(c * h) <= tol
+  );
+}
+
+export const SPLIT_REUSE_MIN_AVG_CONFIDENCE = 0.8;
+export const SPLIT_REUSE_MIN_FIELD_CONFIDENCE = 0.75;
+
+const FRONT_SECONDARY_KEYS = ["dateOfBirth", "district", "birthDistrict", "fatherName", "motherName"] as const;
+const BACK_SECONDARY_KEYS = ["fullName", "dateOfBirth", "spouseName", "issueDate", "issuingOfficer"] as const;
+
+/** Decides whether a split card's initial OCR lines are confident and complete enough to skip full rescanning. */
+export function shouldReuseSplitCard(
+  face: CardFace,
+  parsed: Pick<ParsedDocument, "docType" | "fields" | "avgConfidence">,
+  options?: { minAvgConfidence?: number; minFieldConfidence?: number }
+): boolean {
+  const minAvg = options?.minAvgConfidence ?? SPLIT_REUSE_MIN_AVG_CONFIDENCE;
+  const minField = options?.minFieldConfidence ?? SPLIT_REUSE_MIN_FIELD_CONFIDENCE;
+
+  if (face.lines.length < 3) return false;
+  if (parsed.docType !== "citizenship") return false;
+  if (parsed.avgConfidence < minAvg) return false;
+
+  const hasConfidentField = (key: string): boolean => {
+    const field = parsed.fields.find((f) => f.key === key);
+    if (!field) return false;
+    if (!field.english.trim() && !field.nepali.trim()) return false;
+    if (field.sourceConfidence !== undefined && field.sourceConfidence < minField) return false;
+    return true;
+  };
+
+  if (!hasConfidentField("citizenshipNo")) return false;
+  if (face.side === "front") {
+    return hasConfidentField("fullName") && FRONT_SECONDARY_KEYS.some(hasConfidentField);
+  }
+  return BACK_SECONDARY_KEYS.some(hasConfidentField);
+}
+
+interface DetailedSplitCard {
+  part: DocPart;
+  face: CardFace;
+}
+
+interface DetailedSplitResult {
+  people: DetailedSplitCard[][];
+  otherPages: number[];
+}
+
+function splitByPersonDetailed(pages: readonly SplitPage[]): DetailedSplitResult | null {
   const found = pages.map((pg) => ({
     pg,
     faces: findCardFaces(pg.lines, pg.imageSize.w, pg.imageSize.h),
@@ -250,9 +353,19 @@ export function splitByPerson(pages: readonly SplitPage[]): SplitResult | null {
     .filter((card) => card.face.side === "front" || !partner.has(card))
     .map((card) => [card, partner.get(card)].filter((c) => c !== undefined))
     .sort((a, b) => a[0].order - b[0].order)
-    .map((cards) => cards.map((c) => c.part));
+    .map((cards) => cards.map((c) => ({ part: c.part, face: c.face })));
   if (people.length < 2) return null;
   return { people, otherPages: found.filter((f) => !f.faces.length).map((f) => f.pg.page) };
+}
+
+/** One entry per person, front before back, or null when the file does not hold several people. */
+export function splitByPerson(pages: readonly SplitPage[]): SplitResult | null {
+  const detailed = splitByPersonDetailed(pages);
+  if (!detailed) return null;
+  return {
+    people: detailed.people.map((cards) => cards.map((c) => c.part)),
+    otherPages: detailed.otherPages,
+  };
 }
 
 type ReadPage = Omit<SplitPage, "page" | "toPage"> & { toPage: readonly Affine[] };
@@ -264,9 +377,9 @@ interface ReadDoc<P> {
 }
 
 /** The documents to put in place of one whose pages have all been read, or null to leave it as it is.
- *  A page that is used whole keeps what was read from it. */
+ *  A page that is used whole keeps what was read from it. Cut-out cards also return their source CardFace. */
 export function separate<P extends ReadPage>(doc: ReadDoc<P>) {
-  const split = splitByPerson(
+  const split = splitByPersonDetailed(
     Object.entries(doc.pages).map(([page, pg]) => ({
       page: Number(page),
       lines: pg.lines,
@@ -276,16 +389,228 @@ export function separate<P extends ReadPage>(doc: ReadDoc<P>) {
   );
   if (!split) return null;
 
-  const build = (parts: DocPart[], name: string, isPerson: boolean) => {
+  const build = (items: ReadonlyArray<{ part: DocPart; face?: CardFace }>, name: string, isPerson: boolean) => {
+    const parts: DocPart[] = [];
     const pages: Record<number, P> = {};
     const rotations: Record<number, PageRotation> = {};
-    parts.forEach((part, i) => {
+    const cardFaces: Record<number, CardFace> = {};
+    items.forEach(({ part, face }, i) => {
+      parts.push(part);
       rotations[i + 1] = part.turn ?? doc.rotations[part.page] ?? 0;
       if (!part.box) pages[i + 1] = doc.pages[part.page];
+      else if (face) cardFaces[i + 1] = face;
     });
-    return { name, isPerson, parts, pages, rotations, pageCount: parts.length };
+    return { name, isPerson, parts, pages, rotations, pageCount: parts.length, cardFaces };
   };
-  const docs = split.people.map((parts, i) => build(parts, `${i + 1}. ${doc.name}`, true));
-  if (split.otherPages.length) docs.push(build(split.otherPages.map((page) => ({ page })), doc.name, false));
+  const docs = split.people.map((cards, i) => build(cards, `${i + 1}. ${doc.name}`, true));
+  if (split.otherPages.length) {
+    docs.push(build(split.otherPages.map((page) => ({ part: { page } })), doc.name, false));
+  }
   return docs;
+}
+
+export interface ReusableSourcePage extends ReadPage {
+  rotation: PageRotation;
+  deskewAngle: number;
+  droppedLines: LineResult[];
+  blurBoost: boolean;
+  suppressRedMarks: boolean;
+  suppressStamps: boolean;
+}
+
+export interface BuiltReusedCardPage {
+  imageUrl: string;
+  imageSize: { w: number; h: number };
+  toPage: readonly Affine[];
+  rotation: PageRotation;
+  deskewAngle: number;
+  lines: LineResult[];
+  droppedLines: LineResult[];
+  tables: [];
+  plainText: string;
+  proseText: string;
+  docType: ParsedDocument["docType"];
+  fields: ParsedDocument["fields"];
+  editDiffs: [];
+  blurBoost: boolean;
+  suppressRedMarks: boolean;
+  suppressStamps: boolean;
+  snappedCount: number;
+  avgConfidence: number;
+  elapsedMs: number;
+  translatedText: string;
+  translationProviderId: string;
+  translationUsedFallback: boolean;
+  translationFingerprint: string;
+}
+
+/** Collects cached whole-page canvases that are unrotated and aligned with [0, 1] x [0, 1] page fractions. */
+export function collectAlignedProbeCanvases(
+  pageCount: number,
+  getCanvas: (pageNum: number) => PreparedCanvasEntry | undefined
+): Map<number, HTMLCanvasElement> {
+  const probeCanvases = new Map<number, HTMLCanvasElement>();
+  for (let pageNum = 1; pageNum <= pageCount; pageNum++) {
+    const entry = getCanvas(pageNum);
+    if (
+      entry &&
+      entry.canvas.width > 0 &&
+      entry.canvas.height > 0 &&
+      entry.rotation === 0 &&
+      Math.abs(entry.deskewAngle) < 0.01 &&
+      isFullPageAffine(entry.toPage, entry.w, entry.h)
+    ) {
+      probeCanvases.set(pageNum, entry.canvas);
+    }
+  }
+  return probeCanvases;
+}
+
+/** Crops confident cut-out cards from cached whole-page canvases, parses fields, and runs offline translation. */
+export async function buildReusedSplitCardPages<P extends ReusableSourcePage>(
+  sourcePages: Record<number, P>,
+  parts: readonly DocPart[],
+  rotations: Record<number, PageRotation>,
+  cardFaces: Record<number, CardFace>,
+  getCanvas: (pageNum: number) => PreparedCanvasEntry | undefined,
+  offlineProviderId: string
+): Promise<{ pages: Record<number, BuiltReusedCardPage>; createdBlobUrls: string[] }> {
+  const pages: Record<number, BuiltReusedCardPage> = {};
+  const createdBlobUrls: string[] = [];
+
+  for (const [partIdxKey, face] of Object.entries(cardFaces)) {
+    const partIndex = Number(partIdxKey);
+    const part = parts[partIndex - 1];
+    if (!part?.box) continue;
+    const origPage = sourcePages[part.page];
+    const origCanvasEntry = getCanvas(part.page);
+    if (
+      !origPage ||
+      !origCanvasEntry ||
+      origCanvasEntry.canvas.width <= 0 ||
+      origCanvasEntry.canvas.height <= 0 ||
+      origCanvasEntry.w !== origPage.imageSize.w ||
+      origCanvasEntry.h !== origPage.imageSize.h
+    ) {
+      continue;
+    }
+
+    const crop = computeCardCropRect(face.box, origPage.imageSize.w, origPage.imageSize.h);
+    const localLines = localizeLinesToCrop(face.lines, crop);
+    const parsed = parseDocument(localLines, "citizenship", []);
+    if (!shouldReuseSplitCard(face, parsed)) continue;
+
+    const cropCanvas = document.createElement("canvas");
+    cropCanvas.width = crop.w;
+    cropCanvas.height = crop.h;
+    const cropCtx = cropCanvas.getContext("2d", { willReadFrequently: true });
+    if (!cropCtx) {
+      cropCanvas.width = 0;
+      cropCanvas.height = 0;
+      continue;
+    }
+    cropCtx.drawImage(origCanvasEntry.canvas, crop.x, crop.y, crop.w, crop.h, 0, 0, crop.w, crop.h);
+    let imageUrl: string;
+    try {
+      imageUrl = await canvasToBlobUrl(cropCanvas, "image/jpeg", 0.9);
+    } finally {
+      cropCanvas.width = 0;
+      cropCanvas.height = 0;
+    }
+    createdBlobUrls.push(imageUrl);
+
+    const plainText = localLines.map((l) => l.text).join("\n");
+    const proseText = plainText;
+    const entities = collectEntitiesFromFields(parsed.fields);
+    const translated = await translateTextWithProtection(proseText, defaultOfflineTranslator, { entities });
+    const translationFingerprint = computeTranslationFingerprint(proseText, parsed.fields, offlineProviderId);
+    const localDropped = localizeLinesToCrop(
+      origPage.droppedLines.filter((line) => {
+        const cx = line.box[0] + line.box[2] / 2;
+        const cy = line.box[1] + line.box[3] / 2;
+        return (
+          cx >= face.box[0] &&
+          cx <= face.box[0] + face.box[2] &&
+          cy >= face.box[1] &&
+          cy <= face.box[1] + face.box[3]
+        );
+      }),
+      crop
+    );
+
+    pages[partIndex] = {
+      imageUrl,
+      imageSize: { w: crop.w, h: crop.h },
+      toPage: cardCropToPage(crop, origPage.toPage),
+      rotation: rotations[partIndex] ?? origPage.rotation,
+      deskewAngle: origPage.deskewAngle,
+      lines: localLines,
+      droppedLines: localDropped,
+      tables: [],
+      plainText,
+      proseText,
+      docType: parsed.docType,
+      fields: parsed.fields,
+      editDiffs: [],
+      blurBoost: origPage.blurBoost,
+      suppressRedMarks: origPage.suppressRedMarks,
+      suppressStamps: origPage.suppressStamps,
+      snappedCount: parsed.snappedCount,
+      avgConfidence: parsed.avgConfidence,
+      elapsedMs: 0,
+      translatedText: translated.text,
+      translationProviderId: translated.providerId,
+      translationUsedFallback: translated.usedFallback,
+      translationFingerprint,
+    };
+  }
+
+  return { pages, createdBlobUrls };
+}
+
+/** Runs separate(), collects aligned whole-page probe canvases, and crops/reuses confident split cards. */
+export async function prepareSeparatedDocs<P extends ReusableSourcePage>(
+  doc: ReadDoc<P> & { pageCount: number },
+  getCanvas: (pageNum: number) => PreparedCanvasEntry | undefined,
+  offlineProviderId: string
+) {
+  const separated = separate(doc);
+  if (!separated) return null;
+
+  const probeCanvases = collectAlignedProbeCanvases(doc.pageCount, getCanvas);
+  const createdBlobUrls: string[] = [];
+  const docs = [];
+
+  try {
+    for (const { cardFaces, ...docPart } of separated) {
+      const built = await buildReusedSplitCardPages(
+        doc.pages,
+        docPart.parts,
+        docPart.rotations,
+        cardFaces,
+        getCanvas,
+        offlineProviderId
+      );
+      createdBlobUrls.push(...built.createdBlobUrls);
+      docs.push({
+        ...docPart,
+        pages: { ...docPart.pages, ...built.pages } as Record<number, P | BuiltReusedCardPage>,
+      });
+    }
+  } catch (err) {
+    for (const url of createdBlobUrls) {
+      if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+    }
+    throw err;
+  }
+
+  return {
+    docs,
+    probeCanvases,
+    revoke: () => {
+      for (const url of createdBlobUrls) {
+        if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+      }
+    },
+  };
 }
