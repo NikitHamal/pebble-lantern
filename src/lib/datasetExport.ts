@@ -11,6 +11,7 @@ import {
   areDatasetItemCountsEqual,
   countDatasetExportItems,
   hasAnyRecordedBox,
+  isHumanVerifiedField,
   isReviewLine,
   recordBoxKeys,
   resolveExportLabel,
@@ -30,6 +31,7 @@ import { createZip, type ZipEntry } from "./zip";
 export {
   areDatasetItemCountsEqual,
   countDatasetExportItems,
+  isHumanVerifiedField,
   isReviewLine,
   resolveExportLabel,
   resolveTableCellExport,
@@ -592,9 +594,9 @@ export async function buildActiveLearningBundle(
         // Collect Steps 1–3 candidates in exact original order before bounded parallel encoding.
         const primaryCandidates: PrimaryCropCandidate[] = [];
 
-        // 1. Verified human-edited fields
+        // 1. Verified human-edited or human-confirmed fields
         for (const field of page.fields) {
-          if (!field.userEdited) continue;
+          if (!isHumanVerifiedField(field)) continue;
           const correctedValue = field.nepali.trim();
           if (!correctedValue || !field.sourceBox) continue;
 

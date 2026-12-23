@@ -12,6 +12,7 @@ import {
   countDatasetExportItems,
   createDefaultExportSelection,
   downloadZipBytes,
+  isHumanVerifiedField,
   resolveExportLabel,
   validateExportSelection,
   type CropPngEncoder,
@@ -1339,4 +1340,368 @@ describe("areDatasetItemCountsEqual", () => {
       expect(areDatasetItemCountsEqual(modified, base)).toBe(false);
     });
   }
+});
+
+describe("human-confirmed field export", () => {
+  it("isHumanVerifiedField treats userEdited or confirmed fields as verified, ignoring englishUserEdited-only", () => {
+    const baseField = {
+      key: "fullName",
+      label: "Full Name",
+      labelNe: "नाम थर",
+      nepali: "आभास बस्नेत",
+      english: "Aabhas Basnet",
+      group: "identity" as const,
+    };
+    expect(isHumanVerifiedField(baseField)).toBe(false);
+    expect(isHumanVerifiedField({ ...baseField, userEdited: false, confirmed: false })).toBe(false);
+    expect(isHumanVerifiedField({ ...baseField, englishUserEdited: true })).toBe(false);
+    expect(isHumanVerifiedField({ ...baseField, userEdited: true })).toBe(true);
+    expect(isHumanVerifiedField({ ...baseField, confirmed: true })).toBe(true);
+    expect(isHumanVerifiedField({ ...baseField, userEdited: true, confirmed: true })).toBe(true);
+  });
+
+  it("exports confirmed unclear lines to crops/ and labels.csv without review_line duplication and matches countDatasetExportItems", async () => {
+    const fakeCanvas = { width: 1000, height: 1400 } as HTMLCanvasElement;
+    const confirmedBox: [number, number, number, number] = [40, 120, 260, 32];
+    const confirmedRecBox: [number, number, number, number] = [24, 112, 292, 48];
+    const unconfirmedReviewBox: [number, number, number, number] = [40, 220, 220, 28];
+
+    const page: ExportPageInput = {
+      docId: "doc-confirmed-1",
+      docName: "citizenship_doubt.png",
+      pageNumber: 1,
+      docType: "citizenship",
+      blurBoost: false,
+      suppressRedMarks: false,
+      rawCanvas: fakeCanvas,
+      fields: [
+        {
+          key: "fullName",
+          label: "Full Name",
+          labelNe: "नाम थर",
+          nepali: "आभास बस्नेत",
+          english: "Aabhas Basnet",
+          rawOcr: "आभास बस्नेत",
+          initialRawOcr: "आभास बस्नेत",
+          sourceBox: confirmedBox,
+          sourceRecognitionBox: confirmedRecBox,
+          sourceConfidence: 0.72,
+          userEdited: false,
+          confirmed: true,
+          group: "identity",
+        },
+        {
+          key: "district",
+          label: "Permanent District",
+          labelNe: "स्थायी जिल्ला",
+          nepali: "ललितपुर",
+          english: "Lalitpur",
+          rawOcr: "ललितपुर",
+          initialRawOcr: "ललितपुर",
+          sourceBox: unconfirmedReviewBox,
+          sourceConfidence: 0.76,
+          userEdited: false,
+          confirmed: false,
+          group: "address",
+        },
+      ],
+      lines: [
+        {
+          box: confirmedBox,
+          recognitionBox: confirmedRecBox,
+          text: "आभास बस्नेत",
+          confidence: 0.72,
+          ms: 10,
+          review: true,
+        },
+        {
+          box: unconfirmedReviewBox,
+          text: "ललितपुर",
+          confidence: 0.76,
+          ms: 9,
+          review: true,
+        },
+      ],
+      droppedLines: [],
+    };
+
+    const counts = countDatasetExportItems([page]);
+    expect(counts).toEqual({
+      verified: 1,
+      hard: 1,
+      verifiedFields: 1,
+      verifiedTableCells: 0,
+      ambiguousEdits: 0,
+      droppedLines: 0,
+      reviewLines: 1,
+    });
+
+    const bundle = await buildActiveLearningBundle([page], mockEncoder);
+    expect(bundle.verifiedCount).toBe(counts.verified);
+    expect(bundle.hardCropCount).toBe(counts.hard);
+
+    const csvLines = bundle.labelsCsv.trim().split("\n");
+    expect(csvLines).toEqual([
+      "image,label",
+      "crops/citizenship_doubt_p1_fullName_0001.png,आभास बस्नेत",
+    ]);
+
+    const metaEntries: DatasetMetadataEntry[] = bundle.metadataJsonl
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(metaEntries).toHaveLength(2);
+    expect(metaEntries[0].kind).toBe("verified_field");
+    expect(metaEntries[0].fieldKey).toBe("fullName");
+    expect(metaEntries[0].correctedText).toBe("आभास बस्नेत");
+    expect(metaEntries[0].crop.folder).toBe("crops");
+
+    // Confirmed line must NOT be duplicated as a review_line; only the unconfirmed review line enters hard_crops/
+    expect(metaEntries[1].kind).toBe("review_line");
+    expect(metaEntries[1].rawOcr).toBe("ललितपुर");
+    expect(metaEntries[1].correctedText).toBeNull();
+    expect(metaEntries[1].crop.folder).toBe("hard_crops");
+  });
+
+  it("skips blank confirmations safely in both counts and bundle export", async () => {
+    const fakeCanvas = { width: 1000, height: 1400 } as HTMLCanvasElement;
+    const page: ExportPageInput = {
+      docId: "doc-blank-confirm",
+      docName: "blank_confirm.png",
+      pageNumber: 1,
+      docType: "citizenship",
+      blurBoost: false,
+      suppressRedMarks: false,
+      rawCanvas: fakeCanvas,
+      fields: [
+        {
+          key: "spouseName",
+          label: "Spouse Name",
+          labelNe: "पति/पत्नीको नाम",
+          nepali: "",
+          english: "",
+          userEdited: false,
+          confirmed: true,
+          group: "family",
+        },
+        {
+          key: "ward",
+          label: "Ward",
+          labelNe: "वडा नं.",
+          nepali: "   ",
+          english: "",
+          sourceBox: [40, 260, 120, 24],
+          userEdited: false,
+          confirmed: true,
+          group: "address",
+        },
+      ],
+      droppedLines: [],
+    };
+
+    const counts = countDatasetExportItems([page]);
+    expect(counts.verified).toBe(0);
+    expect(counts.hard).toBe(0);
+
+    const bundle = await buildActiveLearningBundle([page], mockEncoder);
+    expect(bundle.verifiedCount).toBe(0);
+    expect(bundle.hardCropCount).toBe(0);
+    expect(bundle.labelsCsv).toBe("image,label\n");
+    expect(bundle.metadataJsonl).toBe("");
+  });
+
+  it("exports only the confirmed page in multi-page citizenship confirmations", async () => {
+    const fakeCanvas = { width: 1000, height: 1400 } as HTMLCanvasElement;
+    const page1: ExportPageInput = {
+      docId: "doc-cit-multi",
+      docName: "citizenship_card.pdf",
+      pageNumber: 1,
+      docType: "citizenship",
+      blurBoost: false,
+      suppressRedMarks: false,
+      rawCanvas: fakeCanvas,
+      fields: [
+        {
+          key: "fullName",
+          label: "Full Name",
+          labelNe: "नाम थर",
+          nepali: "सुमन अधिकारी",
+          english: "Suman Adhikari",
+          initialRawOcr: "सुमन अधिकारी",
+          sourceBox: [40, 100, 240, 30],
+          sourceConfidence: 0.94,
+          userEdited: false,
+          confirmed: true, // Chosen page
+          group: "identity",
+        },
+      ],
+      droppedLines: [],
+    };
+    const page2: ExportPageInput = {
+      docId: "doc-cit-multi",
+      docName: "citizenship_card.pdf",
+      pageNumber: 2,
+      docType: "citizenship",
+      blurBoost: false,
+      suppressRedMarks: false,
+      rawCanvas: fakeCanvas,
+      fields: [
+        {
+          key: "fullName",
+          label: "Full Name",
+          labelNe: "नाम थर",
+          nepali: "सुमन अधकारी",
+          english: "Suman Adhakari",
+          initialRawOcr: "सुमन अधकारी",
+          sourceBox: [40, 100, 240, 30],
+          sourceConfidence: 0.91,
+          userEdited: false,
+          confirmed: false, // Unchosen conflicting page
+          group: "identity",
+        },
+      ],
+      droppedLines: [],
+    };
+
+    const counts = countDatasetExportItems([page1, page2]);
+    expect(counts.verified).toBe(1);
+    expect(counts.verifiedFields).toBe(1);
+    expect(counts.hard).toBe(0);
+
+    const bundle = await buildActiveLearningBundle([page1, page2], mockEncoder);
+    expect(bundle.verifiedCount).toBe(1);
+    expect(bundle.hardCropCount).toBe(0);
+
+    const csvLines = bundle.labelsCsv.trim().split("\n");
+    expect(csvLines).toEqual([
+      "image,label",
+      "crops/citizenship_card_p1_fullName_0001.png,सुमन अधिकारी",
+    ]);
+    expect(bundle.labelsCsv).not.toContain("सुमन अधकारी");
+  });
+
+  it("reconstructs confirmed prefix-stripped fields and routes ambiguous partial-line confirmations to hard_crops/", async () => {
+    const fakeCanvas = { width: 1000, height: 1400 } as HTMLCanvasElement;
+    const prefixBox: [number, number, number, number] = [20, 90, 280, 28];
+    const suffixSplitBox: [number, number, number, number] = [20, 130, 380, 28];
+    const repeatedTokenBox: [number, number, number, number] = [20, 180, 300, 28];
+
+    const page: ExportPageInput = {
+      docId: "doc-confirmed-partial",
+      docName: "citizenship_partial.png",
+      pageNumber: 1,
+      docType: "citizenship",
+      blurBoost: false,
+      suppressRedMarks: false,
+      rawCanvas: fakeCanvas,
+      fields: [
+        {
+          key: "fullName",
+          label: "Full Name",
+          labelNe: "नाम थर",
+          nepali: "आभास बस्नेत",
+          english: "Aabhas Basnet",
+          initialRawOcr: "आभास बस्नेत",
+          sourceLineText: "नाम थर: आभास बस्नेत",
+          sourcePrefixStripped: true,
+          sourceSuffixStripped: false,
+          sourceBox: prefixBox,
+          sourceConfidence: 0.78,
+          userEdited: false,
+          confirmed: true,
+          group: "identity",
+        },
+        {
+          key: "district",
+          label: "Permanent District",
+          labelNe: "स्थायी जिल्ला",
+          nepali: "काठमाडौं",
+          english: "Kathmandu",
+          initialRawOcr: "काठमाडौं",
+          sourceLineText: "स्थायी बासस्थान: जिल्ला काठमाडौं वडा नं. ०८",
+          sourcePrefixStripped: true,
+          sourceSuffixStripped: true,
+          sourceBox: suffixSplitBox,
+          sourceConfidence: 0.79,
+          userEdited: false,
+          confirmed: true,
+          group: "address",
+        },
+        {
+          key: "motherName",
+          label: "Mother's Full Name",
+          labelNe: "आमाको नाम थर",
+          nepali: "सीता",
+          english: "Sita",
+          initialRawOcr: "सीता",
+          sourceLineText: "आमाको नाम सीता थर सीता",
+          sourcePrefixStripped: true,
+          sourceSuffixStripped: false,
+          sourceBox: repeatedTokenBox,
+          sourceConfidence: 0.75,
+          userEdited: false,
+          confirmed: true,
+          group: "family",
+        },
+      ],
+      lines: [
+        { box: prefixBox, text: "नाम थर: आभास बस्नेत", confidence: 0.78, ms: 10, review: true },
+        {
+          box: suffixSplitBox,
+          text: "स्थायी बासस्थान: जिल्ला काठमाडौं वडा नं. ०८",
+          confidence: 0.79,
+          ms: 10,
+          review: true,
+        },
+        {
+          box: repeatedTokenBox,
+          text: "आमाको नाम सीता थर सीता",
+          confidence: 0.75,
+          ms: 10,
+          review: true,
+        },
+      ],
+      droppedLines: [],
+    };
+
+    const counts = countDatasetExportItems([page]);
+    expect(counts).toEqual({
+      verified: 1,
+      hard: 2,
+      verifiedFields: 1,
+      verifiedTableCells: 0,
+      ambiguousEdits: 2,
+      droppedLines: 0,
+      reviewLines: 0,
+    });
+
+    const bundle = await buildActiveLearningBundle([page], mockEncoder);
+    expect(bundle.verifiedCount).toBe(counts.verified);
+    expect(bundle.hardCropCount).toBe(counts.hard);
+
+    const csvLines = bundle.labelsCsv.trim().split("\n");
+    expect(csvLines).toEqual([
+      "image,label",
+      "crops/citizenship_partial_p1_fullName_0001.png,नाम थर: आभास बस्नेत",
+    ]);
+
+    const metaEntries: DatasetMetadataEntry[] = bundle.metadataJsonl
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(metaEntries).toHaveLength(3);
+    expect(metaEntries[0].kind).toBe("verified_field");
+    expect(metaEntries[0].labelReconstructed).toBe(true);
+    expect(metaEntries[0].correctedText).toBe("नाम थर: आभास बस्नेत");
+
+    expect(metaEntries[1].kind).toBe("ambiguous_field");
+    expect(metaEntries[1].fieldKey).toBe("district");
+    expect(metaEntries[1].ambiguityReason).toBe("suffix_stripped_split");
+    expect(metaEntries[1].correctedText).toBeNull();
+
+    expect(metaEntries[2].kind).toBe("ambiguous_field");
+    expect(metaEntries[2].fieldKey).toBe("motherName");
+    expect(metaEntries[2].ambiguityReason).toBe("multiple_value_occurrences_in_line");
+    expect(metaEntries[2].correctedText).toBeNull();
+  });
 });
