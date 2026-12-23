@@ -2,7 +2,7 @@
    from unclear text. The field list and the document both show these. */
 import type { ExtractedField } from "./docMeta";
 import { isAssumed, type CertificatePageInput } from "./fieldMerge";
-import { neDigitsToAscii, parseAdDate } from "./nepaliGazetteer";
+import { bsToAd, isLikelyBsDate, neDigitsToAscii, parseAdDate, type ParsedAdDate } from "./nepaliGazetteer";
 
 export interface FieldReading {
   page: number;
@@ -53,13 +53,27 @@ function editDistance(a: string, b: string): number {
   return row[b.length];
 }
 
-const adOf = (value: string) => parseAdDate(value.match(/\(([^)]+)\)/)?.[1] ?? value);
+function parseToAd(text: string): ParsedAdDate | null {
+  if (isLikelyBsDate(text)) {
+    const ad = bsToAd(text);
+    return ad ? parseAdDate(ad) : null;
+  }
+  return parseAdDate(text);
+}
+
+function adOf(value: string): ParsedAdDate | null {
+  const inParens = value.match(/\(([^)]+)\)/)?.[1];
+  if (inParens) {
+    const parsed = parseToAd(inParens);
+    if (parsed) return parsed;
+    return parseToAd(value.replace(/\([^)]*\)/g, " ").trim());
+  }
+  return parseToAd(value);
+}
 
 function sameDate(a: string, b: string): boolean {
   const [x, y] = [adOf(a), adOf(b)];
   if (!x || !y) return digits(a) === digits(b);
-  // A year this far ahead is B.S. on one side only, which cannot be compared.
-  if (Math.abs(x.year - y.year) > 50) return true;
   return x.year === y.year && x.month === y.month && x.day === y.day;
 }
 

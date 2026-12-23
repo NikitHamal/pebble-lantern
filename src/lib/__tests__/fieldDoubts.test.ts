@@ -26,6 +26,13 @@ describe("sameReading", () => {
     ["wardNo", "०७", "7"],
     ["citizenshipNo", "12-34-56-78901", "12345678901"],
     ["dateOfBirth", "2040-01-01 (April 14, 1983)", "1983-APR-14"],
+    ["dateOfBirth", "2055-01-15 B.S.", "1998-04-28 A.D."],
+    ["dateOfBirth", "2055-01-15", "April 28, 1998"],
+    ["dateOfBirth", "२०५५-०१-१५", "1998-APR-28"],
+    ["dateOfBirth", "2055-01-15 (April 28, 1998)", "2055-01-15 B.S."],
+    ["dateOfBirth", "2055-01-15 B.S. (approx)", "1998-04-28 A.D."],
+    ["dateOfBirth", "1998-04-28 (verified)", "1998-APR-28"],
+    ["issueDate", "2150-01-01 B.S.", "२१५०-०१-०१"],
     ["district", "Kavrepalanchok", "Kabhrepalanchok"],
     ["municipality", "Damak Municipality", "DAMAK"],
   ])("takes %s %s and %s as the same", (key, a, b) => expect(sameReading(key, a, b)).toBe(true));
@@ -37,6 +44,12 @@ describe("sameReading", () => {
     ["spouseName", "XXX", "Sita Rai"],
     ["district", "Jhapa", "Morang"],
     ["dateOfBirth", "2040-01-01 (April 14, 1983)", "1983-APR-15"],
+    ["dateOfBirth", "2055-01-15 B.S.", "1990-06-20 A.D."],
+    ["dateOfBirth", "2055-01-15 (April 28, 1998)", "2058-09-20"],
+    ["dateOfBirth", "1940-01-01 A.D.", "1995-01-01 A.D."],
+    ["issueDate", "1960-01-01 B.S.", "1903-04-14 A.D."],
+    ["issueDate", "2150-01-01 B.S.", "2093-04-14 A.D."],
+    ["dateOfBirth", "2055-02-35 B.S.", "1998-05-15 A.D."],
   ])("tells %s %s and %s apart", (key, a, b) => expect(sameReading(key, a, b)).toBe(false));
 });
 
@@ -101,5 +114,40 @@ describe("findDoubts", () => {
       page(2, [field("wardNo", "3")], "tax_clearance"),
     ];
     expect(findDoubts(pages[0].fields, pages, true).size).toBe(0);
+  });
+
+  it("stays quiet when front B.S. and back A.D. dates match, and flags a conflict when they disagree", () => {
+    const matching = [
+      page(1, [field("dateOfBirth", "2055-01-15 B.S.")]),
+      page(2, [field("dateOfBirth", "1998-04-28 A.D.")]),
+    ];
+    expect(doubtsOf(matching).size).toBe(0);
+
+    const mismatched = [
+      page(1, [field("dateOfBirth", "2055-01-15 B.S.")]),
+      page(2, [field("dateOfBirth", "1990-06-20 A.D.")]),
+    ];
+    expect(doubtsOf(mismatched).get("dateOfBirth")).toEqual({
+      kind: "conflict",
+      others: [{ page: 1, english: "2055-01-15 B.S." }],
+    });
+
+    const mismatchedIssue = [
+      page(1, [field("issueDate", "2070-05-10 B.S.")]),
+      page(2, [field("issueDate", "2010-08-26 A.D.")]),
+    ];
+    expect(doubtsOf(mismatchedIssue).get("issueDate")?.kind).toBe("conflict");
+
+    const farApartAd = [
+      page(1, [field("dateOfBirth", "1940-01-01 A.D.")]),
+      page(2, [field("dateOfBirth", "1995-01-01 A.D.")]),
+    ];
+    expect(doubtsOf(farApartAd).get("dateOfBirth")?.kind).toBe("conflict");
+
+    const outOfRangeBs = [
+      page(1, [field("issueDate", "2150-01-01 B.S.")]),
+      page(2, [field("issueDate", "2093-04-14 A.D.")]),
+    ];
+    expect(doubtsOf(outOfRangeBs).get("issueDate")?.kind).toBe("conflict");
   });
 });
