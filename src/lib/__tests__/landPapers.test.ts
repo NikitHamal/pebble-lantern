@@ -131,6 +131,37 @@ describe("tax receipts", () => {
   });
 });
 
+it("reads a tax clearance letter whose figures are printed in groups", () => {
+  const read = english(
+    [
+      line("आन्तरिक राजस्व विभाग", 475, 222, 330, 40),
+      line("करदाता सेवा कार्यालय दमक", 430, 285, 380, 40),
+      line("प्रिन्ट मिति: २०८१.०६.११", 815, 451, 270),
+      line("च.नं. ४५६", 58, 504, 157),
+      line("विषय : कर चुक्ता प्रमाण पत्र ।", 420, 635, 370),
+      line("श्री हरि प्रसाद चौधरी,", 62, 714, 295),
+      line("दमक-७, झापा ( पूर्व )", 105, 768, 230),
+      line("स्थायी लेखा नं : १२३४५ ६७८९", 61, 824, 330),
+      line("काठमाडौँ जिल्ला अन्तर्गत सगरमाथा फर्ममा कार्यरत तपाईले आ.व", 131, 901, 1000),
+      line("२०८०.०८१ को लागि कर चुक्ता पाऊ भनि निवेदन दिनु भएको", 58, 946, 1000),
+      line("पारिश्रमिक आय रु", 340, 1318, 190),
+      line("दाखिला भएको आयकर रु", 608, 1318, 256),
+      line("४ ००,०००.००", 306, 1352, 206),
+      line("४,०००.००", 676, 1352, 119),
+    ],
+    [table([["पारिश्रमिक आय रु", "दाखिला भएको आयकर रु"], ["४ ००,०००.००", "४,०००.००"]])]
+  );
+  expect(read).toMatchObject({
+    docType: "tax_clearance",
+    applicantName: "Hari Prasad Chaudhary",
+    panNo: "123456789",
+    fiscalYear: "2080/081",
+    district: "Jhapa",
+    taxableIncome: "NPR 400,000.00",
+    taxPaid: "NPR 4,000.00",
+  });
+});
+
 it("uses the square metres printed next to a land area", () => {
   expect(formatNepalAreaEnglish("०-०-६-० १०१.५८", { district: "झापा" })).toBe("0-0-6-0 (101.58 sq. m (1093.4 sq. ft))");
 });
