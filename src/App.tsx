@@ -479,6 +479,7 @@ export default function App() {
   const pdfCacheRef = useRef<PdfDocumentCache>(new PdfDocumentCache());
   const scanTokenRef = useRef(0);
   const stoppedRef = useRef(new Set<string>());
+  const separatingRef = useRef(new Set<string>());
   const readQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const packetRef = useRef<PacketDoc[]>(packet);
   /** The ref changes at once, so work that spans several pages never sees an old packet. */
@@ -1382,32 +1383,41 @@ export default function App() {
   /** Gives each person in a file of citizenship cards their own document. */
   const separatePeople = useCallback(
     async (docId: string) => {
+      if (separatingRef.current.has(docId)) return;
       const find = () => packetRef.current.find((d) => d.id === docId);
       const first = find();
-      if (!first || first.parts || first.pages[first.currentPage]?.docType !== "citizenship") return;
-      // Who a card belongs to can depend on any other page.
-      if (!stoppedRef.current.has(docId)) await scanAllRemainingPages(docId);
-      const doc = find();
-      if (!doc || Object.keys(doc.pages).length < doc.pageCount) return;
-      const { separate } = await import("./lib/splitCards");
-      const parts = separate(doc);
-      if (!parts || !find()) return;
-      const created = parts.map((part) => createDoc(doc.file, part));
+      const hasCitizenship = first
+        ? Object.values(first.pages).some((p) => p.docType === "citizenship")
+        : false;
+      if (!first || first.parts || !hasCitizenship) return;
+      separatingRef.current.add(docId);
+      try {
+        // Who a card belongs to can depend on any other page.
+        if (!stoppedRef.current.has(docId)) await scanAllRemainingPages(docId);
+        const doc = find();
+        if (!doc || Object.keys(doc.pages).length < doc.pageCount) return;
+        const { separate } = await import("./lib/splitCards");
+        const parts = separate(doc);
+        if (!parts || !find()) return;
+        const created = parts.map((part) => createDoc(doc.file, part));
 
-      // Edits made while the pages were being read stay in the original, which is not separated again.
-      const keep = hasUserEdits(doc);
-      const original = { parts: Array.from({ length: doc.pageCount }, (_, i) => ({ page: i + 1 })) };
-      setPacket((prev) =>
-        prev.flatMap((d) => (d.id !== docId ? [d] : keep ? [...created, { ...d, ...original }] : created))
-      );
-      if (!keep) {
-        setActiveId((id) => (id === docId ? created[0].id : id));
-        releaseDocCanvases(docId);
-        void pdfCacheRef.current.release(docId);
-      }
-      for (const person of created) {
-        if (!person.pages[1]) await scanPage(person.id, person, 1, blurBoost, undefined, person.rotations[1], notebookMode);
-        await scanAllRemainingPages(person.id);
+        // Edits made while the pages were being read stay in the original, which is not separated again.
+        const keep = hasUserEdits(doc);
+        const original = { parts: Array.from({ length: doc.pageCount }, (_, i) => ({ page: i + 1 })) };
+        setPacket((prev) =>
+          prev.flatMap((d) => (d.id !== docId ? [d] : keep ? [...created, { ...d, ...original }] : created))
+        );
+        if (!keep) {
+          setActiveId((id) => (id === docId ? created[0].id : id));
+          releaseDocCanvases(docId);
+          void pdfCacheRef.current.release(docId);
+        }
+        for (const person of created) {
+          if (!person.pages[1]) await scanPage(person.id, person, 1, blurBoost, undefined, person.rotations[1], notebookMode);
+          await scanAllRemainingPages(person.id);
+        }
+      } finally {
+        separatingRef.current.delete(docId);
       }
     },
     [blurBoost, notebookMode, releaseDocCanvases, scanAllRemainingPages, scanPage]
@@ -2640,7 +2650,12 @@ export default function App() {
               onOpenFiles={openFilePicker}
               onPageChange={handlePageChange}
               onScanAll={() => {
-                if (activeDoc) void scanAllRemainingPages(activeDoc.id);
+                if (activeDoc) {
+                  const id = activeDoc.id;
+                  void scanAllRemainingPages(id).then((done) => {
+                    if (done) void separatePeople(id);
+                  });
+                }
               }}
               onCancelBatchScan={() => {
                 if (activeDoc) handleCancelBatchScan(activeDoc.id);

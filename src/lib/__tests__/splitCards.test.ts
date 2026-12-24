@@ -88,11 +88,72 @@ describe("findCardFaces", () => {
 
   it("separates cards that touch and cards side by side", () => {
     const first = print(front("१२३४५", "२०४०"), 60, 100);
-    expect(findCardFaces([...first, ...print(back("12345", "1983"), 60, 100 + 9 * PITCH)], W, H).map((f) => f.side)).toEqual(["front", "back"]);
-    expect(findCardFaces([...first, ...print(front("३३३४४", "२०४१"), 60, 100 + 9 * PITCH)], W, H).map((f) => f.side)).toEqual(["front", "front"]);
+    const frontBack = findCardFaces([...first, ...print(back("12345", "1983"), 60, 100 + 9 * PITCH)], W, H);
+    expect(frontBack.map((f) => f.side)).toEqual(["front", "back"]);
+    expect(frontBack.map((f) => f.lines.length)).toEqual([9, 7]);
+
+    const touchingFronts = findCardFaces([...first, ...print(front("३३३४४", "२०४१"), 60, 100 + 9 * PITCH)], W, H);
+    expect(touchingFronts.map((f) => f.side)).toEqual(["front", "front"]);
+    expect(touchingFronts.map((f) => f.lines.length)).toEqual([9, 9]);
+    expect(touchingFronts[0].lines[0].text).toBe("नेपाल सरकार");
+    expect(touchingFronts[0].lines.at(-1)?.text).toBe("आमाको नाम थर: माया राई");
+    expect(touchingFronts[1].lines[0].text).toBe("नेपाल सरकार");
+    expect(touchingFronts[1].lines.at(-1)?.text).toBe("आमाको नाम थर: माया राई");
+    expect(touchingFronts[1].box[1]).toBeLessThanOrEqual(100 + 9 * PITCH);
+
     const beside = findCardFaces([...first, ...print(back("12345", "1983"), 660, 100)], W, H);
     expect(beside.map((f) => f.side)).toEqual(["front", "back"]);
     expect(beside[1].box[0]).toBeGreaterThan(500);
+  });
+
+  it("preserves headers when bilingual backs touch and splits touching Nepali-only oldBack cards", () => {
+    const bilingual = findCardFaces(
+      [...print(back("12345", "1983"), 60, 100), ...print(back("33344", "1984"), 60, 100 + 7 * PITCH)],
+      W,
+      H
+    );
+    expect(bilingual.map((f) => f.side)).toEqual(["back", "back"]);
+    expect(bilingual.map((f) => f.lines.length)).toEqual([7, 7]);
+    expect(bilingual[0].lines[0].text).toBe("Government of Nepal has issued this Citizenship Certificate");
+    expect(bilingual[1].lines[0].text).toBe("Government of Nepal has issued this Citizenship Certificate");
+    expect(bilingual[1].box[1]).toBeLessThanOrEqual(100 + 7 * PITCH);
+
+    const oldBacks = findCardFaces(
+      [...print(oldBack("१२३४५"), 60, 100), ...print(oldBack("३३३४४"), 60, 100 + 6 * PITCH)],
+      W,
+      H
+    );
+    expect(oldBacks.map((f) => f.side)).toEqual(["back", "back"]);
+    expect(oldBacks.map((f) => f.lines.length)).toEqual([6, 6]);
+    expect(oldBacks[0].lines[0].text).toBe("पति / पत्नीको नाम थर : धन राई");
+    expect(oldBacks[0].lines.at(-1)?.text).toBe("प्रमाणपत्र दिने अधिकारीको :");
+    expect(oldBacks[1].lines[0].text).toBe("पति / पत्नीको नाम थर : धन राई");
+    expect(oldBacks[1].lines.at(-1)?.text).toBe("प्रमाणपत्र दिने अधिकारीको :");
+    expect(oldBacks[1].box[1]).toBeLessThanOrEqual(100 + 6 * PITCH);
+  });
+
+  it("splits a misaligned 2x2 grid with cross-row horizontal overlap into four faces", () => {
+    const topLeft = print(front("१२३४५", "२०४०"), 60, 100);
+    const topRight = print(back("12345", "1983"), 660, 100);
+    // Max width of front() lines is 418px; placing bottom-left at x=243 reaches x=661 (1px overlap with topRight x=660).
+    const bottomLeft = print(front("५५५६६", "२०४२"), 243, 900);
+    const bottomRight = print(back("55566", "1985"), 760, 900);
+    expect(Math.max(...bottomLeft.map((l) => l.box[0] + l.box[2]))).toBe(661);
+    const faces = findCardFaces([...topLeft, ...topRight, ...bottomLeft, ...bottomRight], W, H);
+    expect(faces.map((f) => f.side)).toEqual(["front", "back", "front", "back"]);
+    expect(faces[0].box[0]).toBe(0);
+    expect(faces[0].box[2]).toBeGreaterThan(478);
+    expect(faces[0].box[2]).toBeLessThan(660);
+    expect(faces[1].box[0]).toBeGreaterThan(478);
+    expect(faces[1].box[0]).toBeLessThan(660);
+    expect(faces[2].box[0]).toBe(0);
+    expect(faces[2].box[2]).toBeGreaterThan(661);
+    expect(faces[2].box[2]).toBeLessThan(760);
+    expect(faces[3].box[0]).toBeGreaterThan(661);
+    expect(faces[3].box[0]).toBeLessThan(760);
+    expect(faces[0].box[1]).toBe(0);
+    expect(faces[2].box[1]).toBeGreaterThan(320);
+    expect(faces[2].box[1]).toBeLessThan(900);
   });
 
   it("ignores scanner noise and pages without cards", () => {
@@ -156,6 +217,76 @@ describe("splitByPerson", () => {
       page(2, print(front("५५५६६", "२०४२"), 300, 100), print(back("55566", "1985"), 300, 900)),
     ]);
     expect(split?.people.map((p) => p.map((x) => x.page))).toEqual([[1, 1], [2, 2]]);
+  });
+
+  it("pairs reversed-order packets with a one-digit OCR error into two two-page documents", () => {
+    const split = splitByPerson([
+      page(1, print(back("12346", "1983"), 300, 100)),
+      page(2, print(front("१२३४५", "२०४०"), 300, 100)),
+      page(3, print(back("55567", "1985"), 300, 100)),
+      page(4, print(front("५५५६६", "२०४२"), 300, 100)),
+    ]);
+    expect(split?.people.map((p) => p.map((x) => x.page))).toEqual([[2, 1], [4, 3]]);
+  });
+
+  it("pairs grouped-page packets with a one-digit OCR error and symmetric blocks", () => {
+    const frontsFirst = splitByPerson([
+      page(1, print(front("१२३४५", "२०४०"), 300, 100)),
+      page(2, print(front("५५५६६", "२०४२"), 300, 100)),
+      page(3, print(back("12346", "1983"), 300, 100)),
+      page(4, print(back("55567", "1985"), 300, 100)),
+    ]);
+    expect(frontsFirst?.people.map((p) => p.map((x) => x.page))).toEqual([[1, 3], [2, 4]]);
+
+    const backsFirst = splitByPerson([
+      page(1, print(oldBack("१२३४६"), 300, 100)),
+      page(2, print(oldBack("५५५६७"), 300, 100)),
+      page(3, print(front("१२३४५", "२०४०"), 300, 100)),
+      page(4, print(front("५५५६६", "२०४२"), 300, 100)),
+    ]);
+    expect(backsFirst?.people.map((p) => p.map((x) => x.page))).toEqual([[3, 1], [4, 2]]);
+
+    // Symmetric grouped blocks with no readable numbers and no birth years still pair by position.
+    const symmetricFallback = splitByPerson([
+      page(1, print(front("१२", "२०४०"), 300, 100)),
+      page(2, print(front("३४", "२०४२"), 300, 100)),
+      page(3, print(oldBack("९९"), 300, 100)),
+      page(4, print(oldBack("८८"), 300, 100)),
+    ]);
+    expect(symmetricFallback?.people.map((p) => p.map((x) => x.page))).toEqual([[1, 3], [2, 4]]);
+  });
+
+  it("ranks exact matches above fuzzy one-edit matches and never pairs disagreeing birth years", () => {
+    // Person 1 has 12345 (2040 BS), Person 2 has 12346 (2045 BS) — consecutive cert numbers!
+    // Back on page 2 has 12346 (1988 AD -> 2045 BS), Back on page 4 has 12349 (1995 AD -> disagrees with both).
+    const split = splitByPerson([
+      page(1, print(front("१२३४५", "२०४०"), 300, 100)),
+      page(2, print(back("12346", "1988"), 300, 100)),
+      page(3, print(front("१२३४६", "२०४५"), 300, 100)),
+      page(4, print(back("12349", "1995"), 300, 100)),
+    ]);
+    // Page 3 exact-matches page 2 (12346). Page 1 (12345, 2040) must NOT pair with page 4 (1995 AD).
+    expect(split?.people.map((p) => p.map((x) => x.page))).toEqual([[1], [3, 2], [4]]);
+  });
+
+  it("places a non-citizenship cover sheet on page 1 into otherPages when separating", () => {
+    const read = (pg: SplitPage) => ({ ...pg, toPage: [[1, 0, 0, 1, 0, 0] as const, pg.toPage] });
+    const docs = separate({
+      name: "packet.pdf",
+      pages: {
+        1: read(page(1, print(["आवेदन पत्र", "निवेदकको विवरण"], 300, 100))),
+        2: read(page(2, print(front("१२३४५", "२०४०"), 300, 100))),
+        3: read(page(3, print(back("12345", "1983"), 300, 100))),
+        4: read(page(4, print(front("५५५६६", "२०४२"), 300, 100))),
+        5: read(page(5, print(back("55566", "1985"), 300, 100))),
+      },
+      rotations: {},
+    })!;
+    expect(docs.map((d) => [d.name, d.isPerson, d.parts.map((p) => p.page)])).toEqual([
+      ["1. packet.pdf", true, [2, 3]],
+      ["2. packet.pdf", true, [4, 5]],
+      ["packet.pdf", false, [1]],
+    ]);
   });
 });
 
