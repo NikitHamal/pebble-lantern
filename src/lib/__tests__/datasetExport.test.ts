@@ -158,6 +158,7 @@ describe("buildActiveLearningBundle", () => {
     expect(verifiedMeta.modelAssetsSha256["glyph-core.int8.onnx"]).toBe(
       manifest.assets.find((a) => a.name === "glyph-core.int8.onnx")?.sha256
     );
+    expect(verifiedMeta.modelAssetsSha256["glyph-plus.int8.onnx"]).toBeUndefined();
     expect(verifiedMeta.modelAssetsSha256["charset.json"]).toBe(
       manifest.assets.find((a) => a.name === "charset.json")?.sha256
     );
@@ -181,6 +182,53 @@ describe("buildActiveLearningBundle", () => {
     expect(droppedMeta.suppressStamps).toBe(true);
     expect(droppedMeta.modelVersion).toBe(manifest.release);
     expect(droppedMeta.train_only).toBe(true);
+  });
+
+  it("records glyph-plus.int8.onnx SHA-256 and omits glyph-core.int8.onnx when exporting pages scanned with modelTier plus", async () => {
+    const fakeCanvas = { width: 1000, height: 1400 } as HTMLCanvasElement;
+    const plusPage: ExportPageInput = {
+      docId: "doc-plus",
+      docName: "handwritten_note.png",
+      pageNumber: 1,
+      docType: "citizenship",
+      modelTier: "plus",
+      blurBoost: false,
+      suppressRedMarks: false,
+      rawCanvas: fakeCanvas,
+      fields: [
+        {
+          key: "fullName",
+          label: "Full Name",
+          labelNe: "नाम थर",
+          nepali: "राम बहादुर",
+          english: "Ram Bahadur",
+          rawOcr: "राम वहादुर",
+          initialRawOcr: "राम वहादुर",
+          sourceBox: [40, 120, 260, 32],
+          sourceConfidence: 0.88,
+          userEdited: true,
+          group: "identity",
+        },
+      ],
+      droppedLines: [],
+    };
+
+    const bundle = await buildActiveLearningBundle([plusPage], mockEncoder);
+    const [meta] = bundle.metadataJsonl
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as DatasetMetadataEntry);
+
+    expect(meta.modelAssetsSha256["glyph-plus.int8.onnx"]).toBe(
+      manifest.assets.find((a) => a.name === "glyph-plus.int8.onnx")?.sha256
+    );
+    expect(meta.modelAssetsSha256["glyph-core.int8.onnx"]).toBeUndefined();
+    expect(meta.modelAssetsSha256["charset.json"]).toBe(
+      manifest.assets.find((a) => a.name === "charset.json")?.sha256
+    );
+    expect(meta.modelAssetsSha256["det.onnx"]).toBe(
+      manifest.assets.find((a) => a.name === "det.onnx")?.sha256
+    );
   });
 
   it("reconstructs full-line labels for unambiguous inline prefix-stripped edits and routes ambiguous splits to hard_crops/", async () => {

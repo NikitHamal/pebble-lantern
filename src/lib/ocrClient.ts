@@ -1,8 +1,10 @@
 import type { Affine } from "./affine";
-import type { LayoutMode, LineResult, RunOptions, TableCellResult, TableResult } from "./ocr.worker";
+import type { LayoutMode, LineResult, ModelTier, RunOptions, TableCellResult, TableResult } from "./ocr.worker";
 import type { PageRotation } from "./pageRotation";
 
-export type { LayoutMode, LineResult, RunOptions, TableCellResult, TableResult };
+export type { LayoutMode, LineResult, ModelTier, RunOptions, TableCellResult, TableResult };
+
+export type TierCacheStatus = Record<ModelTier, boolean>;
 
 export interface PreparedPageResult {
   deskewAngle: number;
@@ -40,30 +42,26 @@ export interface OcrImageInput {
   blurBoost?: boolean;
 }
 
+const baseUrl = () => (typeof document !== "undefined" ? document.baseURI : "");
+
 export class OcrClient {
   private worker: Worker | null = null;
   private jobCounter = 0;
   private activeJobId = 0;
   private activeCallbacks: RunCallbacks | null = null;
-  private cacheListeners = new Set<(cached: boolean) => void>();
-  private cachedState = false;
+  private onTierCache: ((tiers: TierCacheStatus) => void) | null = null;
 
   private ensureWorker(): Worker {
     if (!this.worker) {
       this.worker = new Worker(new URL("./ocr.worker.ts", import.meta.url), { type: "module" });
       this.worker.onmessage = (ev: MessageEvent) => {
         const msg = ev.data;
-        if (msg.type === "cache-status") {
-          this.cachedState = Boolean(msg.cached);
-          this.cacheListeners.forEach((fn) => fn(this.cachedState));
+        if (msg.type === "tier-cache-status" && msg.tiers) {
+          this.onTierCache?.(msg.tiers);
           return;
         }
         if (msg.jobId !== this.activeJobId || !this.activeCallbacks) return;
         if (msg.type === "status") {
-          if (msg.cached) {
-            this.cachedState = true;
-            this.cacheListeners.forEach((fn) => fn(true));
-          }
           this.activeCallbacks.onStatus(msg.text, msg.downloadPct, msg.cached);
         } else if (msg.type === "prepared") {
           this.activeCallbacks.onPrepared?.({
@@ -88,8 +86,6 @@ export class OcrClient {
         } else if (msg.type === "table") {
           this.activeCallbacks.onTable(msg.table);
         } else if (msg.type === "done") {
-          this.cachedState = Boolean(msg.cached);
-          this.cacheListeners.forEach((fn) => fn(this.cachedState));
           const cb = this.activeCallbacks;
           this.activeCallbacks = null;
           cb.onDone(
@@ -112,20 +108,16 @@ export class OcrClient {
         this.activeCallbacks = null;
         cb?.onError(e.message || "OCR worker encountered an error.");
       };
-      this.worker.postMessage({
-        type: "init",
-        baseUrl: typeof document !== "undefined" ? document.baseURI : "",
-      });
+      this.worker.postMessage({ type: "init", baseUrl: baseUrl() });
     }
     return this.worker;
   }
 
-  subscribeCache(fn: (cached: boolean) => void): () => void {
-    this.cacheListeners.add(fn);
-    this.ensureWorker();
-    fn(this.cachedState);
+  subscribeTierCache(fn: (tiers: TierCacheStatus) => void): () => void {
+    this.onTierCache = fn;
+    this.ensureWorker().postMessage({ type: "check-tier-cache", baseUrl: baseUrl() });
     return () => {
-      this.cacheListeners.delete(fn);
+      if (this.onTierCache === fn) this.onTierCache = null;
     };
   }
 
@@ -144,7 +136,7 @@ export class OcrClient {
       {
         type: "run",
         jobId,
-        baseUrl: typeof document !== "undefined" ? document.baseURI : "",
+        baseUrl: baseUrl(),
         rgba: input.rgba,
         width: input.width,
         height: input.height,

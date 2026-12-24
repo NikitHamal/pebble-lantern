@@ -23,7 +23,7 @@ import {
 import type { Box } from "./detect";
 import type { DocType, ExtractedField } from "./docParsers";
 import { boundedSize } from "./limits";
-import type { LineResult } from "./ocrClient";
+import type { LineResult, ModelTier } from "./ocrClient";
 import type { TableResult } from "./table";
 import { createZip, type ZipEntry } from "./zip";
 
@@ -135,6 +135,7 @@ export function validateExportSelection(selection: DatasetExportSelection): {
 
 export interface ExportBundleOptions {
   modelVersion?: string;
+  modelTier?: ModelTier;
   modelAssetsSha256?: Record<string, string>;
   consentStatus?: ConsentStatus;
   licenseStatus?: string;
@@ -192,9 +193,20 @@ export interface DatasetMetadataEntry {
   train_only: boolean;
 }
 
-function defaultModelAssetsSha256(): Record<string, string> {
+const RECOGNIZER_ASSET_BY_TIER: Record<ModelTier, string> = {
+  core: "glyph-core.int8.onnx",
+  plus: "glyph-plus.int8.onnx",
+};
+
+const RECOGNIZER_ASSET_NAMES = new Set<string>(Object.values(RECOGNIZER_ASSET_BY_TIER));
+
+export function modelAssetsSha256ForTier(tier: ModelTier = "core"): Record<string, string> {
+  const activeRecognizer = RECOGNIZER_ASSET_BY_TIER[tier === "plus" ? "plus" : "core"];
   const out: Record<string, string> = {};
   for (const asset of manifest.assets) {
+    if (RECOGNIZER_ASSET_NAMES.has(asset.name) && asset.name !== activeRecognizer) {
+      continue;
+    }
     out[asset.name] = asset.sha256;
   }
   return out;
@@ -215,6 +227,7 @@ export interface ExportPageInput {
   docName: string;
   pageNumber: number;
   docType: DocType;
+  modelTier?: ModelTier;
   blurBoost: boolean;
   suppressRedMarks: boolean;
   suppressStamps?: boolean;
@@ -483,7 +496,7 @@ export async function buildActiveLearningBundle(
   const metadataLines: string[] = [];
 
   const modelVersion = options.modelVersion ?? manifest.release;
-  const modelAssetsSha256 = options.modelAssetsSha256 ?? defaultModelAssetsSha256();
+  const defaultTier: ModelTier = options.modelTier === "plus" ? "plus" : "core";
   const consentStatus: ConsentStatus = options.consentStatus ?? "unverified";
   const licenseStatus = options.licenseStatus ?? "unspecified";
   const trainOnly = options.trainOnly ?? true;
@@ -581,6 +594,8 @@ export async function buildActiveLearningBundle(
       const splitHint = computeSplitHint(`${page.docId}:${page.docName}`);
       const docSlug = sanitizeSlug(page.docName);
       const suppressStamps = page.suppressStamps ?? page.suppressRedMarks;
+      const modelAssetsSha256 =
+        options.modelAssetsSha256 ?? modelAssetsSha256ForTier(page.modelTier ?? defaultTier);
       const exportedBoxes = new Set<string>();
 
       try {

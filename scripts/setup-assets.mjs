@@ -4,6 +4,7 @@ import {
   assertOnnxGraphSignature,
   DEFAULT_DET_SIGNATURE,
   DEFAULT_GLYPH_CORE_SIGNATURE,
+  DEFAULT_GLYPH_PLUS_SIGNATURE,
 } from "./onnx-signature.mjs";
 
 const manifest = JSON.parse(await readFile(new URL("../models.lock.json", import.meta.url), "utf8"));
@@ -13,6 +14,7 @@ const verifyOnly = process.argv.includes("--verify");
 function getSignatureRequirements(asset) {
   if (asset.graphSignature) return asset.graphSignature;
   if (asset.name === "glyph-core.int8.onnx") return DEFAULT_GLYPH_CORE_SIGNATURE;
+  if (asset.name === "glyph-plus.int8.onnx") return DEFAULT_GLYPH_PLUS_SIGNATURE;
   if (asset.name === "det.onnx") return DEFAULT_DET_SIGNATURE;
   return null;
 }

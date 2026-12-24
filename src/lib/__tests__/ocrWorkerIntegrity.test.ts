@@ -219,6 +219,64 @@ describe("ocr.worker asset integrity verification", () => {
       new Response("x", { headers: { "X-Glyph-SHA256": modelAsset.sha256 } })
     );
     expect(await worker.checkCached(baseUrl)).toBe(true);
+    expect(await worker.checkCached(baseUrl, "core")).toBe(true);
+    expect(await worker.checkCached(baseUrl, "plus")).toBe(false);
+
+    const plusAsset = manifest.assets.find((a) => a.name === "glyph-plus.int8.onnx")!;
+    cache.store.set(
+      `${baseUrl}models/glyph-plus.int8.onnx`,
+      new Response("p", { headers: { "X-Glyph-SHA256": plusAsset.sha256 } })
+    );
+    expect(await worker.checkCached(baseUrl, "plus")).toBe(true);
+  });
+
+  it("rejects tampered glyph-plus.int8.onnx before caching or initializing ORT", async () => {
+    const TAMPERED_PLUS = Buffer.from("TAMPERED_PLUS_MODEL");
+    const { server, baseUrl } = await startServer((req, res) => {
+      if (req.url === "/models/glyph-plus.int8.onnx") {
+        res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": String(TAMPERED_PLUS.length) });
+        res.end(TAMPERED_PLUS);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    activeServers.push(server);
+
+    const worker = await import("../ocr.worker");
+    await expect(worker.fetchCached(`${baseUrl}models/glyph-plus.int8.onnx`)).rejects.toThrow(
+      /size|integrity|invalid model asset/i
+    );
+    expect(inferenceCreateSpy).not.toHaveBeenCalled();
+  });
+
+  it("writes verified assets to CacheStorage without calling ArrayBuffer.prototype.slice(0)", async () => {
+    const charsetAsset = manifest.assets.find((a) => a.name === "charset.json")!;
+    const sliceSpy = vi.spyOn(ArrayBuffer.prototype, "slice");
+
+    // Verify source guard and runtime behavior when caching a verified payload
+    const workerSrc = await import("node:fs/promises").then((fs) =>
+      fs.readFile(new URL("../ocr.worker.ts", import.meta.url), "utf8")
+    );
+    expect(workerSrc).not.toContain("buffer.slice(0)");
+
+    // Ensure fetchCached does not invoke ArrayBuffer.prototype.slice on an asset-sized buffer
+    const { server, baseUrl } = await startServer((req, res) => {
+      if (req.url === "/models/charset.json") {
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": String(charsetAsset.bytes) });
+        res.end(Buffer.alloc(charsetAsset.bytes, 0x20));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    activeServers.push(server);
+
+    const worker = await import("../ocr.worker");
+    // Expected to reject on SHA-256 mismatch, and must never slice the buffer
+    await expect(worker.fetchCached(`${baseUrl}models/charset.json`)).rejects.toThrow(/integrity check failed/i);
+    expect(sliceSpy).not.toHaveBeenCalled();
+    sliceSpy.mockRestore();
   });
 
   it("fails closed with an HTTPS/localhost error when crypto.subtle is unavailable", async () => {

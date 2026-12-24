@@ -193,6 +193,11 @@ export const DEFAULT_GLYPH_CORE_SIGNATURE = {
   minFp32ConvOps: 1,
 };
 
+export const DEFAULT_GLYPH_PLUS_SIGNATURE = {
+  requiredInputs: ["image", "widths"],
+  minFp32ConvOps: 1,
+};
+
 export const DEFAULT_DET_SIGNATURE = {
   requiredInputs: ["x"],
   minFp32ConvOps: 1,

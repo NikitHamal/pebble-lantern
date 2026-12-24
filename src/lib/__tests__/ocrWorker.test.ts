@@ -7,13 +7,18 @@ const CHARSET_JSON = JSON.stringify({
 });
 const CHARSET_BYTES = new TextEncoder().encode(CHARSET_JSON);
 const DEFAULT_MODEL_BYTES = new Uint8Array([1]);
+const DEFAULT_PLUS_MODEL_BYTES = new Uint8Array([3, 4]);
 const DEFAULT_DET_BYTES = new Uint8Array([2]);
 
 function sha256Hex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function makeManifest(modelBytes: Uint8Array, detBytes: Uint8Array) {
+function makeManifest(
+  modelBytes: Uint8Array,
+  detBytes: Uint8Array,
+  plusModelBytes: Uint8Array = DEFAULT_PLUS_MODEL_BYTES
+) {
   return {
     release: "test",
     assets: [
@@ -22,6 +27,13 @@ function makeManifest(modelBytes: Uint8Array, detBytes: Uint8Array) {
         url: "https://example.test/models/glyph-core.int8.onnx",
         bytes: modelBytes.byteLength,
         sha256: sha256Hex(modelBytes),
+      },
+      {
+        name: "glyph-plus.int8.onnx",
+        url: "https://example.test/models/glyph-plus.int8.onnx",
+        bytes: plusModelBytes.byteLength,
+        sha256: sha256Hex(plusModelBytes),
+        optional: true,
       },
       {
         name: "charset.json",
@@ -71,6 +83,7 @@ function makeFakeRecSession(onRun?: () => void) {
   return {
     inputNames: ["input"],
     outputNames: ["output"],
+    release: vi.fn(async () => {}),
     run: vi.fn(async () => {
       onRun?.();
       const data = new Float32Array([-5, 5, -5, -5, 5, -5, -5, -5]);
@@ -165,88 +178,194 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("pebble-lantern ocr.worker overlapped model loading", () => {
-  it("overlaps det.onnx fetch and detectBoxes with getModel on cold-start auto runs", async () => {
+describe("pebble-lantern ocr.worker staged model loading and tier switching", () => {
+  it("stages getModel before getDetector on cold-start auto runs so transient buffers do not overlap", async () => {
     const events: string[] = [];
-    let releaseModelFetch!: () => void;
-    let modelFetchReleased = false;
-    const modelFetchGate = new Promise<void>((resolve) => {
-      releaseModelFetch = () => {
-        if (modelFetchReleased) return;
-        modelFetchReleased = true;
-        resolve();
-      };
+    const detSession = makeFakeDetSession(() => {
+      events.push("detectBoxes:start");
     });
-    // Safety valve so a serial regression fails assertions instead of hanging until test timeout.
-    const fallbackTimer = setTimeout(releaseModelFetch, 1000);
+    const recSession = makeFakeRecSession();
 
-    try {
-      const detSession = makeFakeDetSession(() => {
-        events.push("detectBoxes:start");
-        // Release the recognition model fetch only after detectBoxes has already started,
-        // proving det.onnx fetch, detector session creation, and detectBoxes all overlap getModel.
-        releaseModelFetch();
-      });
-      const recSession = makeFakeRecSession();
-
-      const { cachesApi } = makeFakeCaches();
-      vi.stubGlobal("caches", cachesApi);
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async (url: string) => {
-          if (url.endsWith("det.onnx")) {
-            events.push("det:fetch-start");
-            return new Response(new Uint8Array([2]));
-          }
-          if (url.endsWith("glyph-core.int8.onnx")) {
-            events.push("model:fetch-start");
-            await modelFetchGate;
-            return new Response(new Uint8Array([1]));
-          }
-          return new Response(CHARSET_JSON);
-        })
-      );
-
-      createSessionImpl = async (buffer) => {
-        const tag = new Uint8Array(buffer)[0];
-        if (tag === 2) {
-          events.push("det:session-ready");
-          return detSession;
+    const { cachesApi } = makeFakeCaches();
+    vi.stubGlobal("caches", cachesApi);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("det.onnx")) {
+          events.push("det:fetch-start");
+          return new Response(new Uint8Array([2]));
         }
-        events.push("model:session-ready");
-        return recSession;
-      };
+        if (url.endsWith("glyph-core.int8.onnx")) {
+          events.push("model:fetch-start");
+          await new Promise((r) => setTimeout(r, 20));
+          return new Response(new Uint8Array([1]));
+        }
+        return new Response(CHARSET_JSON);
+      })
+    );
 
-      const { posted, dispatch } = await loadWorker();
-      await dispatch({
-        type: "run",
-        jobId: 1,
-        baseUrl: "https://example.test/",
-        rgba: makePageRgba(64, 64),
-        width: 64,
-        height: 64,
-        mode: "auto",
-        options: { deskew: false, denoise: false },
-      });
+    createSessionImpl = async (buffer) => {
+      const tag = new Uint8Array(buffer)[0];
+      if (tag === 2) {
+        events.push("det:session-ready");
+        return detSession;
+      }
+      events.push("model:session-ready");
+      return recSession;
+    };
 
-      const modelFetchIdx = events.indexOf("model:fetch-start");
-      const detFetchIdx = events.indexOf("det:fetch-start");
-      const detSessionIdx = events.indexOf("det:session-ready");
-      const detectBoxesIdx = events.indexOf("detectBoxes:start");
-      const modelSessionIdx = events.indexOf("model:session-ready");
+    const { posted, dispatch } = await loadWorker();
+    await dispatch({
+      type: "run",
+      jobId: 1,
+      baseUrl: "https://example.test/",
+      rgba: makePageRgba(64, 64),
+      width: 64,
+      height: 64,
+      mode: "auto",
+      options: { deskew: false, denoise: false },
+    });
 
-      expect(modelFetchIdx).toBeGreaterThanOrEqual(0);
-      expect(detFetchIdx).toBeGreaterThanOrEqual(0);
-      expect(detSessionIdx).toBeGreaterThan(detFetchIdx);
-      expect(detectBoxesIdx).toBeGreaterThan(detSessionIdx);
-      expect(modelSessionIdx).toBeGreaterThan(detectBoxesIdx);
+    const modelFetchIdx = events.indexOf("model:fetch-start");
+    const modelSessionIdx = events.indexOf("model:session-ready");
+    const detFetchIdx = events.indexOf("det:fetch-start");
+    const detSessionIdx = events.indexOf("det:session-ready");
+    const detectBoxesIdx = events.indexOf("detectBoxes:start");
 
-      const done = posted.find((m) => m.type === "done");
-      expect(done).toBeDefined();
-      expect(done?.cached).toBe(true);
-    } finally {
-      clearTimeout(fallbackTimer);
-    }
+    expect(modelFetchIdx).toBeGreaterThanOrEqual(0);
+    expect(modelSessionIdx).toBeGreaterThan(modelFetchIdx);
+    expect(detFetchIdx).toBeGreaterThan(modelSessionIdx);
+    expect(detSessionIdx).toBeGreaterThan(detFetchIdx);
+    expect(detectBoxesIdx).toBeGreaterThan(detSessionIdx);
+
+    const done = posted.find((m) => m.type === "done");
+    expect(done).toBeDefined();
+    expect(done?.cached).toBe(true);
+  });
+
+  it("loads glyph-core by default, never fetches glyph-plus unless selected, and releases previous session on tier switch", async () => {
+    const events: string[] = [];
+    const fetchedUrls: string[] = [];
+    const coreSession = makeFakeRecSession();
+    coreSession.release = vi.fn(async () => {
+      events.push("core:release");
+    });
+    const plusSession = makeFakeRecSession();
+    plusSession.release = vi.fn(async () => {
+      events.push("plus:release");
+    });
+
+    const { cachesApi } = makeFakeCaches();
+    vi.stubGlobal("caches", cachesApi);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        fetchedUrls.push(url);
+        if (url.endsWith("glyph-core.int8.onnx")) {
+          events.push("core:fetch");
+          return new Response(DEFAULT_MODEL_BYTES);
+        }
+        if (url.endsWith("glyph-plus.int8.onnx")) {
+          events.push("plus:fetch");
+          return new Response(DEFAULT_PLUS_MODEL_BYTES);
+        }
+        return new Response(CHARSET_JSON);
+      })
+    );
+
+    createSessionImpl = async (buffer) => {
+      const first = new Uint8Array(buffer)[0];
+      if (first === DEFAULT_PLUS_MODEL_BYTES[0]) {
+        events.push("plus:create");
+        return plusSession;
+      }
+      events.push("core:create");
+      return coreSession;
+    };
+
+    const { posted, dispatch } = await loadWorker();
+    await dispatch({
+      type: "run",
+      jobId: 1,
+      baseUrl: "https://example.test/",
+      rgba: makePageRgba(120, 40),
+      width: 120,
+      height: 40,
+      mode: "line",
+    });
+
+    expect(fetchedUrls.some((u) => u.endsWith("glyph-core.int8.onnx"))).toBe(true);
+    expect(fetchedUrls.some((u) => u.endsWith("glyph-plus.int8.onnx"))).toBe(false);
+    expect(coreSession.release).not.toHaveBeenCalled();
+
+    // Switch to 30M Glyph Plus tier -> must release 6M session before creating 30M session
+    await dispatch({
+      type: "run",
+      jobId: 2,
+      baseUrl: "https://example.test/",
+      rgba: makePageRgba(120, 40),
+      width: 120,
+      height: 40,
+      mode: "line",
+      options: { modelTier: "plus" },
+    });
+
+    expect(coreSession.release).toHaveBeenCalledTimes(1);
+    expect(events.indexOf("core:release")).toBeLessThan(events.indexOf("plus:fetch"));
+    expect(events.indexOf("core:release")).toBeLessThan(events.indexOf("plus:create"));
+
+    // Switch back to 6M Glyph Core -> must release 30M session before reloading 6M session
+    await dispatch({
+      type: "run",
+      jobId: 3,
+      baseUrl: "https://example.test/",
+      rgba: makePageRgba(120, 40),
+      width: 120,
+      height: 40,
+      mode: "line",
+      options: { modelTier: "core" },
+    });
+
+    expect(plusSession.release).toHaveBeenCalledTimes(1);
+    expect(events.indexOf("plus:release")).toBeGreaterThan(events.indexOf("plus:create"));
+    expect(posted.filter((m) => m.type === "done")).toHaveLength(3);
+  });
+
+  it("reports per-tier cache status via check-tier-cache and init with modelTier", async () => {
+    const base = "https://example.test/";
+    const coreSha = sha256Hex(DEFAULT_MODEL_BYTES);
+    const plusSha = sha256Hex(DEFAULT_PLUS_MODEL_BYTES);
+    const charsetSha = sha256Hex(CHARSET_BYTES);
+    const detSha = sha256Hex(DEFAULT_DET_BYTES);
+    const { cachesApi, store } = makeFakeCaches({
+      [base + "models/glyph-core.int8.onnx"]: new Response(DEFAULT_MODEL_BYTES, {
+        headers: { "X-Glyph-SHA256": coreSha },
+      }),
+      [base + "models/charset.json"]: new Response(CHARSET_BYTES, {
+        headers: { "X-Glyph-SHA256": charsetSha },
+      }),
+      [base + "models/det.onnx"]: new Response(DEFAULT_DET_BYTES, {
+        headers: { "X-Glyph-SHA256": detSha },
+      }),
+    });
+    vi.stubGlobal("caches", cachesApi);
+
+    const { posted, dispatch } = await loadWorker();
+    await dispatch({ type: "check-tier-cache", baseUrl: base });
+    expect(posted[0]).toEqual({ type: "tier-cache-status", tiers: { core: true, plus: false } });
+
+    await dispatch({ type: "init", baseUrl: base, modelTier: "plus" });
+    expect(posted[1]).toEqual({ type: "cache-status", cached: false });
+
+    store.set(
+      base + "models/glyph-plus.int8.onnx",
+      new Response(DEFAULT_PLUS_MODEL_BYTES, { headers: { "X-Glyph-SHA256": plusSha } })
+    );
+    await dispatch({ type: "check-tier-cache", baseUrl: base });
+    expect(posted[2]).toEqual({ type: "tier-cache-status", tiers: { core: true, plus: true } });
+
+    await dispatch({ type: "init", baseUrl: base, modelTier: "plus" });
+    expect(posted[3]).toEqual({ type: "cache-status", cached: true });
   });
 
   it("does not fetch det.onnx in line mode", async () => {
