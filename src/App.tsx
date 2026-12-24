@@ -3,6 +3,7 @@ import { Printer, Settings, X } from "lucide-react";
 import {
   DOC_META,
   createEmptyFields,
+  resolvePersonDocName,
   type DocType,
   type ExtractedField,
 } from "./lib/docMeta";
@@ -267,12 +268,7 @@ function isSupportedFile(file: File): boolean {
 
 function docName(doc: PacketDoc): string {
   if (!doc.isPerson) return doc.name;
-  // The back prints the name in English, so later pages come first.
-  const names = Object.values(doc.pages)
-    .reverse()
-    .flatMap((pg) => pg.fields.filter((f) => f.key === "fullName" && f.english.trim()));
-  const best = names.find((f) => f.userEdited || f.englishUserEdited) ?? names[0];
-  return best ? best.english.trim() + (doc.file.name.match(/\.[^.]+$/)?.[0] ?? "") : doc.name;
+  return resolvePersonDocName(doc.name, doc.file.name, Object.values(doc.pages));
 }
 
 function hasUserEdits(doc: PacketDoc): boolean {

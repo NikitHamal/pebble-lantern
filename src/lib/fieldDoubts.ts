@@ -88,6 +88,38 @@ function unclearPage(field: ExtractedField, pages: readonly CertificatePageInput
   )?.page;
 }
 
+export interface ConfirmedOtherReading {
+  page: number;
+  english: string;
+  nepali: string;
+}
+
+/** Returns the other page's confirmed reading for a citizenship field when another page wins. */
+export function findConfirmedOtherPage(
+  pages: readonly CertificatePageInput[],
+  currentPage: number,
+  key: string
+): ConfirmedOtherReading | null {
+  if (!pages.some((pg) => pg.docType === "citizenship")) return null;
+  const currentField = pages
+    .find((pg) => pg.page === currentPage)
+    ?.fields.find((f) => f.key === key);
+  if (currentField?.confirmed) return null;
+
+  for (const pg of pages) {
+    if (pg.page === currentPage) continue;
+    const match = pg.fields.find((f) => f.key === key && f.confirmed);
+    if (match) {
+      return {
+        page: pg.page,
+        english: match.english.trim(),
+        nepali: match.nepali.trim(),
+      };
+    }
+  }
+  return null;
+}
+
 /**
  * @param fields The fields on show: those of one page, or of all pages merged.
  * @param pages Every page read so far.

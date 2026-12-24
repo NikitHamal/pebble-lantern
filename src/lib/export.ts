@@ -1,4 +1,5 @@
 import { DOC_META, type DocType, type ExtractedField } from "./docMeta";
+import { mergePageFields, resolveDocumentType, type CertificatePageInput } from "./fieldMerge";
 import type { LineResult, TableResult } from "./ocrClient";
 import {
   escapeMarkdownCell,
@@ -18,13 +19,21 @@ export interface ExportJsonInput {
   translatedText?: string;
 }
 
+export interface ExportJsonField {
+  nepali: string;
+  english: string;
+  confirmed?: true;
+  userEdited?: true;
+  englishUserEdited?: true;
+}
+
 export interface ExportJsonPayload {
   file: string | null;
   page: number;
   pageCount: number;
   documentType: DocType;
   translationProvider?: string;
-  fields: Record<string, { nepali: string; english: string }>;
+  fields: Record<string, ExportJsonField>;
   translatedText?: string;
   tables: Array<{
     box: TableResult["box"];
@@ -83,14 +92,39 @@ export interface MultiPageExportPayload {
   scannedPages: number;
   documentType: DocType;
   translationProvider?: string;
+  fields?: Record<string, ExportJsonField>;
   pages: ExportJsonPayload[];
 }
 
-function buildPageMarkdownSections(
-  page: ExportPageData,
-  headingLevel: "##" | "###"
-): string[] {
-  const filled = page.fields.filter((f) => f.english.trim() || f.nepali.trim());
+function toCertificatePages(pages: readonly ExportPageData[]): CertificatePageInput[] {
+  return pages.map((p) => ({
+    page: p.page,
+    docType: p.documentType,
+    fields: p.fields,
+    tables: p.tables,
+    lines: p.lines,
+  }));
+}
+
+function serializeExportFields(
+  fields: readonly ExtractedField[]
+): Record<string, ExportJsonField> {
+  return Object.fromEntries(
+    fields.map((f) => [
+      f.key,
+      {
+        nepali: f.nepali,
+        english: f.english,
+        ...(f.confirmed ? { confirmed: true as const } : {}),
+        ...(f.userEdited ? { userEdited: true as const } : {}),
+        ...(f.englishUserEdited ? { englishUserEdited: true as const } : {}),
+      },
+    ])
+  );
+}
+
+function buildFieldsMarkdownTable(fields: readonly ExtractedField[]): string[] {
+  const filled = fields.filter((f) => f.english.trim() || f.nepali.trim());
   const tableRows = filled
     .map((f) => {
       const label = escapeMarkdownCell(f.label);
@@ -99,16 +133,24 @@ function buildPageMarkdownSections(
       return `| ${label} | ${nepali} | ${english} |`;
     })
     .join("\n");
+
+  return [
+    "| Field | Nepali | English |",
+    "| :--- | :--- | :--- |",
+    tableRows || "| — | — | — |",
+  ];
+}
+
+function buildPageEvidenceMarkdownSections(
+  page: ExportPageData,
+  headingLevel: "##" | "###"
+): string[] {
   const rawLines = page.lines
     .filter((l) => !l.isTableCell)
     .map((l) => `- ${l.text}${l.review ? " _(review)_" : ""}`)
     .join("\n");
 
-  const sections: string[] = [
-    "| Field | Nepali | English |",
-    "| :--- | :--- | :--- |",
-    tableRows || "| — | — | — |",
-  ];
+  const sections: string[] = [];
 
   const renderedTables = page.tables.map((t) => getPreferredEnglishMarkdown(t)).filter(Boolean);
   const cleanTranslatedProse =
@@ -117,15 +159,28 @@ function buildPageMarkdownSections(
       : (page.translatedText ?? "").trim();
 
   if (cleanTranslatedProse) {
-    sections.push("", `${headingLevel} Translated Text`, "", cleanTranslatedProse);
+    sections.push(`${headingLevel} Translated Text`, "", cleanTranslatedProse);
   }
 
   if (renderedTables.length > 0) {
-    sections.push("", `${headingLevel} Detected Tables`, "", renderedTables.join("\n\n"));
+    if (sections.length > 0) sections.push("");
+    sections.push(`${headingLevel} Detected Tables`, "", renderedTables.join("\n\n"));
   }
 
-  sections.push("", `${headingLevel} Raw OCR Lines`, rawLines || "_No text detected._");
+  if (sections.length > 0) sections.push("");
+  sections.push(`${headingLevel} Raw OCR Lines`, rawLines || "_No text detected._");
   return sections;
+}
+
+function buildPageMarkdownSections(
+  page: ExportPageData,
+  headingLevel: "##" | "###"
+): string[] {
+  return [
+    ...buildFieldsMarkdownTable(page.fields),
+    "",
+    ...buildPageEvidenceMarkdownSections(page, headingLevel),
+  ];
 }
 
 /** Formats extracted fields, translated text, detected tables, and raw OCR lines into clean GitHub-Flavored Markdown. */
@@ -225,11 +280,33 @@ export function buildMultiPageMarkdown(
     );
   }
 
-  const primaryDocType = sorted[0].documentType;
+  const certPages = toCertificatePages(sorted);
+  const primaryDocType = resolveDocumentType(certPages, sorted[0].documentType);
   const pageSummary =
     sorted.length === pageCount
       ? `${pageCount} pages`
       : `${sorted.length} of ${pageCount} pages`;
+
+  if (primaryDocType === "citizenship") {
+    const mergedFields = mergePageFields(certPages);
+    const blocks = sorted.map((p) =>
+      [
+        `## Page ${p.page} — ${DOC_META[p.documentType].title}`,
+        "",
+        ...buildPageEvidenceMarkdownSections(p, "###"),
+      ].join("\n")
+    );
+
+    return [
+      `# ${DOC_META[primaryDocType].title} — ${docName} (${pageSummary})`,
+      "",
+      ...buildFieldsMarkdownTable(mergedFields),
+      "",
+      "---",
+      "",
+      blocks.join("\n\n---\n\n"),
+    ].join("\n");
+  }
 
   const blocks = sorted.map((p) =>
     [
@@ -256,9 +333,7 @@ export function buildExportPayload(input: ExportJsonInput): ExportJsonPayload {
     ...(input.translationProvider !== undefined
       ? { translationProvider: input.translationProvider }
       : {}),
-    fields: Object.fromEntries(
-      input.fields.map((f) => [f.key, { nepali: f.nepali, english: f.english }])
-    ),
+    fields: serializeExportFields(input.fields),
     ...(input.translatedText !== undefined ? { translatedText: input.translatedText } : {}),
     tables: input.tables.map((t) => ({
       box: t.box,
@@ -293,7 +368,14 @@ export function buildMultiPageExportPayload(
   input: MultiPageExportInput
 ): MultiPageExportPayload {
   const sorted = [...input.pages].sort((a, b) => a.page - b.page);
-  const primaryDocType: DocType = sorted[0]?.documentType ?? "citizenship";
+  const certPages = toCertificatePages(sorted);
+  const primaryDocType: DocType =
+    sorted.length > 0 ? resolveDocumentType(certPages, sorted[0].documentType) : "citizenship";
+  const mergedFields =
+    sorted.length > 0 && primaryDocType === "citizenship"
+      ? serializeExportFields(mergePageFields(certPages))
+      : undefined;
+
   return {
     file: input.file,
     pageCount: input.pageCount,
@@ -302,6 +384,7 @@ export function buildMultiPageExportPayload(
     ...(input.translationProvider !== undefined
       ? { translationProvider: input.translationProvider }
       : {}),
+    ...(mergedFields !== undefined ? { fields: mergedFields } : {}),
     pages: sorted.map((p) =>
       buildExportPayload({
         file: input.file,
