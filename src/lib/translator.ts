@@ -158,15 +158,12 @@ export function protectEntities(
     }
   );
 
-  // 3. Lock inline NPR amounts (e.g. "रु. ४,८५०", "रू ४८५०/-", "NPR 4,850").
+  // 3. Lock inline NPR amounts (e.g. "रु. ४,८५०", "रू ४८५०/-", "रु. २५,०००।००", "रु. १,५००।-", "NPR 4,850").
   maskedText = maskedText.replace(
-    /(?:रु\.?|रू\.?|NPR)\s*[०-९0-9][०-९0-9,]*(?:\.[०-९0-9]{1,2})?(?:\/-)?/gi,
+    /(?:रु\.?|रू\.?|NPR)\s*[०-९0-9][०-९0-9,]*(?:[.।/][०-९0-9]{1,2}(?![०-९0-9]))?(?:\/-|।-)?/gi,
     (match) => {
-      const numPart = neDigitsToAscii(match)
-        .replace(/^(?:रु\.?|रू\.?|NPR)\s*/i, "")
-        .replace(/\/-$/, "")
-        .trim();
-      return lockValue(`NPR ${numPart}`);
+      const formatted = formatNprAmount(match);
+      return formatted ? lockValue(formatted) : match;
     }
   );
 
@@ -400,7 +397,9 @@ const FOUR_PART_AREA_CELL_RE =
 const THREE_PART_AREA_CELL_RE =
   /^[०-९0-9]+\s*[-/.]\s*[०-९0-9]+\s*[-/.]\s*[०-९0-9]+$/;
 const NPR_AMOUNT_CELL_RE =
-  /^(?:रुपैयाँ|रुपैया|रु\.?|रू\.?|NRs\.?|Rs\.?|NPR\.?)\s*[०-९0-9][०-९0-9,]*(?:\.[०-९0-9]{1,2})?(?:\/-)?$/i;
+  /^(?:रुपैयाँ|रुपैया|रु\.?|रू\.?|NRs\.?|Rs\.?|NPR\.?)\s*[०-९0-9][०-९0-9,]*(?:[.।/][०-९0-9]{1,2})?(?:\/-|।-)?(?:\s*मात्रै?)?$/i;
+const BARE_DANDA_AMOUNT_CELL_RE =
+  /^[०-९0-9][०-९0-9,]*(?:।[०-९0-9]{1,2}(?:\/-|।-)?|।-)(?:\s*मात्रै?)?$/;
 const DEVANAGARI_LETTER_RE = /[\u0900-\u0963\u0970-\u097F]/;
 
 function tryNormalizeDeterministicCell(
@@ -437,7 +436,15 @@ function tryNormalizeDeterministicCell(
     }
   }
 
-  // 4. Pure numeric / code / punctuation cell without Devanagari letters (e.g. plot no, sheet no, fiscal year, amount)
+  // 4. Bare danda-delimited numeric currency cells (e.g. "२५,०००।००" -> "25,000.00", "१,५००।-" -> "1,500")
+  if (BARE_DANDA_AMOUNT_CELL_RE.test(trimmed)) {
+    return neDigitsToAscii(trimmed)
+      .replace(/(?:\/-|।-).*$/, "")
+      .replace(/\s*मात्रै?$/, "")
+      .replace(/।(\d{1,2})$/, ".$1");
+  }
+
+  // 5. Pure numeric / code / punctuation cell without Devanagari letters (e.g. plot no, sheet no, fiscal year, amount)
   if (!DEVANAGARI_LETTER_RE.test(trimmed)) {
     return neDigitsToAscii(trimmed);
   }

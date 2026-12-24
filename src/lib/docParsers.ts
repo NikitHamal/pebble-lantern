@@ -1195,7 +1195,7 @@ export function parseDocument(
       const incomeHdr = sorted.find((l) => /पारिश्रमिक\s*आय|करयोग्य\s*आय/.test(l.text));
       if (incomeHdr) {
         const numsBelow = sorted
-          .filter((l) => l.box[1] > incomeHdr.box[1] && l.box[1] < incomeHdr.box[1] + 120 && /^[०-९0-9,]+\.[०-९0-9]{2}$/.test(l.text.trim()))
+          .filter((l) => l.box[1] > incomeHdr.box[1] && l.box[1] < incomeHdr.box[1] + 120 && /^[०-९0-9][०-९0-9,]*(?:[.।][०-९0-9]{2}(?:\/-|।-)?|\/-|।-)$/.test(l.text.trim()))
           .sort((a, b) => a.box[0] - b.box[0]);
         if (!rawIncome && numsBelow.length >= 1) {
           rawIncome = numsBelow[0].text.trim();

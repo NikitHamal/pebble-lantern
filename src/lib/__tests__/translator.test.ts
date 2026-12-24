@@ -367,4 +367,42 @@ describe("Pluggable TranslationProvider with entity protection and offline fallb
     expect(normalizeTableCellOffline("NPR 4,850")).toBe("NPR 4,850");
     expect(normalizeTableCellOffline("NRs. 4,850/-")).toBe("NPR 4,850");
   });
+
+  it("locks inline danda/slash NPR amounts while preserving sentence-ending danda", () => {
+    const dandaDecimal = protectEntities("कर बापत रु. २५,०००।०० बुझाएको छ।");
+    expect(dandaDecimal.maskedText).toBe("कर बापत __ENT_0__ बुझाएको छ।");
+    expect(restoreEntities(dandaDecimal.maskedText, dandaDecimal.spans)).toBe("कर बापत NPR 25,000.00 बुझाएको छ।");
+
+    const slashDecimal = protectEntities("कर बापत रु. २५,०००/५० बुझाएको छ।");
+    expect(slashDecimal.maskedText).toBe("कर बापत __ENT_0__ बुझाएको छ।");
+    expect(restoreEntities(slashDecimal.maskedText, slashDecimal.spans)).toBe("कर बापत NPR 25,000.50 बुझाएको छ।");
+
+    const dandaDash = protectEntities("जम्मा रू. १,५००।- प्राप्त भयो।");
+    expect(dandaDash.maskedText).toBe("जम्मा __ENT_0__ प्राप्त भयो।");
+    expect(restoreEntities(dandaDash.maskedText, dandaDash.spans)).toBe("जम्मा NPR 1,500 प्राप्त भयो।");
+
+    // Sentence-ending danda not followed by '-' or 1-2 paisa digits must remain outside the locked span
+    const sentenceEnd = protectEntities("कर बापत रु. ४,८५०।");
+    expect(sentenceEnd.maskedText).toBe("कर बापत __ENT_0__।");
+    expect(restoreEntities(sentenceEnd.maskedText, sentenceEnd.spans)).toBe("कर बापत NPR 4,850।");
+  });
+
+  it("normalizes danda/slash/मात्र NPR cells and bare danda cells without altering fiscal years, dates, or plot codes", () => {
+    expect(normalizeTableCellOffline("रु. २५,०००।००")).toBe("NPR 25,000.00");
+    expect(normalizeTableCellOffline("रु. २५,०००/५०")).toBe("NPR 25,000.50");
+    expect(normalizeTableCellOffline("रू. १,५००।-")).toBe("NPR 1,500");
+    expect(normalizeTableCellOffline("रू. ५०,०००।- मात्र")).toBe("NPR 50,000");
+    expect(normalizeTableCellOffline("रु. ५०,००० मात्रै")).toBe("NPR 50,000");
+
+    // Bare danda-delimited numeric cells
+    expect(normalizeTableCellOffline("२५,०००।००")).toBe("25,000.00");
+    expect(normalizeTableCellOffline("२५,०००।५")).toBe("25,000.5");
+    expect(normalizeTableCellOffline("१,५००।-")).toBe("1,500");
+    expect(normalizeTableCellOffline("५०,०००।- मात्र")).toBe("50,000");
+
+    // Bare slash-delimited fiscal years, dates, and plot codes must not be rewritten as decimal amounts
+    expect(normalizeTableCellOffline("२०८०/८१")).toBe("2080/81");
+    expect(normalizeTableCellOffline("२०८१/०९/१५")).toBe("2081-09-15 B.S. (December 30, 2024 A.D.)");
+    expect(normalizeTableCellOffline("१२/३४")).toBe("12/34");
+  });
 });

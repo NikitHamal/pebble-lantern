@@ -299,6 +299,48 @@ describe("parseDocument — tax_receipt", () => {
     expect(byKey.municipality.english).toBe("Gauradaha Municipality");
     expect(byKey.amountWords.english).toBe("Nepalese Rupees Four Thousand Eight Hundred Fifty Only");
   });
+
+  it("parses danda/slash paisa decimals, ।- terminators, and trailing मात्र without 100x amountWords inflation", () => {
+    const dandaReceipt = makeVerticalLines([
+      "बुटवल उपमहानगरपालिका · राजस्व शाखा",
+      "सम्पत्ति कर रसिद",
+      "रसिद नं.: ०८२-२२११",
+      "करदाताको नाम: रमेश अधिकारी",
+      "जिल्ला: रूपन्देही",
+      "कित्ता नं.: ९४५",
+      "जम्मा: रु. २५,०००।०० मात्र",
+    ]);
+    const parsedDanda = parseDocument(dandaReceipt);
+    const dandaByKey = Object.fromEntries(parsedDanda.fields.map((f) => [f.key, f]));
+    expect(dandaByKey.totalPaid.english).toBe("NPR 25,000.00");
+    expect(dandaByKey.amountWords.english).toBe("Nepalese Rupees Twenty Five Thousand Only");
+
+    const slashReceipt = makeVerticalLines([
+      "बुटवल उपमहानगरपालिका · राजस्व शाखा",
+      "सम्पत्ति कर रसिद",
+      "रसिद नं.: ०८२-२२१२",
+      "जिल्ला: रूपन्देही",
+      "कित्ता नं.: ९४६",
+      "जम्मा: रु. २५,०००/५०",
+    ]);
+    const parsedSlash = parseDocument(slashReceipt);
+    const slashByKey = Object.fromEntries(parsedSlash.fields.map((f) => [f.key, f]));
+    expect(slashByKey.totalPaid.english).toBe("NPR 25,000.50");
+    expect(slashByKey.amountWords.english).toBe("Nepalese Rupees Twenty Five Thousand and Fifty Paisa Only");
+
+    const dandaDashReceipt = makeVerticalLines([
+      "बुटवल उपमहानगरपालिका · राजस्व शाखा",
+      "सम्पत्ति कर रसिद",
+      "रसिद नं.: ०८२-२२१३",
+      "जिल्ला: रूपन्देही",
+      "कित्ता नं.: ९४७",
+      "जम्मा: रू. ५०,०००।- मात्र",
+    ]);
+    const parsedDash = parseDocument(dandaDashReceipt);
+    const dashByKey = Object.fromEntries(parsedDash.fields.map((f) => [f.key, f]));
+    expect(dashByKey.totalPaid.english).toBe("NPR 50,000");
+    expect(dashByKey.amountWords.english).toBe("Nepalese Rupees Fifty Thousand Only");
+  });
 });
 
 describe("parseDocument — lalpurja", () => {
@@ -526,5 +568,42 @@ describe("parseDocument — tax_clearance exact district fallback", () => {
     expect(byKey.district.english).toBe("Kathmandu");
     expect(byKey.district.snapped).toBe(true);
     expect(byKey.district.rawOcr).toBe("काठमान्डौ");
+  });
+
+  it("extracts danda-delimited and terminator-ended taxableIncome and taxPaid in flat-line fallback", () => {
+    const dandaLines: LineResult[] = [
+      makeLine("आन्तरिक राजस्व कार्यालय, नयाँबानेश्वर", [24, 24, 420, 26]),
+      makeLine("कर चुक्ता प्रमाणपत्र", [24, 58, 300, 26]),
+      makeLine("च.नं.: ४१९२", [24, 92, 200, 24]),
+      makeLine("स्थायी लेखा नं.: ६०९८२१४५३", [24, 124, 260, 24]),
+      makeLine("आर्थिक वर्ष: २०८०/०८१", [24, 156, 240, 24]),
+      makeLine("करयोग्य आय", [120, 200, 140, 24]),
+      makeLine("दाखिला आयकर", [300, 200, 140, 24]),
+      makeLine("२०८०/८१", [24, 240, 80, 24]),
+      makeLine("५,००,०००।००", [120, 240, 140, 24]),
+      makeLine("२५,५००।५०", [300, 240, 140, 24]),
+    ];
+
+    const parsedDanda = parseDocument(dandaLines, "tax_clearance");
+    const dandaByKey = Object.fromEntries(parsedDanda.fields.map((f) => [f.key, f]));
+    expect(dandaByKey.taxableIncome.english).toBe("NPR 5,00,000.00");
+    expect(dandaByKey.taxPaid.english).toBe("NPR 25,500.50");
+
+    const terminatorLines: LineResult[] = [
+      makeLine("आन्तरिक राजस्व कार्यालय, नयाँबानेश्वर", [24, 24, 420, 26]),
+      makeLine("कर चुक्ता प्रमाणपत्र", [24, 58, 300, 26]),
+      makeLine("च.नं.: ४१९३", [24, 92, 200, 24]),
+      makeLine("स्थायी लेखा नं.: ६०९८२१४५३", [24, 124, 260, 24]),
+      makeLine("आर्थिक वर्ष: २०८०/०८१", [24, 156, 240, 24]),
+      makeLine("पारिश्रमिक आय", [120, 200, 140, 24]),
+      makeLine("दाखिला आयकर", [300, 200, 140, 24]),
+      makeLine("५,००,०००।-", [120, 240, 140, 24]),
+      makeLine("२५,५००/-", [300, 240, 140, 24]),
+    ];
+
+    const parsedTerm = parseDocument(terminatorLines, "tax_clearance");
+    const termByKey = Object.fromEntries(parsedTerm.fields.map((f) => [f.key, f]));
+    expect(termByKey.taxableIncome.english).toBe("NPR 5,00,000");
+    expect(termByKey.taxPaid.english).toBe("NPR 25,500");
   });
 });
