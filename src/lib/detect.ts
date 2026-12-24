@@ -1494,6 +1494,48 @@ export interface OrientationProbeScore {
   conf: number;
 }
 
+/** Fast 2x2-sampled RGBA downsampler capped at `maxSide` on the longest dimension. */
+export function downsampleRgba(
+  rgba: Uint8ClampedArray,
+  w: number,
+  h: number,
+  maxSide: number
+): { rgba: Uint8ClampedArray; width: number; height: number } {
+  const maxDim = Math.max(w, h);
+  if (maxDim <= maxSide) {
+    return { rgba: new Uint8ClampedArray(rgba), width: w, height: h };
+  }
+  const scale = maxSide / maxDim;
+  const sw = Math.max(1, Math.round(w * scale));
+  const sh = Math.max(1, Math.round(h * scale));
+  const sx0 = new Int32Array(sw);
+  const sx1 = new Int32Array(sw);
+  for (let sx = 0; sx < sw; sx++) {
+    sx0[sx] = Math.min(w - 1, Math.floor(((sx + 0.25) * w) / sw));
+    sx1[sx] = Math.min(w - 1, Math.floor(((sx + 0.75) * w) / sw));
+  }
+  const out = new Uint8ClampedArray(sw * sh * 4);
+  for (let sy = 0; sy < sh; sy++) {
+    const r0 = Math.min(h - 1, Math.floor(((sy + 0.25) * h) / sh)) * w;
+    const r1 = Math.min(h - 1, Math.floor(((sy + 0.75) * h) / sh)) * w;
+    const dstRow = sy * sw;
+    for (let sx = 0; sx < sw; sx++) {
+      const a = sx0[sx];
+      const b = sx1[sx];
+      const p00 = (r0 + a) * 4;
+      const p01 = (r0 + b) * 4;
+      const p10 = (r1 + a) * 4;
+      const p11 = (r1 + b) * 4;
+      const d = (dstRow + sx) * 4;
+      out[d] = (rgba[p00] + rgba[p01] + rgba[p10] + rgba[p11] + 2) >> 2;
+      out[d + 1] = (rgba[p00 + 1] + rgba[p01 + 1] + rgba[p10 + 1] + rgba[p11 + 1] + 2) >> 2;
+      out[d + 2] = (rgba[p00 + 2] + rgba[p01 + 2] + rgba[p10 + 2] + rgba[p11 + 2] + 2) >> 2;
+      out[d + 3] = 255;
+    }
+  }
+  return { rgba: out, width: sw, height: sh };
+}
+
 /** Fast 2x2-sampled RGBA-to-grayscale downsampler capped at `maxSide` on the longest dimension. */
 export function downsampleRgbaToGray(
   rgba: Uint8ClampedArray,
@@ -1710,14 +1752,11 @@ export function detectSheetCropBox(
   const kernelSize = Math.max(5, Math.floor(sw / 20));
   const closed = binaryMorphClose(bright, sw, sh, Math.floor(kernelSize / 2));
 
-  // Largest 8-connected bright component
+  // Collect all 8-connected bright components and take the union of substantial ones
   const visited = new Uint8Array(sn);
   const queue = new Int32Array(sn);
-  let bestArea = 0;
-  let bestX0 = 0;
-  let bestY0 = 0;
-  let bestX1 = -1;
-  let bestY1 = -1;
+  const components: Array<{ area: number; x0: number; y0: number; x1: number; y1: number }> = [];
+  let maxArea = 0;
 
   for (let start = 0; start < sn; start++) {
     if (!closed[start] || visited[start]) continue;
@@ -1755,44 +1794,134 @@ export function detectSheetCropBox(
         }
       }
     }
-    if (area > bestArea) {
-      bestArea = area;
-      bestX0 = x0;
-      bestY0 = y0;
-      bestX1 = x1;
-      bestY1 = y1;
-    }
+    components.push({ area, x0, y0, x1, y1 });
+    if (area > maxArea) maxArea = area;
   }
 
-  if (bestArea === 0 || bestX1 < bestX0 || bestY1 < bestY0) return null;
+  if (maxArea === 0) return null;
 
-  const bw = bestX1 - bestX0 + 1;
-  const bh = bestY1 - bestY0 + 1;
+  const minSubstantialArea = Math.max(sn * 0.03, maxArea * 0.12);
+  let unionX0 = sw;
+  let unionY0 = sh;
+  let unionX1 = -1;
+  let unionY1 = -1;
+  for (const comp of components) {
+    if (comp.area < minSubstantialArea) continue;
+    if (comp.x0 < unionX0) unionX0 = comp.x0;
+    if (comp.y0 < unionY0) unionY0 = comp.y0;
+    if (comp.x1 > unionX1) unionX1 = comp.x1;
+    if (comp.y1 > unionY1) unionY1 = comp.y1;
+  }
+
+  if (unionX1 < unionX0 || unionY1 < unionY0) return null;
+
+  const bw = unionX1 - unionX0 + 1;
+  const bh = unionY1 - unionY0 + 1;
   const boxArea = bw * bh;
   if (boxArea < 0.2 * sn || boxArea > 0.97 * sn) return null;
 
   const maxSm = Math.max(sw, sh);
   const gap = 0.02 * maxSm;
   const darkSides =
-    (bestX0 > gap ? 1 : 0) +
-    (bestY0 > gap ? 1 : 0) +
-    (bestX0 + bw < sw - gap ? 1 : 0) +
-    (bestY0 + bh < sh - gap ? 1 : 0);
+    (unionX0 > gap ? 1 : 0) +
+    (unionY0 > gap ? 1 : 0) +
+    (unionX0 + bw < sw - gap ? 1 : 0) +
+    (unionY0 + bh < sh - gap ? 1 : 0);
   if (darkSides < 3) return null;
 
-  const margin = Math.floor(0.012 * maxSm);
-  const sx0 = bestX0 + margin;
-  const sy0 = bestY0 + margin;
-  const sx1 = bestX0 + bw - margin;
-  const sy1 = bestY0 + bh - margin;
-  if (sx1 <= sx0 + 4 || sy1 <= sy0 + 4) return null;
-
+  // Map union bounding box to full-resolution coordinates and apply border-adaptive inset
+  // that trims dark desk fringes without clipping bright card interiors.
   const invScaleX = w / sw;
   const invScaleY = h / sh;
-  const x0 = Math.max(0, Math.min(w - 1, Math.round(sx0 * invScaleX)));
-  const y0 = Math.max(0, Math.min(h - 1, Math.round(sy0 * invScaleY)));
-  const x1 = Math.max(x0 + 1, Math.min(w, Math.round(sx1 * invScaleX)));
-  const y1 = Math.max(y0 + 1, Math.min(h, Math.round(sy1 * invScaleY)));
+  const rawX0 = Math.max(0, Math.min(w - 1, Math.round(unionX0 * invScaleX)));
+  const rawY0 = Math.max(0, Math.min(h - 1, Math.round(unionY0 * invScaleY)));
+  const rawX1 = Math.max(rawX0 + 1, Math.min(w, Math.round((unionX0 + bw) * invScaleX)));
+  const rawY1 = Math.max(rawY0 + 1, Math.min(h, Math.round((unionY0 + bh) * invScaleY)));
+
+  const brightMean = brightSum / brightCount;
+  const edgeThr = Math.min(220, thr + 0.25 * (brightMean - thr));
+  const maxInsetX = Math.max(2, Math.round(0.012 * w));
+  const maxInsetY = Math.max(2, Math.round(0.012 * h));
+  const padX = Math.ceil(invScaleX);
+  const padY = Math.ceil(invScaleY);
+  const minBrightFrac = 0.1;
+
+  const colIsBright = (x: number, yStart: number, yEnd: number): boolean => {
+    const span = yEnd - yStart;
+    if (span <= 0) return false;
+    const samples = Math.min(64, span);
+    let brightHits = 0;
+    for (let s = 0; s < samples; s++) {
+      const y = yStart + Math.floor(((s + 0.5) * span) / samples);
+      const p = (y * w + x) * 4;
+      const lum = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
+      if (lum > edgeThr) brightHits++;
+    }
+    return brightHits / samples >= minBrightFrac;
+  };
+
+  const rowIsBright = (y: number, xStart: number, xEnd: number): boolean => {
+    const span = xEnd - xStart;
+    if (span <= 0) return false;
+    const samples = Math.min(64, span);
+    let brightHits = 0;
+    for (let s = 0; s < samples; s++) {
+      const x = xStart + Math.floor(((s + 0.5) * span) / samples);
+      const p = (y * w + x) * 4;
+      const lum = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
+      if (lum > edgeThr) brightHits++;
+    }
+    return brightHits / samples >= minBrightFrac;
+  };
+
+  let x0 = rawX0;
+  if (unionX0 > 0) {
+    const scanStart = Math.max(0, rawX0 - padX);
+    const scanEnd = Math.min(rawX1 - 2, rawX0 + maxInsetX);
+    for (let x = scanStart; x <= scanEnd; x++) {
+      if (colIsBright(x, rawY0, rawY1)) {
+        x0 = x;
+        break;
+      }
+    }
+  }
+
+  let x1 = rawX1;
+  if (unionX0 + bw < sw) {
+    const scanStart = Math.min(w - 1, rawX1 - 1 + padX);
+    const scanEnd = Math.max(x0 + 1, rawX1 - 1 - maxInsetX);
+    for (let x = scanStart; x >= scanEnd; x--) {
+      if (colIsBright(x, rawY0, rawY1)) {
+        x1 = x + 1;
+        break;
+      }
+    }
+  }
+
+  let y0 = rawY0;
+  if (unionY0 > 0) {
+    const scanStart = Math.max(0, rawY0 - padY);
+    const scanEnd = Math.min(rawY1 - 2, rawY0 + maxInsetY);
+    for (let y = scanStart; y <= scanEnd; y++) {
+      if (rowIsBright(y, x0, x1)) {
+        y0 = y;
+        break;
+      }
+    }
+  }
+
+  let y1 = rawY1;
+  if (unionY0 + bh < sh) {
+    const scanStart = Math.min(h - 1, rawY1 - 1 + padY);
+    const scanEnd = Math.max(y0 + 1, rawY1 - 1 - maxInsetY);
+    for (let y = scanStart; y >= scanEnd; y--) {
+      if (rowIsBright(y, x0, x1)) {
+        y1 = y + 1;
+        break;
+      }
+    }
+  }
+
   const cw = x1 - x0;
   const ch = y1 - y0;
   if (cw < 32 || ch < 32) return null;
@@ -1928,7 +2057,8 @@ export function rotateFloat180(src: Float32Array): Float32Array {
 }
 
 /** Compares horizontal vs vertical projection-profile gradient energy on a downsampled flattened page
- *  to classify whether text lines run horizontally (0/180 deg) or vertically (90/270 deg). */
+ *  (with chromatic stamp, yellow-print, and long table-gridline suppression) to classify whether
+ *  text lines run horizontally (0/180 deg) or vertically (90/270 deg). */
 export function detectTextAxis(
   rgba: Uint8ClampedArray,
   w: number,
@@ -1937,8 +2067,10 @@ export function detectTextAxis(
   if (w < 40 || h < 40 || rgba.length < w * h * 4) {
     return { axis: "horizontal", ratio: 1, horizontalEnergy: 0, verticalEnergy: 0 };
   }
-  const { gray, width: sw, height: sh } = downsampleRgbaToGray(rgba, w, h, 360);
-  const { fl } = flatten(gray, sw, sh, false);
+  const { rgba: smallRgba, width: sw, height: sh } = downsampleRgba(rgba, w, h, 300);
+  const cleanGray = suppressChromaticStamps(smallRgba, sw, sh, true);
+  whitenYellowPrint(smallRgba, cleanGray);
+  const { fl } = flatten(cleanGray, sw, sh, false);
 
   const sn = sw * sh;
   let lumSum = 0;
@@ -1948,24 +2080,86 @@ export function detectTextAxis(
 
   const marginX = Math.floor(sw * 0.05);
   const marginY = Math.floor(sh * 0.05);
+  const ink = new Uint8Array(sn);
+  let inkCount = 0;
+  for (let y = marginY; y < sh - marginY; y++) {
+    const off = y * sw;
+    for (let x = marginX; x < sw - marginX; x++) {
+      if (fl[off + x] < inkThr) {
+        ink[off + x] = 1;
+        inkCount++;
+      }
+    }
+  }
+  if (inkCount < 40) {
+    return { axis: "horizontal", ratio: 1, horizontalEnergy: 0, verticalEnergy: 0 };
+  }
+
+  // Suppress long horizontal and vertical table gridlines / borders before computing axis energy
+  const ruleMask = new Uint8Array(sn);
+  const minHRun = Math.max(30, Math.floor(sw * 0.18));
+  const minVRun = Math.max(30, Math.floor(sh * 0.18));
+  const maxGap = 2;
+
+  for (let y = marginY; y < sh - marginY; y++) {
+    const off = y * sw;
+    let runStart = -1;
+    let lastInk = -1;
+    for (let x = marginX; x < sw - marginX; x++) {
+      if (ink[off + x]) {
+        if (runStart < 0) runStart = x;
+        lastInk = x;
+      } else if (runStart >= 0 && x - lastInk > maxGap) {
+        if (lastInk - runStart + 1 >= minHRun) {
+          for (let rx = runStart; rx <= lastInk; rx++) ruleMask[off + rx] = 1;
+        }
+        runStart = -1;
+      }
+    }
+    if (runStart >= 0 && lastInk - runStart + 1 >= minHRun) {
+      for (let rx = runStart; rx <= lastInk; rx++) ruleMask[off + rx] = 1;
+    }
+  }
+
+  for (let x = marginX; x < sw - marginX; x++) {
+    let runStart = -1;
+    let lastInk = -1;
+    for (let y = marginY; y < sh - marginY; y++) {
+      if (ink[y * sw + x]) {
+        if (runStart < 0) runStart = y;
+        lastInk = y;
+      } else if (runStart >= 0 && y - lastInk > maxGap) {
+        if (lastInk - runStart + 1 >= minVRun) {
+          for (let ry = runStart; ry <= lastInk; ry++) ruleMask[ry * sw + x] = 1;
+        }
+        runStart = -1;
+      }
+    }
+    if (runStart >= 0 && lastInk - runStart + 1 >= minVRun) {
+      for (let ry = runStart; ry <= lastInk; ry++) ruleMask[ry * sw + x] = 1;
+    }
+  }
+
   const cx = sw * 0.5;
   const cy = sh * 0.5;
-  const xs: number[] = [];
-  const ys: number[] = [];
-  const ws: number[] = [];
+  const xs = new Float32Array(inkCount);
+  const ys = new Float32Array(inkCount);
+  const ws = new Float32Array(inkCount);
+  let ptCount = 0;
 
   for (let y = marginY; y < sh - marginY; y++) {
     const off = y * sw;
     for (let x = marginX; x < sw - marginX; x++) {
-      const v = fl[off + x];
-      if (v < inkThr) {
-        xs.push(x - cx);
-        ys.push(y - cy);
-        ws.push(Math.min(1, (inkThr - v) / 80));
+      const idx = off + x;
+      if (ink[idx] && !ruleMask[idx]) {
+        xs[ptCount] = x - cx;
+        ys[ptCount] = y - cy;
+        ws[ptCount] = Math.min(1, (inkThr - fl[idx]) / 80);
+        ptCount++;
       }
     }
   }
-  if (xs.length < 40) {
+  if (ptCount < 40) {
     return { axis: "horizontal", ratio: 1, horizontalEnergy: 0, verticalEnergy: 0 };
   }
 
@@ -1978,7 +2172,7 @@ export function detectTextAxis(
     const rad = (deg * Math.PI) / 180;
     const cos = Math.cos(rad);
     const sin = Math.sin(rad);
-    for (let i = 0; i < xs.length; i++) {
+    for (let i = 0; i < ptCount; i++) {
       const bin = Math.round(ys[i] * cos - xs[i] * sin + offset);
       if (bin >= 0 && bin < hist.length) hist[bin] += ws[i];
     }
@@ -2007,7 +2201,8 @@ export function detectTextAxis(
 }
 
 /** Extracts up to `maxBoxes` high-ink horizontal candidate text-line strips from a flattened grayscale page
- *  for fast CTC orientation probing, filtering out stamps, photos, and solid bars. */
+ *  for fast CTC orientation probing, splitting merged dense line blocks along local projection valleys
+ *  and falling back to skew-aligned band extraction when moderately skewed lines bridge horizontally. */
 export function extractOrientationProbeBoxes(
   gray: ArrayLike<number>,
   w: number,
@@ -2022,97 +2217,181 @@ export function extractOrientationProbeBoxes(
   const small: ArrayLike<number> = scale < 1 ? downsampleGray(gray, w, h, sw, sh) : gray;
 
   const sn = sw * sh;
-  let lumSum = 0;
-  for (let i = 0; i < sn; i++) lumSum += small[i];
-  const meanLum = lumSum / Math.max(1, sn);
-  const inkThr = Math.min(210, Math.max(120, meanLum - 20));
-
   const marginX = Math.floor(sw * 0.03);
   const marginY = Math.floor(sh * 0.03);
-  const ink = new Uint8Array(sn);
-  const rowProf = new Float32Array(sh);
-
-  for (let y = marginY; y < sh - marginY; y++) {
-    const off = y * sw;
-    let s = 0;
-    for (let x = marginX; x < sw - marginX; x++) {
-      if (small[off + x] < inkThr) {
-        ink[off + x] = 1;
-        s++;
-      }
-    }
-    rowProf[y] = s;
-  }
-
-  // Smooth horizontal projection
-  const smoothR = Math.max(1, Math.floor(sh / 200));
-  const sm = new Float32Array(sh);
-  let maxProf = 0;
-  for (let y = 0; y < sh; y++) {
-    let s = 0;
-    let c = 0;
-    const y0 = Math.max(0, y - smoothR);
-    const y1 = Math.min(sh - 1, y + smoothR);
-    for (let yy = y0; yy <= y1; yy++) {
-      s += rowProf[yy];
-      c++;
-    }
-    const v = s / Math.max(1, c);
-    sm[y] = v;
-    if (v > maxProf) maxProf = v;
-  }
-  if (maxProf < 4) return [];
-
-  const thrP = Math.max(2, 0.06 * maxProf);
-  const minBandH = Math.max(4, Math.floor(sh * 0.012));
+  const minBandH = Math.max(3, Math.floor(sh * 0.006));
   const maxBandH = Math.max(minBandH + 4, Math.floor(sh * 0.22));
-  const candidates: { box: Box; score: number }[] = [];
+  const maxSplitTriggerH = Math.max(minBandH * 2 + 2, Math.floor(sh * 0.08));
+  const minInk = Math.max(12, minBandH * 4);
+  const invX = w / sw;
+  const invY = h / sh;
 
-  let start = -1;
-  for (let y = 0; y <= sh; y++) {
-    const on = y < sh && sm[y] > thrP;
-    if (on && start < 0) {
-      start = y;
-    } else if (!on && start >= 0) {
-      const bh = y - start;
-      if (bh >= minBandH && bh <= maxBandH) {
-        let x0 = sw;
-        let x1 = -1;
-        let inkSum = 0;
-        for (let yy = start; yy < y; yy++) {
-          const off = yy * sw;
-          for (let x = marginX; x < sw - marginX; x++) {
-            if (ink[off + x]) {
-              if (x < x0) x0 = x;
-              if (x > x1) x1 = x;
-              inkSum++;
-            }
-          }
+  const extractBandsFromSmall = (
+    buf: ArrayLike<number>
+  ): Array<{ bx0: number; by0: number; bx1: number; by1: number; score: number }> => {
+    let lumSum = 0;
+    for (let i = 0; i < sn; i++) lumSum += buf[i];
+    const meanLum = lumSum / Math.max(1, sn);
+    const inkThr = Math.min(210, Math.max(120, meanLum - 20));
+
+    const ink = new Uint8Array(sn);
+    const rowProf = new Float32Array(sh);
+    for (let y = marginY; y < sh - marginY; y++) {
+      const off = y * sw;
+      let s = 0;
+      for (let x = marginX; x < sw - marginX; x++) {
+        if (buf[off + x] < inkThr) {
+          ink[off + x] = 1;
+          s++;
         }
-        const bw = x1 - x0 + 1;
-        if (x1 >= x0 && bw >= bh * 1.8 && inkSum >= 24) {
-          const density = inkSum / (bw * bh);
-          if (density >= 0.03 && density <= 0.65) {
-            const px = Math.round(0.25 * bh);
-            const py = Math.round(0.15 * bh);
-            const bx0 = Math.max(0, x0 - px);
-            const by0 = Math.max(0, start - py);
-            const bx1 = Math.min(sw, x1 + 1 + px);
-            const by1 = Math.min(sh, y + py);
-            const invX = w / sw;
-            const invY = h / sh;
-            const fx0 = Math.max(0, Math.floor(bx0 * invX));
-            const fy0 = Math.max(0, Math.floor(by0 * invY));
-            const fx1 = Math.min(w, Math.ceil(bx1 * invX));
-            const fy1 = Math.min(h, Math.ceil(by1 * invY));
-            if (fx1 - fx0 >= 16 && fy1 - fy0 >= 8) {
-              const score = inkSum * Math.min(1, bw / (sw * 0.4));
-              candidates.push({ box: [fx0, fy0, fx1 - fx0, fy1 - fy0], score });
-            }
+      }
+      rowProf[y] = s;
+    }
+
+    // 3-tap triangular smoothing [1, 2, 1]/4 preserves tight inter-line valleys on dense cards
+    const sm = new Float32Array(sh);
+    let maxProf = 0;
+    for (let y = 0; y < sh; y++) {
+      const prev = y > 0 ? rowProf[y - 1] : rowProf[y];
+      const next = y + 1 < sh ? rowProf[y + 1] : rowProf[y];
+      const v = (prev + 2 * rowProf[y] + next) * 0.25;
+      sm[y] = v;
+      if (v > maxProf) maxProf = v;
+    }
+    if (maxProf < 4) return [];
+
+    const thrP = Math.max(2, 0.06 * maxProf);
+    const rawBands: Array<[number, number]> = [];
+    let start = -1;
+    for (let y = 0; y <= sh; y++) {
+      const on = y < sh && sm[y] > thrP;
+      if (on && start < 0) {
+        start = y;
+      } else if (!on && start >= 0) {
+        rawBands.push([start, y]);
+        start = -1;
+      }
+    }
+
+    // Recursively split merged dense line blocks along local projection valleys
+    const splitBands: Array<[number, number]> = [];
+    const splitIfMerged = (y0: number, y1: number, depth: number) => {
+      const bh = y1 - y0;
+      if (bh < minBandH) return;
+      if ((bh <= maxSplitTriggerH && bh <= maxBandH) || depth >= 6 || bh < minBandH * 2 + 1) {
+        splitBands.push([y0, y1]);
+        return;
+      }
+      let peak = 0;
+      for (let y = y0; y < y1; y++) {
+        if (rowProf[y] > peak) peak = rowProf[y];
+      }
+      let bestY = -1;
+      let bestVal = Infinity;
+      const searchStart = y0 + minBandH;
+      const searchEnd = y1 - minBandH;
+      for (let y = searchStart; y <= searchEnd; y++) {
+        const v = sm[y];
+        if (v < bestVal) {
+          bestVal = v;
+          bestY = y;
+        }
+      }
+      if (bestY > y0 && bestY < y1 && peak > 0 && bestVal <= 0.78 * peak) {
+        splitIfMerged(y0, bestY, depth + 1);
+        splitIfMerged(bestY + 1, y1, depth + 1);
+      } else {
+        splitBands.push([y0, y1]);
+      }
+    };
+
+    for (const [b0, b1] of rawBands) {
+      splitIfMerged(b0, b1, 0);
+    }
+
+    const out: Array<{ bx0: number; by0: number; bx1: number; by1: number; score: number }> = [];
+    for (const [b0, b1] of splitBands) {
+      const bh = b1 - b0;
+      if (bh < minBandH || bh > maxBandH) continue;
+      let x0 = sw;
+      let x1 = -1;
+      let inkSum = 0;
+      for (let yy = b0; yy < b1; yy++) {
+        const off = yy * sw;
+        for (let x = marginX; x < sw - marginX; x++) {
+          if (ink[off + x]) {
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+            inkSum++;
           }
         }
       }
-      start = -1;
+      const bw = x1 - x0 + 1;
+      if (x1 >= x0 && bw >= bh * 1.8 && inkSum >= minInk) {
+        const density = inkSum / (bw * bh);
+        if (density >= 0.03 && density <= 0.65) {
+          const px = Math.round(0.25 * bh);
+          const py = Math.round(0.15 * bh);
+          const bx0 = Math.max(0, x0 - px);
+          const by0 = Math.max(0, b0 - py);
+          const bx1 = Math.min(sw, x1 + 1 + px);
+          const by1 = Math.min(sh, b1 + py);
+          const score = inkSum * Math.min(1, bw / (sw * 0.4));
+          out.push({ bx0, by0, bx1, by1, score });
+        }
+      }
+    }
+    return out;
+  };
+
+  const toFullBox = (bx0: number, by0: number, bx1: number, by1: number): Box | null => {
+    const fx0 = Math.max(0, Math.floor(bx0 * invX));
+    const fy0 = Math.max(0, Math.floor(by0 * invY));
+    const fx1 = Math.min(w, Math.ceil(bx1 * invX));
+    const fy1 = Math.min(h, Math.ceil(by1 * invY));
+    const fw = fx1 - fx0;
+    const fh = fy1 - fy0;
+    if (fw < 16 || fh < 8 || fw < fh * 1.8) return null;
+    return [fx0, fy0, fw, fh];
+  };
+
+  const candidates: { box: Box; score: number }[] = [];
+  for (const b of extractBandsFromSmall(small)) {
+    const box = toFullBox(b.bx0, b.by0, b.bx1, b.by1);
+    if (box) candidates.push({ box, score: b.score });
+  }
+
+  // Fallback for skewed pages where tilted text rows bridge horizontal inter-line gaps
+  if (candidates.length < Math.min(2, maxBoxes)) {
+    const skew = estimateSkewAngle(small, sw, sh, 12);
+    if (Math.abs(skew) >= 1.0) {
+      const deskewed = rotateGray(small, sw, sh, -skew, 250);
+      const rad = (skew * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const absSin = Math.abs(sin);
+      const cx = (sw - 1) * 0.5;
+      const cy = (sh - 1) * 0.5;
+      for (const b of extractBandsFromSmall(deskewed)) {
+        const bw = b.bx1 - b.bx0;
+        const bh = b.by1 - b.by0;
+        const bcx = (b.bx0 + b.bx1) * 0.5;
+        const bcy = (b.by0 + b.by1) * 0.5;
+        // Map band center from deskewed (-skew) back to original (+skew) coordinates
+        const dx = bcx - cx;
+        const dy = bcy - cy;
+        const ocx = dx * cos - dy * sin + cx;
+        const ocy = dx * sin + dy * cos + cy;
+        // Keep a central horizontal segment tight enough to stay above 1.8 aspect ratio despite skew
+        const segW = Math.min(bw, Math.max(bh * 3.5, Math.round(bh * 5)));
+        const segH = bh + segW * absSin;
+        const ox0 = Math.max(0, ocx - segW * 0.5);
+        const oy0 = Math.max(0, ocy - segH * 0.5);
+        const ox1 = Math.min(sw, ocx + segW * 0.5);
+        const oy1 = Math.min(sh, ocy + segH * 0.5);
+        const box = toFullBox(ox0, oy0, ox1, oy1);
+        if (box) candidates.push({ box, score: b.score });
+      }
     }
   }
 
@@ -2120,14 +2399,19 @@ export function extractOrientationProbeBoxes(
   return candidates.slice(0, maxBoxes).map((c) => c.box);
 }
 
+const MIN_VERTICAL_PROBE_CONF = 0.08;
+
 /** Margin-guarded coarse orientation selector from paired greedy CTC probe scores.
  *  - For `axis === "horizontal"`, compares 0° (probesA) vs 180° (probesB) and requires a clear
  *    confidence margin (`>= 0.12`) and absolute floor (`>= 0.45`) before flipping upside down.
- *  - For `axis === "vertical"`, compares 90° CW (probesA) vs 270° CW (probesB). */
+ *  - For `axis === "vertical"`, compares 90° CW (probesA) vs 270° CW (probesB) against a minimum
+ *    confidence floor (`>= 0.08`) and optional 0° upright baseline (`probesZero`), falling back
+ *    to 0° when probes are empty, low-confidence, or fail to beat the 0° baseline. */
 export function selectCoarseOrientation(
   axis: TextAxis,
   probesA: readonly OrientationProbeScore[],
-  probesB: readonly OrientationProbeScore[]
+  probesB: readonly OrientationProbeScore[],
+  probesZero?: readonly OrientationProbeScore[]
 ): PageRotation {
   const summarize = (probes: readonly OrientationProbeScore[]) => {
     if (probes.length === 0) return { mean: 0, nonEmpty: 0 };
@@ -2153,16 +2437,36 @@ export function selectCoarseOrientation(
     return 0;
   }
 
-  // Vertical text lines: choose between 90° CW (A) and 270° CW (B)
+  // Vertical text lines: choose between 90° CW (A) and 270° CW (B), gated by confidence floor & 0° fallback
+  let candidateRot: PageRotation = 0;
+  let candidate = { mean: 0, nonEmpty: 0 };
   if (b.nonEmpty > 0 && b.mean - a.mean >= 0.08) {
-    return 270;
+    candidateRot = 270;
+    candidate = b;
+  } else if (a.nonEmpty > 0 && a.mean - b.mean >= 0.08) {
+    candidateRot = 90;
+    candidate = a;
+  } else if (b.nonEmpty > 0 && b.mean > a.mean) {
+    candidateRot = 270;
+    candidate = b;
+  } else if (a.nonEmpty > 0) {
+    candidateRot = 90;
+    candidate = a;
+  } else {
+    return 0;
   }
-  if (a.nonEmpty > 0 && a.mean - b.mean >= 0.08) {
-    return 90;
+
+  if (candidate.nonEmpty === 0 || candidate.mean < MIN_VERTICAL_PROBE_CONF) {
+    return 0;
   }
-  if (b.nonEmpty > 0 && b.mean > a.mean) {
-    return 270;
+
+  if (probesZero && probesZero.length > 0) {
+    const z = summarize(probesZero);
+    if (z.nonEmpty > 0 && candidate.mean < z.mean + 0.08) {
+      return 0;
+    }
   }
-  return 90;
+
+  return candidateRot;
 }
 

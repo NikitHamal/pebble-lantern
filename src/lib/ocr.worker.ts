@@ -15,8 +15,9 @@ import {
   dbInputSize,
   detectSheetCropBox,
   detectTextAxis,
-  downsampleRgbaToGray,
+  downsampleRgba,
   estimateRgbaSkew,
+  estimateSkewAngle,
   extractOrientationProbeBoxes,
   flatten,
   mergeBoxes,
@@ -24,6 +25,7 @@ import {
   readingOrder,
   resizeRegion,
   rotateFloat180,
+  rotateGray,
   rotateGrayOrthogonal,
   rotateRgbaBounded,
   rotateRgbaOrthogonal,
@@ -1346,35 +1348,54 @@ export function finalizeDocumentOrder(
 }
 
 /** Runs fast coarse 4-way orientation detection (0 / 90 / 180 / 270 deg) inside the worker:
- *  1. Compares horizontal vs vertical projection-profile gradient energy.
- *  2. Extracts up to 3 high-ink horizontal candidate text-line strips (after a 90° CW preview
- *     rotation when lines run vertically).
- *  3. Waits for `pendingModel` only when candidate strips exist, and runs fast greedy CTC
- *     decoding (`useLm = false`) on both opposite orientations to select the winner. */
-async function detectCoarseOrientationForWorker(
+ *  1. Downsamples to <=960px RGBA, suppresses chromatic stamps & yellow security print, and flattens.
+ *  2. Compares horizontal vs vertical projection-profile gradient energy (gridline/stamp-suppressed).
+ *  3. Pre-aligns skew on the orientation working buffer before extracting candidate text-line strips.
+ *  4. Runs at most 6 fast greedy CTC inferences (`useLm = false`) — comparing 90°/270° against 0°
+ *     probes with a minimum confidence floor and falling back to 0° when probes are empty or weak. */
+export async function detectCoarseOrientationForWorker(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
   pendingModel: Promise<LoadedModel>,
-  jobId: number
+  jobId: number,
+  suppressStamps = true
 ): Promise<PageRotation> {
-  const { axis } = detectTextAxis(rgba, width, height);
-  const { gray, width: sw, height: sh } = downsampleRgbaToGray(rgba, width, height, 960);
-  const { fl } = flatten(gray, sw, sh, false);
+  const { rgba: smallRgba, width: sw, height: sh } = downsampleRgba(rgba, width, height, 960);
+  const { axis } = detectTextAxis(smallRgba, sw, sh);
+
+  const lum = suppressChromaticStamps(smallRgba, sw, sh, { suppress: suppressStamps });
+  if (suppressStamps) whitenYellowPrint(smallRgba, lum);
+  const { fl } = flatten(lum, sw, sh, false);
+
+  const preAlign = (buf: ArrayLike<number>, bw: number, bh: number): ArrayLike<number> => {
+    const preSkew = estimateSkewAngle(buf, bw, bh, 12);
+    return Math.abs(preSkew) >= 0.5 ? rotateGray(buf, bw, bh, -preSkew, 250) : buf;
+  };
 
   let probeGray: ArrayLike<number> = fl;
   let probeW = sw;
   let probeH = sh;
+  let zeroGray: ArrayLike<number> | null = null;
+  let zeroBoxes: Box[] = [];
+
   if (axis === "vertical") {
     const rot90 = rotateGrayOrthogonal(fl, sw, sh, 90);
-    probeGray = rot90.gray;
+    probeGray = preAlign(rot90.gray, rot90.width, rot90.height);
     probeW = rot90.width;
     probeH = rot90.height;
+
+    zeroGray = preAlign(fl, sw, sh);
+    zeroBoxes = extractOrientationProbeBoxes(zeroGray, sw, sh, 2);
+  } else {
+    probeGray = preAlign(fl, sw, sh);
   }
 
-  const probeBoxes = extractOrientationProbeBoxes(probeGray, probeW, probeH, 3);
+  // Keep total greedy CTC inferences bounded to <= 6 per page
+  const maxMainBoxes = axis === "vertical" && zeroBoxes.length > 0 ? 2 : 3;
+  const probeBoxes = extractOrientationProbeBoxes(probeGray, probeW, probeH, maxMainBoxes);
   if (probeBoxes.length === 0) {
-    return axis === "vertical" ? 90 : 0;
+    return 0;
   }
 
   const model = await pendingModel;
@@ -1395,7 +1416,23 @@ async function detectCoarseOrientationForWorker(
     probesB.push({ text: resB.text, conf: resB.conf });
   }
 
-  return selectCoarseOrientation(axis, probesA, probesB);
+  const probesZero: OrientationProbeScore[] = [];
+  if (axis === "vertical" && zeroGray && zeroBoxes.length > 0) {
+    for (const [bx, by, bw, bh] of zeroBoxes) {
+      const outW = computeOutWidth(bw, bh, model.geo);
+      const stripZ = resizeRegion(zeroGray, sw, sh, bx, by, bw, bh, outW, geoH, DEFAULT_BORDER_FILL);
+      const resZ = await infer(model, stripZ, outW, false, undefined, false);
+      if (latestJobId !== jobId) return 0;
+      probesZero.push({ text: resZ.text, conf: resZ.conf });
+    }
+  }
+
+  return selectCoarseOrientation(
+    axis,
+    probesA,
+    probesB,
+    axis === "vertical" ? probesZero : undefined
+  );
 }
 
 export async function checkCached(baseUrl: string): Promise<boolean> {
@@ -1495,7 +1532,8 @@ if (typeof self !== "undefined") {
             workW,
             workH,
             pendingModel,
-            jobId
+            jobId,
+            suppressStamps
           );
           if (latestJobId !== jobId) return;
           if (detectedRot !== 0) {
