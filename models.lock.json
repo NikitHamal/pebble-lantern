@@ -1,11 +1,11 @@
 {
-  "release": "v1.0.0",
+  "release": "v1.1.0",
   "assets": [
     {
       "name": "glyph-core.int8.onnx",
-      "url": "https://github.com/NikitHamal/pebble-lantern/releases/download/v1.0.0/glyph-core.int8.onnx",
-      "bytes": 30547431,
-      "sha256": "2c33d25006d3379b96dd6bee8cadd329d2bcdd35cd3ed6869bfca3da5503d839",
+      "url": "https://raw.githubusercontent.com/NikitHamal/pebble-lantern/48cffa384055da7c567296df627d6a7995ba0c3d/models/glyph-core-v7.int8.onnx",
+      "bytes": 30547261,
+      "sha256": "9ad9d81fd0fd3ac291fcce2980324169bd82ddda4975733dcb1ed613ebbdceec",
       "graphSignature": {
         "requiredInputs": ["image", "widths"],
         "minFp32ConvOps": 1

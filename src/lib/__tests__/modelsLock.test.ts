@@ -23,7 +23,10 @@ describe("models.lock.json and setup-assets.mjs guardrails", () => {
           }
         | undefined;
       expect(entry, `Missing ${required} in models.lock.json`).toBeDefined();
-      expect(entry!.url).toMatch(/^https:\/\/github\.com\/.+\/releases\/download\/.+/);
+      // A release asset, or a file in this repository at one exact commit: neither can change later.
+      expect(entry!.url).toMatch(
+        /^https:\/\/(github\.com\/.+\/releases\/download\/.+|raw\.githubusercontent\.com\/NikitHamal\/pebble-lantern\/[0-9a-f]{40}\/models\/.+)/
+      );
       expect(Number.isInteger(entry!.bytes) && entry!.bytes > 0).toBe(true);
       expect(entry!.sha256).toMatch(/^[0-9a-f]{64}$/);
     }
