@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { detectDocType, getDemoSample, parseDocument } from "../docParsers";
+import { LOCAL_LEVEL_TYPE_LABELS, NEPAL_LOCAL_LEVELS } from "../nepalLocalLevels";
 import type { LineResult } from "../ocrClient";
 
 describe("docParsers provenance tracking", () => {
@@ -526,5 +527,192 @@ describe("parseDocument — tax_clearance exact district fallback", () => {
     expect(byKey.district.english).toBe("Kathmandu");
     expect(byKey.district.snapped).toBe(true);
     expect(byKey.district.rawOcr).toBe("काठमान्डौ");
+  });
+});
+
+describe("parseDocument — bounded Devanagari ward and municipality regex regressions", () => {
+  it("extracts Dhanpalthan and Tinpatan without mid-word truncation across citizenship, lalpurja, and tax_receipt", () => {
+    const cases = [
+      { ne: "धनपालथान", en: "Dhanpalthan Rural Municipality", districtNe: "मोरङ" },
+      { ne: "तीनपाटन", en: "Tinpatan Rural Municipality", districtNe: "सिन्धुली" },
+    ];
+
+    for (const c of cases) {
+      const fullNe = `${c.ne} गाउँपालिका`;
+
+      // Citizenship with unlabeled Palika line preceding labeled line
+      const citizenship = parseDocument(
+        makeVerticalLines([
+          "नेपाली नागरिकताको प्रमाणपत्र",
+          "ना.प्र.नं.: ०५-०१-७७-०१२३४",
+          "नाम थर: राम बहादुर थापा",
+          "जन्म स्थान:",
+          `जिल्ला: ${c.districtNe}`,
+          `गा.पा.: ${fullNe}`,
+          "वडा नं.: ४",
+          "स्थायी बासस्थान:",
+          `जिल्ला: ${c.districtNe}`,
+          `गा.पा.: ${fullNe}`,
+          "वडा नं.: ७",
+        ]),
+        "citizenship"
+      );
+      const citByKey = Object.fromEntries(citizenship.fields.map((f) => [f.key, f]));
+      expect(citByKey.birthMunicipality.nepali).toBe(fullNe);
+      expect(citByKey.birthMunicipality.english).toBe(c.en);
+      expect(citByKey.municipality.nepali).toBe(fullNe);
+      expect(citByKey.municipality.english).toBe(c.en);
+      expect(citByKey.birthWardNo.english).toBe("4");
+      expect(citByKey.wardNo.english).toBe("7");
+
+      // Lalpurja with Palika name in header before labeled municipality line
+      const lalpurja = parseDocument(
+        makeVerticalLines([
+          "नेपाल सरकार · मालपोत कार्यालय",
+          "जग्गाधनी दर्ता प्रमाण पुर्जा",
+          fullNe,
+          `जिल्ला: ${c.districtNe}`,
+          `गा.पा.: ${fullNe}`,
+          "वडा नं.: ०३",
+          "कित्ता नं.: २१५",
+          "क्षेत्रफल: ०-२-०",
+        ]),
+        "lalpurja"
+      );
+      const lpByKey = Object.fromEntries(lalpurja.fields.map((f) => [f.key, f]));
+      expect(lpByKey.municipality.nepali).toBe(fullNe);
+      expect(lpByKey.municipality.english).toBe(c.en);
+
+      // Tax receipt with unlabeled header line falling through to munInlineVal
+      const taxReceipt = parseDocument(
+        makeVerticalLines([
+          `${fullNe} · वडा नं. ३ कार्यालय`,
+          "सम्पत्ति तथा भूमिकर रसिद",
+          "रसिद नं.: ०८१-०९४२१",
+          `जिल्ला: ${c.districtNe}`,
+          "कित्ता नं.: ११२४",
+          "जम्मा रकम रु.: ४८५०",
+        ]),
+        "tax_receipt"
+      );
+      const trByKey = Object.fromEntries(taxReceipt.fields.map((f) => [f.key, f]));
+      expect(trByKey.municipality.nepali).toBe(fullNe);
+      expect(trByKey.municipality.english).toBe(c.en);
+
+      // Tax receipt with bare unlabeled Palika header line
+      const bareHeaderReceipt = parseDocument(
+        makeVerticalLines([
+          fullNe,
+          "भूमिकर रसिद",
+          "रसिद नं.: ०८१-०९४२२",
+          `जिल्ला: ${c.districtNe}`,
+          "कित्ता नं.: ११२५",
+          "जम्मा रकम रु.: २५००",
+        ]),
+        "tax_receipt"
+      );
+      const bareByKey = Object.fromEntries(bareHeaderReceipt.fields.map((f) => [f.key, f]));
+      expect(bareByKey.municipality.nepali).toBe(fullNe);
+      expect(bareByKey.municipality.english).toBe(c.en);
+    }
+  });
+
+  it("parses all 753 official Palikas without ward corruptions or municipality truncations", () => {
+    expect(NEPAL_LOCAL_LEVELS).toHaveLength(753);
+
+    const wardCorruptions: string[] = [];
+    const munTruncations: string[] = [];
+
+    for (const palika of NEPAL_LOCAL_LEVELS) {
+      const tierNe = LOCAL_LEVEL_TYPE_LABELS[palika.type].ne;
+      const fullNe = `${palika.ne} ${tierNe}`;
+
+      // Citizenship: birth + permanent address
+      const cit = parseDocument(
+        makeVerticalLines([
+          "नेपाली नागरिकताको प्रमाणपत्र",
+          "ना.प्र.नं.: ०१-०१-७७-००००१",
+          "नाम थर: परीक्षण व्यक्ति",
+          "जन्म स्थान:",
+          `जिल्ला: ${palika.district}`,
+          `न.पा.: ${fullNe}`,
+          "वडा नं.: ४",
+          "स्थायी बासस्थान:",
+          `जिल्ला: ${palika.district}`,
+          `न.पा.: ${fullNe}`,
+          "वडा नं.: ७",
+        ]),
+        "citizenship"
+      );
+      const citByKey = Object.fromEntries(cit.fields.map((f) => [f.key, f]));
+      if (citByKey.birthWardNo.english !== "4" || citByKey.wardNo.english !== "7") {
+        wardCorruptions.push(
+          `citizenship:${palika.ne}(birth=${citByKey.birthWardNo.nepali},perm=${citByKey.wardNo.nepali})`
+        );
+      }
+      if (!citByKey.birthMunicipality.nepali.includes(palika.ne) || !citByKey.municipality.nepali.includes(palika.ne)) {
+        munTruncations.push(
+          `citizenship:${palika.ne}(birth=${citByKey.birthMunicipality.nepali},perm=${citByKey.municipality.nepali})`
+        );
+      }
+
+      // Lalpurja: header + labeled municipality
+      const lp = parseDocument(
+        makeVerticalLines([
+          "नेपाल सरकार · मालपोत कार्यालय",
+          "जग्गाधनी दर्ता प्रमाण पुर्जा",
+          fullNe,
+          `जिल्ला: ${palika.district}`,
+          `न.पा.: ${fullNe}`,
+          "वडा नं.: ५",
+          "कित्ता नं.: १०१",
+        ]),
+        "lalpurja"
+      );
+      const lpByKey = Object.fromEntries(lp.fields.map((f) => [f.key, f]));
+      if (!lpByKey.municipality.nepali.includes(palika.ne)) {
+        munTruncations.push(`lalpurja:${palika.ne}(got=${lpByKey.municipality.nepali})`);
+      }
+
+      // Tax receipt: labeled line with unlabeled header preceding it (must not truncate on header)
+      const trLabeled = parseDocument(
+        makeVerticalLines([
+          `${fullNe} · वडा नं. ५ कार्यालय`,
+          "सम्पत्ति तथा भूमिकर रसिद",
+          "रसिद नं.: ०८१-०००१",
+          `जिल्ला: ${palika.district}`,
+          `न.पा.: ${fullNe}`,
+          "कित्ता नं.: १०१",
+          "जम्मा रकम रु.: १०००",
+        ]),
+        "tax_receipt"
+      );
+      const trLabeledByKey = Object.fromEntries(trLabeled.fields.map((f) => [f.key, f]));
+      if (!trLabeledByKey.municipality.nepali.includes(palika.ne)) {
+        munTruncations.push(`tax_receipt_labeled:${palika.ne}(got=${trLabeledByKey.municipality.nepali})`);
+      }
+
+      // Tax receipt: unlabeled header falling through to munInlineVal (plain Devanagari names)
+      if (/^[\u0900-\u097F\s]+$/.test(palika.ne)) {
+        const tr = parseDocument(
+          makeVerticalLines([
+            `${fullNe} · वडा नं. ५ कार्यालय`,
+            "सम्पत्ति तथा भूमिकर रसिद",
+            "रसिद नं.: ०८१-०००१",
+            `जिल्ला: ${palika.district}`,
+            "कित्ता नं.: १०१",
+            "जम्मा रकम रु.: १०००",
+          ]),
+          "tax_receipt"
+        );
+        const trByKey = Object.fromEntries(tr.fields.map((f) => [f.key, f]));
+        if (!trByKey.municipality.nepali.includes(palika.ne)) {
+          munTruncations.push(`tax_receipt_inline:${palika.ne}(got=${trByKey.municipality.nepali})`);
+        }
+      }
+    }
+
+    expect(wardCorruptions).toEqual([]);
+    expect(munTruncations).toEqual([]);
   });
 });

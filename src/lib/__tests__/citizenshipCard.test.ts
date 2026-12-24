@@ -137,6 +137,79 @@ describe("printed citizenship card with separate label and value boxes", () => {
     expect(f("district").english).toBe("Kavrepalanchok");
     expect(parse(card())("issuingOffice").sourceBox).toBeUndefined();
   });
+
+  it("never lets Palika names containing डा corrupt birthWardNo", () => {
+    const cases = [
+      { district: "मकवानपुर", mun: "उ.म.न.पा. : हेटौंडा", expectedEn: "Hetauda Sub-Metropolitan City" },
+      { district: "नवलपरासी पूर्व", mun: "न.पा. : गैँडाकोट", expectedEn: "Gaindakot Municipality" },
+      { district: "सप्तरी", mun: "न.पा. : डाक्नेश्वरी", expectedEn: "Dakneshwori Municipality" },
+    ];
+
+    for (const c of cases) {
+      const lines = card().map((l) => {
+        if (l.text === "जिल्ला : काभ्रेपलाञ्चोक" && l.box[1] === 284) return { ...l, text: `जिल्ला : ${c.district}` };
+        if (l.text === "गा.वि.स. : खोपासी") return { ...l, text: c.mun };
+        return l;
+      });
+      const f = parse(lines);
+      expect(f("birthMunicipality").english).toBe(c.expectedEn);
+      expect(f("birthWardNo").english).toBe("4");
+      expect(f("wardNo").english).toBe("7");
+    }
+  });
+
+  it("never truncates Dhanpalthan or Tinpatan mid-word on citizenship cards", () => {
+    const cases = [
+      { district: "मोरङ", palika: "धनपालथान", expectedEn: "Dhanpalthan Rural Municipality" },
+      { district: "सिन्धुली", palika: "तीनपाटन", expectedEn: "Tinpatan Rural Municipality" },
+    ];
+
+    for (const c of cases) {
+      const lines = card().map((l) => {
+        if (l.text === "जिल्ला : काभ्रेपलाञ्चोक") return { ...l, text: `जिल्ला : ${c.district}` };
+        if (l.text === "गा.वि.स. : खोपासी") return { ...l, text: `गा.पा. : ${c.palika}` };
+        if (l.text === "न.पा. : पनौती") return { ...l, text: `गा.पा. : ${c.palika}` };
+        return l;
+      });
+      const f = parse(lines);
+      expect(f("birthMunicipality").english).toBe(c.expectedEn);
+      expect(f("municipality").english).toBe(c.expectedEn);
+      expect(f("birthWardNo").english).toBe("4");
+      expect(f("wardNo").english).toBe("7");
+    }
+  });
+
+  it("preserves truncated ward labels, digit-adjacent ward labels, dotless abbreviations, and slash-separated labels", () => {
+    const truncatedWard = parse(
+      card().map((l) => (l.text === "वडा नं. : ४" ? { ...l, text: "डा नं. : ४" } : l))
+    );
+    expect(truncatedWard("birthWardNo").english).toBe("4");
+
+    const digitAdjacentWard = parse(
+      card().map((l) => {
+        if (l.text === "वडा नं. : ४") return { ...l, text: "वडा४" };
+        if (l.text === "वडा नं. : ७") return { ...l, text: "वडा७" };
+        return l;
+      })
+    );
+    expect(digitAdjacentWard("birthWardNo").english).toBe("4");
+    expect(digitAdjacentWard("wardNo").english).toBe("7");
+
+    const dotlessAbbr = parse(
+      card().map((l) => (l.text === "न.पा. : पनौती" ? { ...l, text: "न पा : पनौती" } : l))
+    );
+    expect(dotlessAbbr("municipality").english).toBe("Panauti Municipality");
+
+    const slashLabel = parse(
+      card().map((l) => (l.text === "न.पा. : पनौती" ? { ...l, text: "स्थायी/न.पा. : पनौती" } : l))
+    );
+    expect(slashLabel("municipality").english).toBe("Panauti Municipality");
+
+    const vdcSlashLabel = parse(
+      card().map((l) => (l.text === "न.पा. : पनौती" ? { ...l, text: "गा.वि.स./न.पा. : पनौती" } : l))
+    );
+    expect(vdcSlashLabel("municipality").nepali).toContain("पनौती");
+  });
 });
 
 describe("cards whose printed labels were partly lost", () => {

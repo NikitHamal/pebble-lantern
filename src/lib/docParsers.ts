@@ -149,6 +149,22 @@ const OTHER_FIELD_LABEL_RE =
 const LOCAL_LEVEL_SUFFIX_RE =
   /^(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|(?:उ\.?\s*)?(?:म\.?\s*)?न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)$/;
 
+// Bounded Nepali municipality abbreviation and ward label matchers: require non-Devanagari boundaries
+// so abbreviations like न.पा. never match inside Palika names (धनपालथान, तीनपाटन) and डा never
+// matches inside Palikas like हेटौंडा, गैँडाकोट, or डाक्नेश्वरी. The trailing lookahead excludes
+// Devanagari digits (\u0966-\u096F) so digit-adjacent labels like वडा४ still match.
+const MUN_FULL_TIER_NE_SRC = "उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका";
+const MUN_ABBR_NE_SRC = String.raw`(?<![\u0900-\u097F])(?:उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)(?![\u0900-\u0963])`;
+const MUN_LABEL_NE_RE = new RegExp(`(?:${MUN_FULL_TIER_NE_SRC}|${MUN_ABBR_NE_SRC})\\s*[:：\\-]?`);
+const TAX_RECEIPT_MUN_TABLE_RE = new RegExp(
+  `(?:(?:^|\\s)(?:${MUN_FULL_TIER_NE_SRC})\\s*[:：\\-]?|${MUN_ABBR_NE_SRC}\\s*[:：\\-]?)`
+);
+const TAX_RECEIPT_MUN_LINE_RE = new RegExp(
+  `(?:(?:^|\\s)(?:${MUN_FULL_TIER_NE_SRC})\\s*[:：\\-]|${MUN_ABBR_NE_SRC}\\s*[:：\\-]?)`
+);
+const BIRTH_WARD_LABEL_NE_RE = /(?<![\u0900-\u097F])[बव]?डा(?![\u0900-\u0963])\s*(?:नं?)?\.?\s*[:：\-]?/;
+const WARD_LABEL_NE_RE = /(?<![\u0900-\u097F])[बव]डा(?![\u0900-\u0963])\s*(?:नं?)?\.?\s*[:：\-]?/;
+
 function mergeLineResults(lines: LineResult[], joinedValue: string): LineResult {
   if (lines.length === 1) return lines[0];
   const x0 = Math.min(...lines.map((l) => l.box[0]));
@@ -583,7 +599,7 @@ function findTableSummaryTotal(tables: TableResult[], labelRegex: RegExp): strin
 const joinAmount = (value: string) => value.replace(/([०-९0-9])\s+(?=[०-९0-9]{2},)/g, "$1");
 
 /** Column headers and other labels that a label search can pick up as the value next to it. */
-const HEADER_WORDS_RE = /किसि?म|वर्ग|कित्ता|शीट|सिट|जग्गाको|हकहिस्सा|नागरि?कता|विवरण|कैफियत|मूल्य|सम्पत्ति|भू?मी?िकर/;
+const HEADER_WORDS_RE = /किसि?म|(?<![\u0900-\u097F])वर्ग|कित्ता|शीट|सिट|जग्गाको|हकहिस्सा|नागरि?कता|विवरण|कैफियत|मूल्य|सम्पत्ति|भू?मी?िकर/;
 const notHeader = (value: string) => (HEADER_WORDS_RE.test(value) || value.length > 60 ? "" : value.replace(/^[\s/.:\-]+/, ""));
 const plotNumber = (value: string) =>
   /[०-९0-9]/.test(value) && !/[\u0900-\u0963]{4,}/.test(value) ? value : "";
@@ -733,8 +749,6 @@ export function parseDocument(
     const backBirthLines = backBirthIdx >= 0 ? backLines.slice(backBirthIdx, backPermIdx > backBirthIdx ? backPermIdx : backBirthIdx + 4) : [];
     const backPermLines = backPermIdx >= 0 ? backLines.slice(backPermIdx, backPermIdx + 4) : [];
 
-    const MUN_LABEL_NE_RE =
-      /(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/;
     const MUN_LABEL_EN_RE =
       /(?:Sub-?Metropolitan(?:\s*City)?|Metropolitan(?:\s*City)?|Rural\s*Municipality|Municipality|V\.?D\.?C\.?)\s*[:：\-]?/i;
 
@@ -753,7 +767,7 @@ export function parseDocument(
     const rawBirthMun = birthMunMatch.value;
     const birthWardMatch = firstValue(
       cardWard,
-      matchVal(birthLines, /[बव]?डा\s*(?:नं?)?\.?\s*[:：\-]?/),
+      matchVal(birthLines, BIRTH_WARD_LABEL_NE_RE, undefined, hasDigit),
       matchVal(backBirthLines, /W{1,2}a[rn]d\s*No\.?\s*[:：\-]?/i)
     );
     const rawBirthWard = birthWardMatch.value;
@@ -771,12 +785,12 @@ export function parseDocument(
       matchVal(frontLines, MUN_LABEL_NE_RE, /[बव]डा.*$/)
     );
     const rawMun = munMatch.value;
-    const permWard = matchVal(permLines, /[बव]डा\s*(?:नं?)?\.?\s*[:：\-]?/);
+    const permWard = matchVal(permLines, WARD_LABEL_NE_RE, undefined, hasDigit);
     const wardMatch = firstValue(
       cardWard,
       permWard,
       matchVal(backPermLines, /W{1,2}a[rn]d\s*No\.?\s*[:：\-]?/i),
-      permWard.value ? EMPTY_MATCH : matchVal(frontLines, /[बव]डा\s*(?:नं?)?\.?\s*[:：\-]?/)
+      permWard.value ? EMPTY_MATCH : matchVal(frontLines, WARD_LABEL_NE_RE, undefined, hasDigit)
     );
     const rawWard = wardMatch.value;
 
@@ -955,10 +969,9 @@ export function parseDocument(
       matchVal(sorted, /जिल्ला\s*[:：\-]?/),
       sorted
     ), notHeader);
-    const munRe = /(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/;
     const munMatch = layoutOrLabel(paper.municipality, tableOrLine(
-      matchTableField(tables, munRe),
-      matchVal(sorted, munRe),
+      matchTableField(tables, MUN_LABEL_NE_RE),
+      matchVal(sorted, MUN_LABEL_NE_RE),
       sorted
     ), notHeader);
     const wardTableVals = matchTableFieldAll(tables, /[बव]डा\s*नं?\.?\s*[:：\-]?/, {
@@ -1079,15 +1092,9 @@ export function parseDocument(
     const munInlineLine = sorted.find((l) => munInlineRe.test(l.text)) ?? null;
     const munInlineVal = munInlineLine?.text.match(munInlineRe)?.[1] ?? "";
     const munMatch = layoutOrLabel(paper.municipality, tableOrLine(
-      matchTableField(
-        tables,
-        /(?:(?:^|\s)(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका)\s*[:：\-]?|(?:उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?)/
-      ),
+      matchTableField(tables, TAX_RECEIPT_MUN_TABLE_RE),
       firstMatch(
-        matchVal(
-          sorted,
-          /(?:(?:^|\s)(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका)\s*[:：\-]|(?:उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?)/
-        ),
+        matchVal(sorted, TAX_RECEIPT_MUN_LINE_RE),
         munInlineVal ? { value: munInlineVal, line: munInlineLine } : EMPTY_MATCH
       ),
       sorted

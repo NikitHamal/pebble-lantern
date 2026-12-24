@@ -160,7 +160,7 @@ export function readTaxReceipt(lines: readonly LineResult[]): TaxReceipt {
 
   const centre = lines.find((l) => /केन्द्र\s*[:：]/.test(l.text));
   const centreText = centre?.text.replace(/^.*केन्द्र\s*[:：]\s*/, "") ?? "";
-  const named = new RegExp(`([\\u0900-\\u0963]+\\s+${LEVEL})`);
+  const named = new RegExp(`([\\u0900-\\u0963][\\u0900-\\u0963\\u200c\\u200d\\-\\s]{0,45}?\\s+${LEVEL})`);
   let municipality: Reading = centre && named.test(centreText) ? { value: centreText.match(named)![1], line: centre } : NONE;
   if (!municipality.value) municipality = pick(lines, /न\.?\s*प\s*\/\s*गा\.?\s*प\S*\s*[:：]\s*(.+)/);
   if (!municipality.value) municipality = pick(lines, named);
