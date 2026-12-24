@@ -73,6 +73,9 @@ function alignColumn(column: LineResult[]): Map<LineResult, string> {
 }
 
 function repairValueLabel(text: string): string {
+  // The crop can start inside this short label: "ङ्ग : पुरुष".
+  const cutSex = text.match(/^[\s.:'’|]*(?:ि|न)?[ङड]्ग\s*[:：;.\-]*\s*(?=[पम])/);
+  if (cutSex) return `लिङ्ग: ${text.slice(cutSex[0].length)}`;
   if (VALUE_LABELS.some((label) => letters(text).join("").startsWith(letters(label).join("")))) return text;
   // Compare the opening words, up to the first digit, with each label.
   const words = [...text.matchAll(/[\u0900-\u0963]+[.,:;\s]*/g)];
