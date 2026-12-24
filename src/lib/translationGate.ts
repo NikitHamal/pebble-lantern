@@ -364,18 +364,26 @@ export function createTranslationController(options: TranslationControllerOption
   return { sync, dispose };
 }
 
-/** Returns true only when the active output tab renders detected tables. */
-export function needsTableTranslationOutput(tab: OutputTab): boolean {
-  return tab !== "text";
+/** Returns true only when the active output tab/mode renders translated tables. */
+export function needsTableTranslationOutput(
+  tab: OutputTab,
+  textViewMode: TextViewMode = "translated"
+): boolean {
+  return tab !== "text" || textViewMode === "translated";
 }
 
 /** Returns true when table translation should execute for the current UI/scan state. */
 export function shouldRunTableTranslation(params: {
   tab: OutputTab;
+  textViewMode?: TextViewMode;
   isScanning: boolean;
   tableCount: number;
 }): boolean {
-  return !params.isScanning && needsTableTranslationOutput(params.tab) && params.tableCount > 0;
+  return (
+    !params.isScanning &&
+    needsTableTranslationOutput(params.tab, params.textViewMode) &&
+    params.tableCount > 0
+  );
 }
 
 /** Returns a stable cell coordinate key `"row:col"`. */
@@ -564,6 +572,7 @@ export interface TableTranslationSyncState {
   tablesKey: string;
   cachedFingerprint?: string | null;
   tab: OutputTab;
+  textViewMode?: TextViewMode;
   isScanning: boolean;
   district?: string;
   entities: readonly ProtectedEntity[];
@@ -661,7 +670,7 @@ export function createTableTranslationController(
       return;
     }
 
-    if (!needsTableTranslationOutput(state.tab)) {
+    if (!needsTableTranslationOutput(state.tab, state.textViewMode)) {
       cancelPending();
       prevWasActive = false;
       return;
