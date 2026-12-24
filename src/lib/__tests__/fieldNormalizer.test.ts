@@ -343,4 +343,62 @@ describe("Cascading dependent field recalculation on district changes", () => {
     expect(depPatches.office?.english).toBe("Inland Revenue Office, Godawari Municipality");
     expect(depPatches.office?.nepali).toBeUndefined();
   });
+
+  it("preserves and converts all parcels on multi-parcel Terai, Hill, and comma-formatted metric edits", () => {
+    // 2-parcel Jhapa Terai (both semicolon- and comma-delimited)
+    const jhapaSemi = normalizeFieldValue("area", "०-१०-५; ०-५-०", { district: "Jhapa" }).patch;
+    expect(jhapaSemi.english).toBe(
+      "0-10-5 (3470.95 sq. m (37361.0 sq. ft)); 0-5-0 (1693.15 sq. m (18224.9 sq. ft))"
+    );
+    expect(jhapaSemi.badge).toBe("Area Converted");
+
+    const jhapaComma = normalizeFieldValue("area", "०-१०-५, ०-५-०", { district: "Jhapa" }).patch;
+    expect(jhapaComma.english).toBe(
+      "0-10-5 (3470.95 sq. m (37361.0 sq. ft)); 0-5-0 (1693.15 sq. m (18224.9 sq. ft))"
+    );
+    expect(jhapaComma.badge).toBe("Area Converted");
+
+    // 2-parcel Kathmandu Hill
+    const ktmHill = normalizeFieldValue("area", "0-4-2-0, 0-2-1-0", { district: "Kathmandu" }).patch;
+    expect(ktmHill.english).toBe(
+      "0-4-2-0 (143.10 sq. m (1540.3 sq. ft)); 0-2-1-0 (71.55 sq. m (770.2 sq. ft))"
+    );
+    expect(ktmHill.badge).toBe("Area Converted");
+
+    // District change via getDependentFieldPatches recalculates both parcels with Terai math
+    const sample = getDemoSample("lalpurja");
+    let fields = applyFieldNormalization(sample.fields, "district", "काठमाडौं");
+    fields = applyFieldNormalization(fields, "area", "०-१०-५; ०-५-०");
+    const depToJhapa = getDependentFieldPatches(fields, "district", {
+      nepali: "झापा",
+      english: "Jhapa",
+    });
+    expect(depToJhapa.area?.english).toBe(
+      "0-10-5 (3470.95 sq. m (37361.0 sq. ft)); 0-5-0 (1693.15 sq. m (18224.9 sq. ft))"
+    );
+    expect(depToJhapa.area?.badge).toBe("Area Converted");
+
+    // Comma-delimited multi-parcel field also recalculates cleanly on district change
+    const commaFields = applyFieldNormalization(fields, "area", "०-१०-५, ०-५-०");
+    const depCommaToJhapa = getDependentFieldPatches(commaFields, "district", {
+      nepali: "झापा",
+      english: "Jhapa",
+    });
+    expect(depCommaToJhapa.area?.english).toBe(
+      "0-10-5 (3470.95 sq. m (37361.0 sq. ft)); 0-5-0 (1693.15 sq. m (18224.9 sq. ft))"
+    );
+
+    // Multi-parcel metric with thousands commas survives district edits without digit loss
+    const metricFields = applyFieldNormalization(fields, "area", "१,२५०.५० वर्ग मिटर; ५०० वर्ग मिटर");
+    expect(metricFields.find((f) => f.key === "area")?.english).toBe(
+      "1250.50 sq. m (13460.3 sq. ft); 500.00 sq. m (5381.9 sq. ft)"
+    );
+    const depMetric = getDependentFieldPatches(metricFields, "district", {
+      nepali: "झापा",
+      english: "Jhapa",
+    });
+    expect(depMetric.area?.english).toBe(
+      "1250.50 sq. m (13460.3 sq. ft); 500.00 sq. m (5381.9 sq. ft)"
+    );
+  });
 });

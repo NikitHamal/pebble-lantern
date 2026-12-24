@@ -7,7 +7,7 @@ import type { ExtractedField } from "./docParsers";
 import {
   bsToAd,
   formatBsDateWithAd,
-  formatNepalAreaEnglish,
+  formatNepalAreasEnglish,
   formatNprAmount,
   isLikelyBsDate,
   neDigitsToAscii,
@@ -206,7 +206,7 @@ export function normalizeFieldValue(
   }
 
   if (fieldKey === "area") {
-    const formatted = formatNepalAreaEnglish(val, context?.district ? { district: context.district } : undefined);
+    const formatted = formatNepalAreasEnglish(val, context?.district ? { district: context.district } : undefined);
     patch.english = formatted || toCleanEnglish(val);
     patch.badge = formatted ? "Area Converted" : undefined;
     return { patch };

@@ -8,6 +8,7 @@ import {
   convertNepalArea,
   formatBsDateWithAd,
   formatNepalAreaEnglish,
+  formatNepalAreasEnglish,
   formatNprAmount,
   isLikelyBsDate,
   nprToWords,
@@ -16,6 +17,7 @@ import {
   snapDistrict,
   snapMunicipality,
   snapPersonName,
+  splitNepalAreaParcels,
   transliterateDeva,
 } from "../nepaliGazetteer";
 
@@ -421,6 +423,16 @@ describe("convertNepalArea", () => {
     expect(convertNepalArea("०-४-२-० रोपनी")).toBe("143.10 sq. m (1540.3 sq. ft)");
     expect(convertNepalArea("बिघा १-२-५")).toBe("7534.54 sq. m (81101.0 sq. ft)");
   });
+
+  it("handles international 3-digit and South Asian 2-digit thousands commas in metric and unit-labeled areas", () => {
+    expect(convertNepalArea("१,२५०.५० वर्ग मिटर")).toBe("1250.50 sq. m (13460.3 sq. ft)");
+    expect(convertNepalArea("1,250 sq.m")).toBe("1250.00 sq. m (13454.9 sq. ft)");
+    expect(convertNepalArea("1,25,000.50 m2")).toBe("125000.50 sq. m (1345492.9 sq. ft)");
+    expect(convertNepalArea("1,250 ropani")).toBe("635900.00 sq. m (6844764.0 sq. ft)");
+    expect(convertNepalArea("ropani 1,250")).toBe("635900.00 sq. m (6844764.0 sq. ft)");
+    expect(convertNepalArea("१,००,००० वर्ग मिटर")).toBe("100000.00 sq. m (1076390.0 sq. ft)");
+    expect(convertNepalArea("1,250 bigha")).toBe("8465787.50 sq. m (91124890.1 sq. ft)");
+  });
 });
 
 describe("formatNepalAreaEnglish", () => {
@@ -443,6 +455,51 @@ describe("formatNepalAreaEnglish", () => {
     const abbr = formatNepalAreaEnglish("250.5 व.मि.");
     expect(abbr).toBe("250.50 sq. m (2696.4 sq. ft)");
     expect(abbr.match(/sq\. m/g)).toHaveLength(1);
+
+    expect(formatNepalAreaEnglish("१,२५०.५० वर्ग मिटर")).toBe("1250.50 sq. m (13460.3 sq. ft)");
+  });
+});
+
+describe("splitNepalAreaParcels and formatNepalAreasEnglish", () => {
+  it("splits on semicolons, newlines, and parcel-level commas without breaking thousands commas or descending unit lists", () => {
+    expect(splitNepalAreaParcels("०-१०-५; ०-५-०")).toEqual(["०-१०-५", "०-५-०"]);
+    expect(splitNepalAreaParcels("०-१०-५, ०-५-०")).toEqual(["०-१०-५", "०-५-०"]);
+    expect(splitNepalAreaParcels("0-4-2-0\n0-2-1-0")).toEqual(["0-4-2-0", "0-2-1-0"]);
+    expect(splitNepalAreaParcels("१,२५०.५० वर्ग मिटर")).toEqual(["१,२५०.५० वर्ग मिटर"]);
+    expect(splitNepalAreaParcels("१,२५०.५० वर्ग मिटर; ५०० वर्ग मिटर")).toEqual([
+      "१,२५०.५० वर्ग मिटर",
+      "५०० वर्ग मिटर",
+    ]);
+    expect(splitNepalAreaParcels("१,२५०.५० वर्ग मिटर, ५०० वर्ग मिटर")).toEqual([
+      "१,२५०.५० वर्ग मिटर",
+      "५०० वर्ग मिटर",
+    ]);
+    // Single parcel with comma-separated descending units stays intact
+    expect(splitNepalAreaParcels("2 Ropani, 4 Aana")).toEqual(["2 Ropani, 4 Aana"]);
+    expect(splitNepalAreaParcels("1 Bigha, 2 Kattha, 5 Dhur")).toEqual(["1 Bigha, 2 Kattha, 5 Dhur"]);
+    // Repeated unit indicates multiple parcels
+    expect(splitNepalAreaParcels("2 Ropani 4 Aana, 1 Ropani 2 Aana")).toEqual([
+      "2 Ropani 4 Aana",
+      "1 Ropani 2 Aana",
+    ]);
+  });
+
+  it("formats multi-parcel Terai, Hill, and comma-formatted metric strings joined with '; '", () => {
+    expect(formatNepalAreasEnglish("०-१०-५; ०-५-०", { district: "Jhapa" })).toBe(
+      "0-10-5 (3470.95 sq. m (37361.0 sq. ft)); 0-5-0 (1693.15 sq. m (18224.9 sq. ft))"
+    );
+    expect(formatNepalAreasEnglish("०-१०-५, ०-५-०", { district: "Jhapa" })).toBe(
+      "0-10-5 (3470.95 sq. m (37361.0 sq. ft)); 0-5-0 (1693.15 sq. m (18224.9 sq. ft))"
+    );
+    expect(formatNepalAreasEnglish("0-4-2-0, 0-2-1-0", { district: "Kathmandu" })).toBe(
+      "0-4-2-0 (143.10 sq. m (1540.3 sq. ft)); 0-2-1-0 (71.55 sq. m (770.2 sq. ft))"
+    );
+    expect(formatNepalAreasEnglish("१,२५०.५० वर्ग मिटर; ५०० वर्ग मिटर")).toBe(
+      "1250.50 sq. m (13460.3 sq. ft); 500.00 sq. m (5381.9 sq. ft)"
+    );
+    expect(formatNepalAreasEnglish("2 Ropani, 4 Aana")).toBe(
+      "2 Ropani, 4 Aana (1144.64 sq. m (12320.8 sq. ft))"
+    );
   });
 });
 
