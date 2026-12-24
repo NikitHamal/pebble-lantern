@@ -609,6 +609,10 @@ function stripDevaNukta(s: string): string {
     .replace(/\u093C/g, "");
 }
 
+/** These follow a consonant's own "a" and do not replace it: मंगल is "Mangal". */
+const NASAL_OR_BREATH = /[ंँः]/;
+const LABIALS = /[पफबभम]/;
+
 /** Phonetic Devanagari -> Romanized English transliterator for unseen names/places. */
 export function transliterateDeva(input: string, options?: { titleCase?: boolean }): string {
   const cons: Record<string, string> = {
@@ -682,7 +686,7 @@ export function transliterateDeva(input: string, options?: { titleCase?: boolean
           const afterConjunct = chars[i + 3];
           if (afterConjunct === "्") {
             i += 3;
-          } else if (afterConjunct && matra[afterConjunct]) {
+          } else if (afterConjunct && matra[afterConjunct] && !NASAL_OR_BREATH.test(afterConjunct)) {
             out += matra[afterConjunct];
             i += 3;
           } else if (i + 2 < chars.length - 1) {
@@ -698,12 +702,14 @@ export function transliterateDeva(input: string, options?: { titleCase?: boolean
           out += cons[c];
           if (next === "्") {
             i++;
-          } else if (next && matra[next]) {
+          } else if (next && matra[next] && !NASAL_OR_BREATH.test(next)) {
             out += matra[next];
             i++;
           } else if (i < chars.length - 1) {
             out += "a";
           }
+        } else if (c === "ं" && next && LABIALS.test(next)) {
+          out += "m";
         } else if (indep[c]) {
           out += indep[c];
         } else if (matra[c]) {
@@ -1019,6 +1025,17 @@ export function snapMunicipality(raw: string, districtHint?: string): SnapResult
     if (exactVdcEn && exactVdcEn.length > 0) {
       const chosen = pickBestVdc(exactVdcEn);
       return formatVdc(chosen, base.toLowerCase() !== chosen.en.toLowerCase());
+    }
+  }
+
+  // Without a district, a former V.D.C. read letter for letter is kept rather than turned into the nearest name.
+  if (isVdc && !districtEn) {
+    const key = formerVdcKey(base);
+    const spellings = new Set(
+      Object.keys(rawVdcs).flatMap((d) => formerVdcsOf(d).filter((v) => v.key === key).map((v) => v.en))
+    );
+    if (spellings.size === 1) {
+      return { original: raw, nepali: base + fallbackSuffixNe, english: [...spellings][0] + fallbackSuffixEn, snapped: false };
     }
   }
 
@@ -1686,6 +1703,8 @@ const ROPANI_UNIT_PATTERN = "रोपनी|आना|पैसा|दाम|(?
 const BIGHA_SYSTEM_RE = new RegExp(BIGHA_UNIT_PATTERN, "i");
 const ROPANI_SYSTEM_RE = new RegExp(ROPANI_UNIT_PATTERN, "i");
 
+const PRINTED_SQM_RE = /^\s*(\d+(?:-\d+){2,3})\s+([\d,]+\.\d+)\s*$/;
+
 function formatSqmOutput(sqm: number): string {
   const sqft = sqm * 10.7639;
   return `${sqm.toFixed(2)} sq. m (${sqft.toFixed(1)} sq. ft)`;
@@ -1758,6 +1777,10 @@ export function convertNepalArea(areaStr: string, context?: NepalAreaContext): s
     if (!Number.isFinite(sqm) || sqm < 0) return "";
     return formatSqmOutput(sqm);
   }
+
+  // Land papers print the square metres after the tuple. That is exact in either system of units.
+  const printed = s.match(PRINTED_SQM_RE);
+  if (printed) return formatSqmOutput(Number(printed[2].replace(/,/g, "")));
 
   const hasBighaKeyword = BIGHA_SYSTEM_RE.test(areaStr);
   const hasRopaniKeyword = ROPANI_SYSTEM_RE.test(areaStr);
@@ -1832,6 +1855,7 @@ export function formatNepalAreaEnglish(areaStr: string, context?: NepalAreaConte
   }
 
   const label = neDigitsToAscii(trimmed)
+    .replace(PRINTED_SQM_RE, "$1")
     .replace(/वर्ग\s*मि(?:टर|\.)?/g, "sq. m")
     .replace(/व\.?\s*मि\.?/g, "sq. m")
     .replace(/रोपनी/g, "Ropani")
