@@ -103,14 +103,21 @@ export interface SuppressChromaticStampsOptions {
   chromaThresh?: number;
   /** Minimum dominant channel intensity so dark ink under a stamp stays dark (default 75). */
   minVal?: number;
+  /** Minimum grayscale luminance for thin chromatic strokes to be treated as light/pastel stamp ink (default 105).
+   *  Darker chromatic pixels (`lum < minLum`, such as blue ballpoint or crimson/vermilion headers) are preserved
+   *  unless they belong to a spatially broad stamp blob. */
+  minLum?: number;
+  /** Minimum local 7x7 chromatic density to classify dark chromatic pixels as a broad stamp core (default 0.95, width >= 7px). */
+  broadDensity?: number;
   /** Maximum fraction of chromatic pixels allowed before falling back to standard luminance (default 0.12). */
   maxFrac?: number;
 }
 
 /** Converts RGBA to grayscale while softly lifting red, pink, blue, and violet rubber stamp ink
  *  toward estimated paper white (90th percentile of non-stamp luminance via a 256-bin histogram).
- *  Preserves black ink under stamps, pure grayscale inputs, and pages whose chromatic coverage
- *  exceeds `maxFrac` (such as all-blue handwritten pages or dense pink security backgrounds). */
+ *  Preserves black ink under stamps, pure grayscale inputs, thin dark chromatic ink strokes
+ *  (such as blue ballpoint handwriting and crimson/vermilion headers), and pages whose suppressed
+ *  stamp coverage exceeds `maxFrac` (such as dense pink security backgrounds). */
 export function suppressChromaticStamps(
   rgba: Uint8ClampedArray,
   w: number,
@@ -133,11 +140,15 @@ export function suppressChromaticStamps(
 
   const chromaThresh = opts.chromaThresh ?? 28;
   const minVal = opts.minVal ?? 75;
+  const minLum = opts.minLum ?? 105;
+  const broadDensity = opts.broadDensity ?? 0.95;
   const maxFrac = opts.maxFrac ?? 0.12;
   const domThresh = 0.6 * chromaThresh;
 
   const hist = new Uint32Array(256);
-  let stampCount = 0;
+  const cand = new Uint8Array(n);
+  let candCount = 0;
+  let darkCandCount = 0;
   let nonStampCount = 0;
 
   for (let i = 0, p = 0; i < n; i++, p += 4) {
@@ -154,11 +165,52 @@ export function suppressChromaticStamps(
     if (
       chroma > chromaThresh &&
       mx > minVal &&
-      (r - (g >= b ? g : b) > domThresh || b - g > domThresh)
+      ((r - (g >= b ? g : b) > domThresh && r - g > 0.35 * chroma) || b - g > domThresh)
     ) {
-      stampCount++;
+      cand[i] = 1;
+      candCount++;
+      if (lum < minLum) darkCandCount++;
     } else {
       hist[lum]++;
+      nonStampCount++;
+    }
+  }
+
+  if (candCount === 0) {
+    return gray;
+  }
+
+  // Separate broad dark rubber stamp blobs from thin dark chromatic strokes (blue pen, crimson/vermilion headers).
+  // Light/pastel chromatic pixels (lum >= minLum) are always suppressed; dark chromatic pixels (lum < minLum)
+  // are suppressed only if they lie within 3px of a solid 7x7 chromatic core (stroke width >= 7px).
+  let broadMask: Float32Array | null = null;
+  if (darkCandCount > 0) {
+    const integral = new Float64Array((w + 1) * (h + 1));
+    const density = new Float32Array(n);
+    boxMean(cand, w, h, 3, integral, density);
+
+    const core = new Uint8Array(n);
+    let coreCount = 0;
+    for (let i = 0; i < n; i++) {
+      if (cand[i] && density[i] >= broadDensity) {
+        core[i] = 1;
+        coreCount++;
+      }
+    }
+    if (coreCount > 0) {
+      boxMean(core, w, h, 3, integral, density);
+      broadMask = density;
+    }
+  }
+
+  let stampCount = 0;
+  for (let i = 0; i < n; i++) {
+    if (!cand[i]) continue;
+    if (gray[i] >= minLum || (broadMask !== null && broadMask[i] > 0)) {
+      stampCount++;
+    } else {
+      cand[i] = 0;
+      hist[gray[i]]++;
       nonStampCount++;
     }
   }
@@ -184,6 +236,7 @@ export function suppressChromaticStamps(
 
   // Softly blend chromatic stamp pixels toward paper white using a linear chroma ramp
   for (let i = 0, p = 0; i < n; i++, p += 4) {
+    if (!cand[i]) continue;
     const r = rgba[p];
     const g = rgba[p + 1];
     const b = rgba[p + 2];
@@ -192,20 +245,14 @@ export function suppressChromaticStamps(
     const mn = r <= g ? (r <= b ? r : b) : g <= b ? g : b;
     const chroma = mx - mn;
 
-    if (
-      chroma > chromaThresh &&
-      mx > minVal &&
-      (r - (g >= b ? g : b) > domThresh || b - g > domThresh)
-    ) {
-      const lum = gray[i];
-      const rawW = (chroma - chromaThresh) / 40;
-      const weight = rawW < 0 ? 0 : rawW > 1 ? 1 : rawW;
-      const base = mx > lum ? mx : lum;
-      const liftDiff = paper > base ? paper - base : 0;
-      const lifted = base + 0.5 * liftDiff * weight;
-      const out = lum * (1 - weight) + lifted * weight;
-      gray[i] = out >= 255 ? 255 : out <= 0 ? 0 : (out + 0.5) | 0;
-    }
+    const lum = gray[i];
+    const rawW = (chroma - chromaThresh) / 40;
+    const weight = rawW < 0 ? 0 : rawW > 1 ? 1 : rawW;
+    const base = mx > lum ? mx : lum;
+    const liftDiff = paper > base ? paper - base : 0;
+    const lifted = base + 0.5 * liftDiff * weight;
+    const out = lum * (1 - weight) + lifted * weight;
+    gray[i] = out >= 255 ? 255 : out <= 0 ? 0 : (out + 0.5) | 0;
   }
 
   return gray;
@@ -232,8 +279,10 @@ export function whitenYellowPrint(rgba: Uint8ClampedArray, gray: Uint8Array): Ui
     const r = rgba[p];
     const g = rgba[p + 1];
     const b = rgba[p + 2];
-    if (Math.min(r, g) <= b) continue;
-    const hi = Math.max(r, g);
+    const lo = r < g ? r : g;
+    if (lo <= b) continue;
+    const hi = r > g ? r : g;
+    if (lo - b <= 0.5 * (hi - b) || lo <= 130) continue;
     // Strong yellow is print and nothing else. Paler yellow may be a faint stroke with the print's
     // colour bled into it, so it keeps its own brightness.
     gray[i] = hi > 205 && hi - b > 130 ? 255 : Math.max(gray[i], hi);
