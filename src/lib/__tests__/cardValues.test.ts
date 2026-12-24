@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cardName, cardNumber, cardSex, cardType, cardWard, officePlace } from "../cardValues";
+import { cardDate, cardName, cardNumber, cardSex, cardType, cardWard, officePlace } from "../cardValues";
 
 describe("what a card field can hold", () => {
   it("reads the sex through a slip and drops anything else", () => {
@@ -36,5 +36,29 @@ describe("what a card field can hold", () => {
   it("takes only a district after the office name", () => {
     expect(officePlace(", काठमाडौं")).toBe("काठमाडौं");
     expect([", nch", ", नेपाल सरकार", ", प्रथम प्रतिलिपि", ", १"].map(officePlace)).toEqual(["", "", "", ""]);
+  });
+});
+
+describe("cardDate", () => {
+  it("drops the dots of the line a date is written on", () => {
+    expect(cardDate("२०.३४।.११।८")).toBe("२०३४/११/८");
+    expect(cardDate("साल २०४.१ महिना कार्तिक गते २.३")).toBe("साल २०४१ महिना कार्तिक गते २३");
+  });
+
+  it("restores a separator that was read as a figure", () => {
+    expect(cardDate("२०५२-०७०२४")).toBe("२०५२/०७/२४");
+  });
+
+  it("keeps what can be read two ways, or is not a date", () => {
+    for (const raw of ["२०३४११।१५", "२०५२०७२४", "२०५२/१४/०५", "साल: २०५२ महिना: ०४ गते: ०१", "२०५२-०७-२४", "२०५२.०७.२४", ""]) {
+      expect(cardDate(raw)).toBe(raw);
+    }
+  });
+});
+
+describe("cardNumber with the sex printed after it", () => {
+  it("ends at the number however the next word was read", () => {
+    expect(cardNumber("65-02-74-10021 Se: Mae")).toBe("65-02-74-10021");
+    expect(cardNumber("12345 Sox Male")).toBe("12345");
   });
 });

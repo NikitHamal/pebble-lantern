@@ -142,6 +142,11 @@ export function findDoubts(
       if (others.some((o) => sameReading(key, o.english, english))) continue;
       others.push({ page: r.page, english });
     }
+    // Both sides of a card can be on one page.
+    for (const { page, field: { otherSide } } of read) {
+      if (!otherSide || edited.length > 0 || sameReading(key, value, otherSide)) continue;
+      if (!others.some((o) => sameReading(key, o.english, otherSide))) others.push({ page, english: otherSide });
+    }
     if (others.length > 0) {
       doubts.set(key, { kind: "conflict", others });
     } else if (!isEdited(field) && read.length === 1) {
