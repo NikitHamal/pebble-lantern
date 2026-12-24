@@ -23,7 +23,10 @@ describe("models.lock.json and setup-assets.mjs guardrails", () => {
           }
         | undefined;
       expect(entry, `Missing ${required} in models.lock.json`).toBeDefined();
-      expect(entry!.url).toMatch(/^https:\/\/github\.com\/.+\/releases\/download\/.+/);
+      // A release asset, or a file in this repository at one exact commit: neither can change later.
+      expect(entry!.url).toMatch(
+        /^https:\/\/(github\.com\/.+\/releases\/download\/.+|raw\.githubusercontent\.com\/NikitHamal\/pebble-lantern\/[0-9a-f]{40}\/models\/.+)/
+      );
       expect(Number.isInteger(entry!.bytes) && entry!.bytes > 0).toBe(true);
       expect(entry!.sha256).toMatch(/^[0-9a-f]{64}$/);
     }
@@ -50,9 +53,11 @@ describe("models.lock.json and setup-assets.mjs guardrails", () => {
         }
       | undefined;
     expect(glyphPlus, "Missing glyph-plus.int8.onnx in models.lock.json").toBeDefined();
-    expect(glyphPlus!.url).toMatch(/^https:\/\/github\.com\/.+\/releases\/download\/.+/);
-    expect(glyphPlus!.bytes).toBe(30_547_431);
-    expect(glyphPlus!.sha256).toBe("2c33d25006d3379b96dd6bee8cadd329d2bcdd35cd3ed6869bfca3da5503d839");
+    expect(glyphPlus!.url).toMatch(
+      /^https:\/\/(github\.com\/.+\/releases\/download\/.+|raw\.githubusercontent\.com\/NikitHamal\/pebble-lantern\/[0-9a-f]{40}\/models\/.+)/
+    );
+    expect(glyphPlus!.bytes).toBe(30_547_261);
+    expect(glyphPlus!.sha256).toBe("9ad9d81fd0fd3ac291fcce2980324169bd82ddda4975733dcb1ed613ebbdceec");
     expect(glyphPlus!.optional).toBe(true);
     expect(glyphPlus!.graphSignature?.requiredInputs).toEqual(["image", "widths"]);
     expect(glyphPlus!.graphSignature?.minFp32ConvOps).toBeGreaterThanOrEqual(1);
