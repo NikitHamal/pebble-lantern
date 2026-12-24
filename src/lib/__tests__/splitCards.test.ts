@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { canvasToPage, chain, mapBoxToPage, turnOf, undoTurn, type Affine } from "../affine";
 import type { Box } from "../detect";
 import type { LineResult } from "../ocrClient";
-import { findCardFaces, separate, splitByPerson, type SplitPage } from "../splitCards";
+import { findCardFaces, separate, shouldAttemptPersonSplit, splitByPerson, type SplitPage } from "../splitCards";
 
 // Every person here is invented.
 const PITCH = 25;
@@ -156,6 +156,58 @@ describe("splitByPerson", () => {
       page(2, print(front("५५५६६", "२०४२"), 300, 100), print(back("55566", "1985"), 300, 900)),
     ]);
     expect(split?.people.map((p) => p.map((x) => x.page))).toEqual([[1, 1], [2, 2]]);
+  });
+
+  it("splits a mixed PDF whose Page 1 is tax clearance and Pages 2-3 hold two people's cards", () => {
+    const read = (pg: SplitPage) => ({
+      ...pg,
+      toPage: [[1, 0, 0, 1, 0, 0] as const, pg.toPage],
+    });
+    const pages = {
+      1: read(page(1, print(["आन्तरिक राजस्व कार्यालय", "कर चुक्ता प्रमाणपत्र"], 300, 100))),
+      2: read(page(2, f1)),
+      3: read(page(3, f2)),
+    };
+    const docs = separate({ name: "mixed.pdf", pages, rotations: {} })!;
+    expect(docs).toHaveLength(3);
+    expect(docs.map((d) => [d.name, d.isPerson, d.parts.map((p) => p.page)])).toEqual([
+      ["1. mixed.pdf", true, [2]],
+      ["2. mixed.pdf", true, [3]],
+      ["mixed.pdf", false, [1]],
+    ]);
+  });
+
+  it("checks any scanned page for citizenship in shouldAttemptPersonSplit and respects parts/evaluated guards", () => {
+    expect(
+      shouldAttemptPersonSplit(
+        {
+          pages: {
+            1: { docType: "tax_clearance" },
+            2: { docType: "citizenship" },
+            3: { docType: "citizenship" },
+          },
+        },
+        false
+      )
+    ).toBe(true);
+    expect(
+      shouldAttemptPersonSplit(
+        { pages: { 1: { docType: "tax_clearance" }, 2: { docType: "lalpurja" } } },
+        false
+      )
+    ).toBe(false);
+    expect(
+      shouldAttemptPersonSplit(
+        { parts: [{ page: 1 }], pages: { 1: { docType: "citizenship" } } },
+        false
+      )
+    ).toBe(false);
+    expect(
+      shouldAttemptPersonSplit(
+        { pages: { 1: { docType: "citizenship" } } },
+        true
+      )
+    ).toBe(false);
   });
 });
 

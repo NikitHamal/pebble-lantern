@@ -479,6 +479,8 @@ export default function App() {
   const pdfCacheRef = useRef<PdfDocumentCache>(new PdfDocumentCache());
   const scanTokenRef = useRef(0);
   const stoppedRef = useRef(new Set<string>());
+  const splitCheckedRef = useRef(new Set<string>());
+  const separatePeopleRef = useRef<((docId: string) => Promise<void>) | null>(null);
   const readQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const packetRef = useRef<PacketDoc[]>(packet);
   /** The ref changes at once, so work that spans several pages never sees an old packet. */
@@ -1131,7 +1133,7 @@ export default function App() {
   );
 
   const scanAllRemainingPages = useCallback(
-    async (docId: string): Promise<boolean> => {
+    async (docId: string, skipSeparate = false): Promise<boolean> => {
       const initialDoc = packetRef.current.find((d) => d.id === docId);
       if (!initialDoc) return false;
 
@@ -1139,7 +1141,10 @@ export default function App() {
       for (let p = 1; p <= initialDoc.pageCount; p++) {
         if (!initialDoc.pages[p]) unscanned.push(p);
       }
-      if (unscanned.length === 0) return true;
+      if (unscanned.length === 0) {
+        if (!skipSeparate) await separatePeopleRef.current?.(docId);
+        return true;
+      }
 
       batchCancelRef.current.delete(docId);
       batchAbortControllersRef.current.get(docId)?.abort();
@@ -1242,12 +1247,14 @@ export default function App() {
       }
 
       const finalDoc = packetRef.current.find((d) => d.id === docId);
-      return Boolean(
+      const allScanned = Boolean(
         !cancelled &&
           !failed &&
           finalDoc &&
           Object.keys(finalDoc.pages).length >= finalDoc.pageCount
       );
+      if (allScanned && !skipSeparate) await separatePeopleRef.current?.(docId);
+      return allScanned;
     },
     [blurBoost, notebookMode, scanPage, translateAndCachePage, updateDoc]
   );
@@ -1384,34 +1391,49 @@ export default function App() {
     async (docId: string) => {
       const find = () => packetRef.current.find((d) => d.id === docId);
       const first = find();
-      if (!first || first.parts || first.pages[first.currentPage]?.docType !== "citizenship") return;
-      // Who a card belongs to can depend on any other page.
-      if (!stoppedRef.current.has(docId)) await scanAllRemainingPages(docId);
-      const doc = find();
-      if (!doc || Object.keys(doc.pages).length < doc.pageCount) return;
-      const { separate } = await import("./lib/splitCards");
-      const parts = separate(doc);
-      if (!parts || !find()) return;
-      const created = parts.map((part) => createDoc(doc.file, part));
-
-      // Edits made while the pages were being read stay in the original, which is not separated again.
-      const keep = hasUserEdits(doc);
-      const original = { parts: Array.from({ length: doc.pageCount }, (_, i) => ({ page: i + 1 })) };
-      setPacket((prev) =>
-        prev.flatMap((d) => (d.id !== docId ? [d] : keep ? [...created, { ...d, ...original }] : created))
-      );
-      if (!keep) {
-        setActiveId((id) => (id === docId ? created[0].id : id));
-        releaseDocCanvases(docId);
-        void pdfCacheRef.current.release(docId);
+      if (
+        !first ||
+        first.parts ||
+        splitCheckedRef.current.has(docId) ||
+        !Object.values(first.pages).some((pg) => pg.docType === "citizenship")
+      ) {
+        return;
       }
-      for (const person of created) {
-        if (!person.pages[1]) await scanPage(person.id, person, 1, blurBoost, undefined, person.rotations[1], notebookMode);
-        await scanAllRemainingPages(person.id);
+      splitCheckedRef.current.add(docId);
+      let evaluated = false;
+      try {
+        // Who a card belongs to can depend on any other page.
+        if (!stoppedRef.current.has(docId)) await scanAllRemainingPages(docId, true);
+        const doc = find();
+        if (!doc || doc.parts || Object.keys(doc.pages).length < doc.pageCount) return;
+        evaluated = true;
+        const { separate } = await import("./lib/splitCards");
+        const parts = separate(doc);
+        if (!parts || !find()) return;
+        const created = parts.map((part) => createDoc(doc.file, part));
+
+        // Edits made while the pages were being read stay in the original, which is not separated again.
+        const keep = hasUserEdits(doc);
+        const original = { parts: Array.from({ length: doc.pageCount }, (_, i) => ({ page: i + 1 })) };
+        setPacket((prev) =>
+          prev.flatMap((d) => (d.id !== docId ? [d] : keep ? [...created, { ...d, ...original }] : created))
+        );
+        if (!keep) {
+          setActiveId((id) => (id === docId ? created[0].id : id));
+          releaseDocCanvases(docId);
+          void pdfCacheRef.current.release(docId);
+        }
+        for (const person of created) {
+          if (!person.pages[1]) await scanPage(person.id, person, 1, blurBoost, undefined, person.rotations[1], notebookMode);
+          await scanAllRemainingPages(person.id, true);
+        }
+      } finally {
+        if (!evaluated) splitCheckedRef.current.delete(docId);
       }
     },
     [blurBoost, notebookMode, releaseDocCanvases, scanAllRemainingPages, scanPage]
   );
+  separatePeopleRef.current = separatePeople;
 
   const readPage = useCallback(
     async (
@@ -1515,7 +1537,7 @@ export default function App() {
       Object.entries(d.pages).map(([n, pg]) => [
         n,
         // Only the pages of a card repeat each other, so other papers keep their own choices.
-        +n === page || pg.docType === "citizenship"
+        +n === page || (pg.docType === "citizenship" && (!page || d.pages[page]?.docType === "citizenship"))
           ? { ...pg, fields: pg.fields.map((f) => (f.key === key ? { ...f, confirmed: +n === page } : f)) }
           : pg,
       ])
@@ -2429,6 +2451,7 @@ export default function App() {
   const removeDoc = (doc: PacketDoc) => {
     if (hasUserEdits(doc) && !window.confirm(`Close ${docName(doc)}? Your edits will be lost.`)) return;
     batchCancelRef.current.add(doc.id);
+    splitCheckedRef.current.delete(doc.id);
     batchAbortControllersRef.current.get(doc.id)?.abort();
     batchAbortControllersRef.current.delete(doc.id);
     exportAbortControllersRef.current.get(doc.id)?.abort();

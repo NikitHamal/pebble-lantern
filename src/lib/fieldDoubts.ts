@@ -1,7 +1,7 @@
 /* Finds the fields a person has to check: read differently on two pages, not read at all, or read
    from unclear text. The field list and the document both show these. */
 import type { ExtractedField } from "./docMeta";
-import { isAssumed, type CertificatePageInput } from "./fieldMerge";
+import { findSectionForPage, isAssumed, type CertificatePageInput } from "./fieldMerge";
 import { neDigitsToAscii, parseAdDate } from "./nepaliGazetteer";
 
 export interface FieldReading {
@@ -99,21 +99,40 @@ export function findDoubts(
   complete: boolean
 ): Map<string, FieldDoubt> {
   const doubts = new Map<string, FieldDoubt>();
-  // Only the pages of a citizenship card repeat each other. Other papers print each page by itself.
-  const isCard = pages.some((pg) => pg.docType === "citizenship");
-  const hasAnyReading = pages.some((pg) => pg.fields.some((f) => f.english.trim() && !isAssumed(f)));
+  const matchedPage = pages.find((pg) => pg.fields === fields);
+  let scopedPages: readonly CertificatePageInput[];
+  let isCard: boolean;
+
+  if (matchedPage) {
+    if (matchedPage.docType === "citizenship") {
+      scopedPages = findSectionForPage(pages, matchedPage.page)?.pages ?? [matchedPage];
+      isCard = true;
+    } else {
+      scopedPages = [matchedPage];
+      isCard = false;
+    }
+  } else {
+    // Only the pages of a citizenship card repeat each other. Other papers print each page by itself.
+    const cardPages = pages.filter((pg) => pg.docType === "citizenship");
+    isCard = cardPages.length > 0;
+    scopedPages = isCard ? cardPages : pages;
+  }
+
+  const hasAnyReading = scopedPages.some((pg) =>
+    pg.fields.some((f) => f.english.trim() && !isAssumed(f))
+  );
 
   for (const field of fields) {
     const { key } = field;
     if (!isCard) {
-      const page = unclearPage(field, pages);
+      const page = unclearPage(field, scopedPages);
       if (page !== undefined && !field.confirmed && !isEdited(field) && field.english.trim()) {
         doubts.set(key, { kind: "unclear", others: [], page });
       }
       continue;
     }
 
-    const readings = pages.flatMap((pg) =>
+    const readings = scopedPages.flatMap((pg) =>
       pg.fields.filter((f) => f.key === key).map((f) => ({ page: pg.page, field: f }))
     );
     if (field.confirmed || readings.some((r) => r.field.confirmed)) continue;
@@ -146,7 +165,7 @@ export function findDoubts(
       doubts.set(key, { kind: "conflict", others });
     } else if (!isEdited(field) && read.length === 1) {
       // A second page that says the same settles an unclear line.
-      const page = unclearPage(field, pages);
+      const page = unclearPage(field, scopedPages);
       if (page !== undefined) doubts.set(key, { kind: "unclear", others: [], page });
     }
   }

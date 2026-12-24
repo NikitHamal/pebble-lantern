@@ -5,13 +5,21 @@ import { ensureTableCells } from "../lib/table";
 import type { ExportScope } from "../lib/export";
 import {
   mergePageFields,
+  partitionCertificateSections,
   resolveDocumentType,
   type CertificatePageInput,
+  type CertificateSection,
 } from "../lib/fieldMerge";
-import { findDoubts } from "../lib/fieldDoubts";
+import { findDoubts, type FieldDoubt } from "../lib/fieldDoubts";
 import { BS_UNAMBIGUOUS_YEAR_MIN } from "../lib/nepaliGazetteer";
 
-export { mergePageFields, resolveDocumentType, type CertificatePageInput };
+export {
+  mergePageFields,
+  partitionCertificateSections,
+  resolveDocumentType,
+  type CertificatePageInput,
+  type CertificateSection,
+};
 
 interface CertificatePreviewProps {
   docType: DocType;
@@ -175,12 +183,22 @@ function formatSingleCertificatePlainText(
   return lines.join("\n");
 }
 
-export function buildCertificateDocHtml(
-  docType: DocType,
+function formatSectionPageLabel(
+  sectionPages: readonly CertificatePageInput[],
+  totalPages: number
+): string {
+  if (sectionPages.length === 1) {
+    return `Page ${sectionPages[0].page} of ${totalPages}`;
+  }
+  const first = sectionPages[0].page;
+  const last = sectionPages[sectionPages.length - 1].page;
+  return `Pages ${first}–${last} of ${totalPages}`;
+}
+
+function buildCitizenshipBodyHtml(
   fields: ExtractedField[],
   tables: TableResult[] = []
 ): string {
-  const meta = DOC_META[docType];
   const getVal = (key: string, fallback = "") =>
     fields.find((f) => f.key === key)?.english?.trim() || fallback;
   const { bs: dobBsParts, ad: dobAdParts } = splitDualDateParts(getVal("dateOfBirth"));
@@ -192,12 +210,9 @@ export function buildCertificateDocHtml(
   ]
     .filter(Boolean)
     .join(", ");
-  const tablesHtml = renderDocTablesHtml(docType, tables);
+  const tablesHtml = renderDocTablesHtml("citizenship", tables);
 
-  return docType === "citizenship"
-    ? `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Nepali Citizenship Certificate</title></head>
-          <body style="font-family:'Times New Roman',Georgia,serif;max-width:720px;margin:28px auto;color:#000;font-size:11pt;line-height:1.45;">
-            <table style="width:100%;border-collapse:collapse;margin-bottom:14px;">
+  return `<table style="width:100%;border-collapse:collapse;margin-bottom:14px;">
               <tr>
                 <td style="width:95px;vertical-align:middle;text-align:center;">
                   <div style="width:74px;height:74px;border:1px solid #000;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:9pt;line-height:1.2;text-align:center;">Coat of<br/>Arms of<br/>Nepal</div>
@@ -272,25 +287,24 @@ export function buildCertificateDocHtml(
               </tr>
             </table>
             <div style="font-size:10pt;">If found in lost condition, please handover this certificate to the District Administration Office or Police Office nearby you.</div>
-            ${tablesHtml}
-          </body></html>`
-    : `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(meta.certTitle)}</title></head>
+            ${tablesHtml}`;
+}
+
+export function buildCertificateDocHtml(
+  docType: DocType,
+  fields: ExtractedField[],
+  tables: TableResult[] = []
+): string {
+  const meta = DOC_META[docType];
+  const title = docType === "citizenship" ? "Nepali Citizenship Certificate" : escapeHtml(meta.certTitle);
+  const body =
+    docType === "citizenship"
+      ? buildCitizenshipBodyHtml(fields, tables)
+      : buildGenericPageTableHtml(docType, fields, tables);
+
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${title}</title></head>
           <body style="font-family:'Times New Roman',Georgia,serif;max-width:720px;margin:28px auto;color:#000;font-size:11pt;line-height:1.45;">
-            <div style="text-align:center;border-bottom:2px solid #000;padding-bottom:10px;margin-bottom:14px;">
-              <div style="font-weight:bold;font-size:12pt;">${escapeHtml(meta.headerTop)}</div>
-              <div style="font-size:10.5pt;">${escapeHtml(meta.headerSub)}</div>
-              <div style="font-weight:bold;font-size:13pt;text-decoration:underline;margin-top:6px;">${escapeHtml(meta.certTitle)}</div>
-            </div>
-            <table style="width:100%;border-collapse:collapse;font-size:10.5pt;">
-              ${fields
-                .filter((f) => f.english.trim())
-                .map(
-                  (f) =>
-                    `<tr><td style="padding:6px 10px;border:1px solid #000;font-weight:bold;width:40%;">${escapeHtml(f.label)}</td><td style="padding:6px 10px;border:1px solid #000;">${escapeHtml(f.english)}</td></tr>`
-                )
-                .join("")}
-            </table>
-            ${tablesHtml}
+            ${body}
           </body></html>`;
 }
 
@@ -346,34 +360,39 @@ export function buildMultiPageCertificateDocHtml(
   }
 
   const sorted = [...pages].sort((a, b) => a.page - b.page);
-  const resolvedType = resolveDocumentType(sorted, fallbackDocType);
+  const sections = partitionCertificateSections(sorted);
 
-  if (resolvedType === "citizenship") {
-    const mergedFields = mergePageFields(sorted);
-    const allTables = sorted.flatMap((pg) => pg.tables ?? []);
+  if (sections.length === 1 && sections[0].docType === "citizenship") {
+    const sec = sections[0];
     return buildCertificateDocHtml(
       "citizenship",
-      mergedFields,
-      allTables.length > 0 ? allTables : fallbackTables
+      sec.fields,
+      sec.tables.length > 0 ? sec.tables : fallbackTables
     );
   }
 
-  const primaryMeta = DOC_META[resolvedType];
+  const primaryMeta = DOC_META[resolveDocumentType(sorted, fallbackDocType)];
   const totalPages = sorted.length;
-  const sections = sorted
-    .map((pg, idx) => {
+  const sectionsHtml = sections
+    .map((sec, idx) => {
       const divider =
         idx > 0
           ? `<div style="page-break-before:always;border-top:1px dashed #666;margin:24px 0 18px;padding-top:14px;"></div>`
           : "";
-      const pageLabel = `<div style="font-size:9.5pt;font-weight:bold;text-align:right;color:#444;margin-bottom:8px;">${escapeHtml(`Page ${pg.page} of ${totalPages}`)}</div>`;
-      return `${divider}${pageLabel}${buildGenericPageTableHtml(pg.docType, pg.fields, pg.tables ?? [])}`;
+      const pageLabel = `<div style="font-size:9.5pt;font-weight:bold;text-align:right;color:#444;margin-bottom:8px;">${escapeHtml(
+        formatSectionPageLabel(sec.pages, totalPages)
+      )}</div>`;
+      const bodyHtml =
+        sec.docType === "citizenship"
+          ? buildCitizenshipBodyHtml(sec.fields, sec.tables)
+          : buildGenericPageTableHtml(sec.docType, sec.fields, sec.tables);
+      return `${divider}${pageLabel}${bodyHtml}`;
     })
     .join("");
 
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(primaryMeta.certTitle)}</title></head>
           <body style="font-family:'Times New Roman',Georgia,serif;max-width:720px;margin:28px auto;color:#000;font-size:11pt;line-height:1.45;">
-            ${sections}
+            ${sectionsHtml}
           </body></html>`;
 }
 
@@ -430,24 +449,24 @@ export function buildCertificatePlainText(
   }
 
   const sorted = [...pages].sort((a, b) => a.page - b.page);
-  const resolvedType = resolveDocumentType(sorted, docType);
+  const sections = partitionCertificateSections(sorted);
 
-  if (resolvedType === "citizenship") {
-    const allTables = sorted.flatMap((pg) => pg.tables ?? []);
+  if (sections.length === 1 && sections[0].docType === "citizenship") {
+    const sec = sections[0];
     return formatSingleCertificatePlainText(
       "citizenship",
-      mergePageFields(sorted),
-      allTables.length > 0 ? allTables : fallbackTables
+      sec.fields,
+      sec.tables.length > 0 ? sec.tables : fallbackTables
     );
   }
 
-  return sorted
+  return sections
     .map(
-      (pg) =>
-        `--- Page ${pg.page} of ${sorted.length} ---\n${formatSingleCertificatePlainText(
-          pg.docType,
-          pg.fields,
-          pg.tables ?? []
+      (sec) =>
+        `--- ${formatSectionPageLabel(sec.pages, sorted.length)} ---\n${formatSingleCertificatePlainText(
+          sec.docType,
+          sec.fields,
+          sec.tables
         )}`
     )
     .join("\n\n");
@@ -539,6 +558,351 @@ const CertificateScheduleTables: React.FC<CertificateScheduleTablesProps> = ({
   );
 };
 
+/** Marks a doubtful value on screen. Print and Word show the plain value. */
+function markDoubt(
+  keys: string | string[],
+  text: React.ReactNode,
+  doubts: Map<string, FieldDoubt>,
+  onOpenField?: (key: string, page?: number) => void,
+  isBlank = false,
+  defaultPage?: number
+): React.ReactNode {
+  const key = [keys].flat().find((k) => doubts.has(k));
+  const doubt = key && doubts.get(key);
+  if (!key || !doubt) return text;
+  const unread = isBlank && doubt.kind === "unread";
+  return (
+    <button
+      type="button"
+      title={doubt.others.map((o) => `Page ${o.page}: ${o.english}`).join("\n") || undefined}
+      onClick={() => onOpenField?.(key, doubt.page ?? defaultPage)}
+      className="inline text-left font-[inherit] text-review underline print:text-inherit print:no-underline"
+    >
+      {unread ? (
+        <>
+          <span className="print:hidden">Not read</span>
+          <span className="hidden print:inline">{text}</span>
+        </>
+      ) : (
+        text
+      )}
+    </button>
+  );
+}
+
+interface CitizenshipSheetProps {
+  fields: ExtractedField[];
+  tables: readonly TableResult[];
+  doubts: Map<string, FieldDoubt>;
+  onOpenField?: (key: string, page?: number) => void;
+  pageLabel?: string;
+  pageBreak?: boolean;
+  defaultPage?: number;
+}
+
+const CitizenshipCertificateSheet: React.FC<CitizenshipSheetProps> = ({
+  fields,
+  tables,
+  doubts,
+  onOpenField,
+  pageLabel,
+  pageBreak = false,
+  defaultPage,
+}) => {
+  const getVal = (key: string, fallback = "") =>
+    fields.find((f) => f.key === key)?.english?.trim() || fallback;
+  const { bs: dobBsParts, ad: dobAdParts } = splitDualDateParts(getVal("dateOfBirth"));
+  const permAddr = [
+    getVal("municipality") && getVal("wardNo")
+      ? `${getVal("municipality")}-${getVal("wardNo")}`
+      : getVal("municipality"),
+    getVal("district"),
+  ]
+    .filter(Boolean)
+    .join(", ");
+
+  const mark = (keys: string | string[], text: React.ReactNode, isBlank = false) =>
+    markDoubt(keys, text, doubts, onOpenField, isBlank, defaultPage);
+  const show = (key: string, fallback = "—") => mark(key, getVal(key, fallback), !getVal(key));
+
+  return (
+    <div
+      className={`print-only-sheet font-cert mx-auto w-[680px] bg-white p-6 sm:p-8 text-[#000] text-[13px] leading-[1.48] ${
+        pageBreak ? "print-page-break" : ""
+      }`}
+    >
+      {pageLabel && <div className="text-right text-[11px] mb-2">{pageLabel}</div>}
+      {/* Official Header with Circular Coat of Arms Seal */}
+      <div className="flex items-center justify-between mb-4">
+        <div className="w-[72px] h-[72px] rounded-full border border-black flex items-center justify-center text-center text-[10px] leading-tight shrink-0">
+          Coat of
+          <br />
+          Arms of
+          <br />
+          Nepal
+        </div>
+        <div className="flex-1 text-center pr-[72px]">
+          <div className="font-bold text-[15px]">Government of Nepal</div>
+          <div className="font-bold text-[14px]">Ministry of Home Affairs</div>
+          <div className="font-bold text-[14px]">
+            {show("issuingOffice", "District Administration Office")}
+          </div>
+          <div className="italic text-[12px]">(Office seal)</div>
+          <div className="font-bold text-[15px] underline underline-offset-2 mt-1">
+            Nepali Citizenship Certificate
+          </div>
+        </div>
+      </div>
+
+      {/* C.C. No. */}
+      <div className="font-bold mb-2">C.C. No.: {show("citizenshipNo")}</div>
+
+      {/* Front Section: Photograph Box + Borderless Details */}
+      <div className="flex gap-4 items-center mb-4">
+        <div className="w-[78px] h-[98px] border border-black flex flex-col items-center justify-center text-[11px] shrink-0">
+          <span>Photograph</span>
+          <span className="mt-3">Sd.</span>
+        </div>
+        <div className="flex-1 space-y-0.5 text-[12.5px]">
+          <div className="grid grid-cols-12">
+            <span className="col-span-4">Name, Surname:</span>
+            <span className="col-span-5">{show("fullName")}</span>
+            <span className="col-span-3">Sex: {show("sex")}</span>
+          </div>
+          <div className="grid grid-cols-12">
+            <span className="col-span-4">Birthplace:</span>
+            <span className="col-span-8">District: {show("birthDistrict")}</span>
+          </div>
+          <div className="grid grid-cols-12">
+            <span className="col-span-4" />
+            <span className="col-span-5">V.D.C./Mun.: {show("birthMunicipality")}</span>
+            <span className="col-span-3">Ward No.: {show("birthWardNo")}</span>
+          </div>
+          <div className="grid grid-cols-12">
+            <span className="col-span-4">Permanent Residence:</span>
+            <span className="col-span-8">District: {show("district")}</span>
+          </div>
+          <div className="grid grid-cols-12">
+            <span className="col-span-4" />
+            <span className="col-span-5">Mun./Sub-Met.: {show("municipality")}</span>
+            <span className="col-span-3">Ward No.: {show("wardNo")}</span>
+          </div>
+          <div className="grid grid-cols-12">
+            <span className="col-span-4">Date of Birth:</span>
+            <span className="col-span-8">
+              {mark(
+                "dateOfBirth",
+                <>
+                  Year: {dobBsParts.year} &nbsp;&nbsp; Month: {dobBsParts.month} &nbsp;&nbsp; Day: {dobBsParts.day}
+                </>,
+                !getVal("dateOfBirth")
+              )}
+            </span>
+          </div>
+          <div className="grid grid-cols-12">
+            <span className="col-span-4">Father&apos;s Name, Surname:</span>
+            <span className="col-span-5">{show("fatherName")}</span>
+            <span className="col-span-3">C.C. No.: {show("fatherCitizenshipNo", "")}</span>
+          </div>
+          <div className="grid grid-cols-12">
+            <span className="col-span-8">
+              Address: {mark(["municipality", "wardNo", "district"], permAddr || "—", !permAddr)}
+            </span>
+            <span className="col-span-4">Citizenship Type: {show("citizenshipType", "Descent")}</span>
+          </div>
+          <div className="grid grid-cols-12">
+            <span className="col-span-4">Mother&apos;s Name, Surname:</span>
+            <span className="col-span-5">{show("motherName")}</span>
+            <span className="col-span-3">C.C. No.:</span>
+          </div>
+          <div className="grid grid-cols-12">
+            <span className="col-span-8">
+              Address: {mark(["municipality", "wardNo", "district"], permAddr || "—", !permAddr)}
+            </span>
+            <span className="col-span-4">Citizenship Type: {show("citizenshipType", "Descent")}</span>
+          </div>
+          <div className="grid grid-cols-12">
+            <span className="col-span-4">Spouse&apos;s Name, Surname:</span>
+            <span className="col-span-5">{show("spouseName")}</span>
+            <span className="col-span-3">C.C. No.:</span>
+          </div>
+          <div className="grid grid-cols-12">
+            <span className="col-span-8">Address:</span>
+            <span className="col-span-4">Citizenship Type:</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Boxed English Back-Side Details */}
+      <div className="border border-black p-3 mb-4 text-[12.5px] space-y-0.5">
+        <div className="mb-1">
+          Government of Nepal has issued this Citizenship Certificate with the following details.
+        </div>
+        <div className="grid grid-cols-12">
+          <span className="col-span-4 font-bold">Citizenship Certificate No.:</span>
+          <span className="col-span-5">{show("citizenshipNo")}</span>
+          <span className="col-span-3">
+            <strong>Sex:</strong> {show("sex")}
+          </span>
+        </div>
+        <div className="grid grid-cols-12">
+          <span className="col-span-4 font-bold">Full Name:</span>
+          <span className="col-span-8">
+            {mark("fullName", getVal("fullName", "—").toUpperCase(), !getVal("fullName"))}
+          </span>
+        </div>
+        <div className="grid grid-cols-12">
+          <span className="col-span-4 font-bold">Date of Birth (AD):</span>
+          <span className="col-span-8">
+            {mark(
+              "dateOfBirth",
+              <>
+                <strong>Year:</strong> {dobAdParts.year} &nbsp;&nbsp; <strong>Month:</strong> {dobAdParts.month}{" "}
+                &nbsp;&nbsp; <strong>Day:</strong> {dobAdParts.day}
+              </>,
+              !getVal("dateOfBirth")
+            )}
+          </span>
+        </div>
+        <div className="grid grid-cols-12">
+          <span className="col-span-4 font-bold">Birth Place:</span>
+          <span className="col-span-8">
+            <strong>District:</strong> {show("birthDistrict")}
+          </span>
+        </div>
+        <div className="grid grid-cols-12">
+          <span className="col-span-4" />
+          <span className="col-span-5">
+            <strong>V.D.C./Mun.:</strong> {show("birthMunicipality")}
+          </span>
+          <span className="col-span-3">
+            <strong>Ward No.:</strong> {show("birthWardNo")}
+          </span>
+        </div>
+        <div className="grid grid-cols-12">
+          <span className="col-span-4 font-bold">Permanent Address:</span>
+          <span className="col-span-8">
+            <strong>District:</strong> {show("district")}
+          </span>
+        </div>
+        <div className="grid grid-cols-12">
+          <span className="col-span-4" />
+          <span className="col-span-5">
+            <strong>Mun./Sub-Met.:</strong> {show("municipality")}
+          </span>
+          <span className="col-span-3">
+            <strong>Ward No.:</strong> {show("wardNo")}
+          </span>
+        </div>
+      </div>
+
+      {/* Statutory Clause */}
+      <div className="mb-4 text-[12.5px]">
+        <div>This certificate of citizenship has been issued pursuant to Nepali Citizenship Act, 2006.</div>
+        <div>
+          Type of citizenship: <strong>{show("citizenshipType", "Descent")}</strong>
+        </div>
+        <div>Signature of certificate holder: Sd.</div>
+      </div>
+
+      {/* Thumb Impression Table + Issuing Officer */}
+      <div className="grid grid-cols-12 gap-4 items-start mb-5 text-[12.5px]">
+        <div className="col-span-5">
+          <table className="w-[190px] border-collapse border border-black text-center text-[11.5px]">
+            <tbody>
+              <tr>
+                <td colSpan={2} className="border border-black py-0.5">
+                  Thumb Impression
+                </td>
+              </tr>
+              <tr>
+                <td className="border border-black py-0.5 w-1/2">Right</td>
+                <td className="border border-black py-0.5 w-1/2">Left</td>
+              </tr>
+              <tr>
+                <td className="border border-black h-[58px] align-middle">Sd.</td>
+                <td className="border border-black h-[58px] align-middle">Sd.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div className="col-span-7 space-y-0.5">
+          <div className="font-bold">Certificate Issuing Officer&apos;s</div>
+          <div>Signature: Sd.</div>
+          <div>Name Surname: {show("issuingOfficer")}</div>
+          <div>Designation: {show("issuingDesignation")}</div>
+          <div>Issued Date: {show("issueDate")}</div>
+          <div className="italic">(Seal of certificate issuing officer)</div>
+        </div>
+      </div>
+
+      <div className="text-[11.5px]">
+        If found in lost condition, please handover this certificate to the District Administration Office or Police
+        Office nearby you.
+      </div>
+      <CertificateScheduleTables docType="citizenship" tables={tables} compact />
+    </div>
+  );
+};
+
+interface GenericSheetProps {
+  docType: DocType;
+  fields: ExtractedField[];
+  tables: readonly TableResult[];
+  doubts: Map<string, FieldDoubt>;
+  onOpenField?: (key: string, page?: number) => void;
+  pageLabel?: string;
+  pageBreak?: boolean;
+  defaultPage?: number;
+}
+
+const GenericCertificateSheet: React.FC<GenericSheetProps> = ({
+  docType,
+  fields,
+  tables,
+  doubts,
+  onOpenField,
+  pageLabel,
+  pageBreak = false,
+  defaultPage,
+}) => {
+  const pageMeta = DOC_META[docType];
+  return (
+    <div
+      className={`print-only-sheet font-cert mx-auto w-[680px] bg-white p-6 text-[#000] text-[13px] ${
+        pageBreak ? "print-page-break" : ""
+      }`}
+    >
+      {pageLabel && <div className="text-right text-[11px] mb-2">{pageLabel}</div>}
+      <div className="text-center border-b-2 border-black pb-3 mb-4">
+        <div className="font-bold text-[15px]">{pageMeta.headerTop}</div>
+        <div className="text-[13px]">{pageMeta.headerSub}</div>
+        {docType === "tax_clearance" && (
+          <div className="italic text-[11.5px]">(Related to Rule 26 of the Income Tax Rules, 2002)</div>
+        )}
+        <div className="font-bold text-[15px] underline mt-1.5">{pageMeta.certTitle}</div>
+      </div>
+      <table className="w-full border-collapse border border-black text-[12.5px]">
+        <tbody>
+          {fields
+            .filter((f) => f.english.trim() || f.nepali.trim())
+            .map((f) => (
+              <tr key={f.key}>
+                <td className="py-1.5 px-2.5 border border-black font-bold w-[40%] align-top">
+                  {f.label}
+                </td>
+                <td className="py-1.5 px-2.5 border border-black align-top">
+                  {markDoubt(f.key, f.english || "—", doubts, onOpenField, false, defaultPage)}
+                </td>
+              </tr>
+            ))}
+        </tbody>
+      </table>
+      <CertificateScheduleTables docType={docType} tables={tables} />
+    </div>
+  );
+};
+
 export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
   docType,
   fields,
@@ -555,352 +919,82 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
   );
 
   const isAllPagesActive = exportScope === "all" && pageCount > 1;
-  const resolvedDocType = isAllPagesActive
-    ? resolveDocumentType(sortedPages, docType)
-    : docType;
-
-  const isMultiPageCitizenship =
-    isAllPagesActive && resolvedDocType === "citizenship" && sortedPages.length > 1;
-  const isMultiPageGeneric =
-    isAllPagesActive && resolvedDocType !== "citizenship" && sortedPages.length > 1;
-
-  const effectiveFields = useMemo(() => {
-    if (isMultiPageCitizenship) {
-      return mergePageFields(sortedPages);
-    }
-    return fields;
-  }, [fields, isMultiPageCitizenship, sortedPages]);
-
-  const nonEmptyTables = useMemo(() => {
-    const source = isMultiPageCitizenship
-      ? sortedPages.flatMap((pg) => pg.tables ?? [])
-      : tables;
-    return (source.length > 0 ? source : tables).filter(tableHasContent);
-  }, [isMultiPageCitizenship, sortedPages, tables]);
-
-  const meta = DOC_META[resolvedDocType];
-
-  const getVal = (key: string, fallback = "") =>
-    effectiveFields.find((f) => f.key === key)?.english?.trim() || fallback;
-
-  const { bs: dobBsParts, ad: dobAdParts } = splitDualDateParts(getVal("dateOfBirth"));
-  const permAddr = [
-    getVal("municipality") && getVal("wardNo")
-      ? `${getVal("municipality")}-${getVal("wardNo")}`
-      : getVal("municipality"),
-    getVal("district"),
-  ]
-    .filter(Boolean)
-    .join(", ");
-
-  const doubts = useMemo(
-    () => findDoubts(effectiveFields, sortedPages, sortedPages.length >= pageCount),
-    [effectiveFields, sortedPages, pageCount]
+  const sections = useMemo(
+    () => (isAllPagesActive && sortedPages.length > 1 ? partitionCertificateSections(sortedPages) : []),
+    [isAllPagesActive, sortedPages]
   );
 
-  /** Marks a doubtful value on screen. Print and Word show the plain value. */
-  const mark = (keys: string | string[], text: React.ReactNode, isBlank = false, from = doubts) => {
-    const key = [keys].flat().find((k) => from.has(k));
-    const doubt = key && from.get(key);
-    if (!key || !doubt) return text;
-    const unread = isBlank && doubt.kind === "unread";
-    return (
-      <button
-        type="button"
-        title={doubt.others.map((o) => `Page ${o.page}: ${o.english}`).join("\n") || undefined}
-        onClick={() => onOpenField?.(key, doubt.page)}
-        className="inline text-left font-[inherit] text-review underline print:text-inherit print:no-underline"
-      >
-        {unread ? (
-          <>
-            <span className="print:hidden">Not read</span>
-            <span className="hidden print:inline">{text}</span>
-          </>
-        ) : (
-          text
-        )}
-      </button>
-    );
-  };
-  const show = (key: string, fallback = "—") => mark(key, getVal(key, fallback), !getVal(key));
+  const isComplete = sortedPages.length >= pageCount;
+  const isSingleMergedCitizenship =
+    sections.length === 1 && sections[0].docType === "citizenship";
+  const isMultiSection = sections.length > 1;
+
+  const singleDoubts = useMemo(() => {
+    if (isSingleMergedCitizenship) {
+      return findDoubts(sections[0].fields, sections[0].pages, isComplete);
+    }
+    if (isMultiSection) return new Map<string, FieldDoubt>();
+    return findDoubts(fields, sortedPages, isComplete);
+  }, [fields, isComplete, isMultiSection, isSingleMergedCitizenship, sections, sortedPages]);
 
   return (
     <div ref={paneRef} className="print-flow min-h-full bg-desk p-4">
       <div className="print-flow" style={{ zoom }}>
-        {resolvedDocType === "citizenship" ? (
-          <div className="print-only-sheet font-cert mx-auto w-[680px] bg-white p-6 sm:p-8 text-[#000] text-[13px] leading-[1.48]">
-            {/* Official Header with Circular Coat of Arms Seal */}
-            <div className="flex items-center justify-between mb-4">
-              <div className="w-[72px] h-[72px] rounded-full border border-black flex items-center justify-center text-center text-[10px] leading-tight shrink-0">
-                Coat of
-                <br />
-                Arms of
-                <br />
-                Nepal
-              </div>
-              <div className="flex-1 text-center pr-[72px]">
-                <div className="font-bold text-[15px]">Government of Nepal</div>
-                <div className="font-bold text-[14px]">Ministry of Home Affairs</div>
-                <div className="font-bold text-[14px]">
-                  {show("issuingOffice", "District Administration Office")}
-                </div>
-                <div className="italic text-[12px]">(Office seal)</div>
-                <div className="font-bold text-[15px] underline underline-offset-2 mt-1">
-                  Nepali Citizenship Certificate
-                </div>
-              </div>
-            </div>
-
-            {/* C.C. No. */}
-            <div className="font-bold mb-2">C.C. No.: {show("citizenshipNo")}</div>
-
-            {/* Front Section: Photograph Box + Borderless Details */}
-            <div className="flex gap-4 items-center mb-4">
-              <div className="w-[78px] h-[98px] border border-black flex flex-col items-center justify-center text-[11px] shrink-0">
-                <span>Photograph</span>
-                <span className="mt-3">Sd.</span>
-              </div>
-              <div className="flex-1 space-y-0.5 text-[12.5px]">
-                <div className="grid grid-cols-12">
-                  <span className="col-span-4">Name, Surname:</span>
-                  <span className="col-span-5">{show("fullName")}</span>
-                  <span className="col-span-3">Sex: {show("sex")}</span>
-                </div>
-                <div className="grid grid-cols-12">
-                  <span className="col-span-4">Birthplace:</span>
-                  <span className="col-span-8">District: {show("birthDistrict")}</span>
-                </div>
-                <div className="grid grid-cols-12">
-                  <span className="col-span-4" />
-                  <span className="col-span-5">V.D.C./Mun.: {show("birthMunicipality")}</span>
-                  <span className="col-span-3">Ward No.: {show("birthWardNo")}</span>
-                </div>
-                <div className="grid grid-cols-12">
-                  <span className="col-span-4">Permanent Residence:</span>
-                  <span className="col-span-8">District: {show("district")}</span>
-                </div>
-                <div className="grid grid-cols-12">
-                  <span className="col-span-4" />
-                  <span className="col-span-5">Mun./Sub-Met.: {show("municipality")}</span>
-                  <span className="col-span-3">Ward No.: {show("wardNo")}</span>
-                </div>
-                <div className="grid grid-cols-12">
-                  <span className="col-span-4">Date of Birth:</span>
-                  <span className="col-span-8">
-                    {mark(
-                      "dateOfBirth",
-                      <>
-                        Year: {dobBsParts.year} &nbsp;&nbsp; Month: {dobBsParts.month} &nbsp;&nbsp; Day: {dobBsParts.day}
-                      </>,
-                      !getVal("dateOfBirth")
-                    )}
-                  </span>
-                </div>
-                <div className="grid grid-cols-12">
-                  <span className="col-span-4">Father&apos;s Name, Surname:</span>
-                  <span className="col-span-5">{show("fatherName")}</span>
-                  <span className="col-span-3">C.C. No.: {show("fatherCitizenshipNo", "")}</span>
-                </div>
-                <div className="grid grid-cols-12">
-                  <span className="col-span-8">Address: {mark(["municipality", "wardNo", "district"], permAddr || "—", !permAddr)}</span>
-                  <span className="col-span-4">Citizenship Type: {show("citizenshipType", "Descent")}</span>
-                </div>
-                <div className="grid grid-cols-12">
-                  <span className="col-span-4">Mother&apos;s Name, Surname:</span>
-                  <span className="col-span-5">{show("motherName")}</span>
-                  <span className="col-span-3">C.C. No.:</span>
-                </div>
-                <div className="grid grid-cols-12">
-                  <span className="col-span-8">Address: {mark(["municipality", "wardNo", "district"], permAddr || "—", !permAddr)}</span>
-                  <span className="col-span-4">Citizenship Type: {show("citizenshipType", "Descent")}</span>
-                </div>
-                <div className="grid grid-cols-12">
-                  <span className="col-span-4">Spouse&apos;s Name, Surname:</span>
-                  <span className="col-span-5">{show("spouseName")}</span>
-                  <span className="col-span-3">C.C. No.:</span>
-                </div>
-                <div className="grid grid-cols-12">
-                  <span className="col-span-8">Address:</span>
-                  <span className="col-span-4">Citizenship Type:</span>
-                </div>
-              </div>
-            </div>
-
-            {/* Boxed English Back-Side Details */}
-            <div className="border border-black p-3 mb-4 text-[12.5px] space-y-0.5">
-              <div className="mb-1">
-                Government of Nepal has issued this Citizenship Certificate with the following details.
-              </div>
-              <div className="grid grid-cols-12">
-                <span className="col-span-4 font-bold">Citizenship Certificate No.:</span>
-                <span className="col-span-5">{show("citizenshipNo")}</span>
-                <span className="col-span-3">
-                  <strong>Sex:</strong> {show("sex")}
-                </span>
-              </div>
-              <div className="grid grid-cols-12">
-                <span className="col-span-4 font-bold">Full Name:</span>
-                <span className="col-span-8">{mark("fullName", getVal("fullName", "—").toUpperCase(), !getVal("fullName"))}</span>
-              </div>
-              <div className="grid grid-cols-12">
-                <span className="col-span-4 font-bold">Date of Birth (AD):</span>
-                <span className="col-span-8">
-                  {mark(
-                    "dateOfBirth",
-                    <>
-                      <strong>Year:</strong> {dobAdParts.year} &nbsp;&nbsp; <strong>Month:</strong> {dobAdParts.month}{" "}
-                      &nbsp;&nbsp; <strong>Day:</strong> {dobAdParts.day}
-                    </>,
-                    !getVal("dateOfBirth")
-                  )}
-                </span>
-              </div>
-              <div className="grid grid-cols-12">
-                <span className="col-span-4 font-bold">Birth Place:</span>
-                <span className="col-span-8">
-                  <strong>District:</strong> {show("birthDistrict")}
-                </span>
-              </div>
-              <div className="grid grid-cols-12">
-                <span className="col-span-4" />
-                <span className="col-span-5">
-                  <strong>V.D.C./Mun.:</strong> {show("birthMunicipality")}
-                </span>
-                <span className="col-span-3">
-                  <strong>Ward No.:</strong> {show("birthWardNo")}
-                </span>
-              </div>
-              <div className="grid grid-cols-12">
-                <span className="col-span-4 font-bold">Permanent Address:</span>
-                <span className="col-span-8">
-                  <strong>District:</strong> {show("district")}
-                </span>
-              </div>
-              <div className="grid grid-cols-12">
-                <span className="col-span-4" />
-                <span className="col-span-5">
-                  <strong>Mun./Sub-Met.:</strong> {show("municipality")}
-                </span>
-                <span className="col-span-3">
-                  <strong>Ward No.:</strong> {show("wardNo")}
-                </span>
-              </div>
-            </div>
-
-            {/* Statutory Clause */}
-            <div className="mb-4 text-[12.5px]">
-              <div>This certificate of citizenship has been issued pursuant to Nepali Citizenship Act, 2006.</div>
-              <div>
-                Type of citizenship: <strong>{show("citizenshipType", "Descent")}</strong>
-              </div>
-              <div>Signature of certificate holder: Sd.</div>
-            </div>
-
-            {/* Thumb Impression Table + Issuing Officer */}
-            <div className="grid grid-cols-12 gap-4 items-start mb-5 text-[12.5px]">
-              <div className="col-span-5">
-                <table className="w-[190px] border-collapse border border-black text-center text-[11.5px]">
-                  <tbody>
-                    <tr>
-                      <td colSpan={2} className="border border-black py-0.5">
-                        Thumb Impression
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="border border-black py-0.5 w-1/2">Right</td>
-                      <td className="border border-black py-0.5 w-1/2">Left</td>
-                    </tr>
-                    <tr>
-                      <td className="border border-black h-[58px] align-middle">Sd.</td>
-                      <td className="border border-black h-[58px] align-middle">Sd.</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-              <div className="col-span-7 space-y-0.5">
-                <div className="font-bold">Certificate Issuing Officer&apos;s</div>
-                <div>Signature: Sd.</div>
-                <div>Name Surname: {show("issuingOfficer")}</div>
-                <div>Designation: {show("issuingDesignation")}</div>
-                <div>Issued Date: {show("issueDate")}</div>
-                <div className="italic">(Seal of certificate issuing officer)</div>
-              </div>
-            </div>
-
-            <div className="text-[11.5px]">
-              If found in lost condition, please handover this certificate to the District Administration Office or Police
-              Office nearby you.
-            </div>
-            <CertificateScheduleTables docType={resolvedDocType} tables={nonEmptyTables} compact />
-          </div>
-        ) : isMultiPageGeneric ? (
+        {isSingleMergedCitizenship ? (
+          <CitizenshipCertificateSheet
+            fields={sections[0].fields}
+            tables={sections[0].tables.length > 0 ? sections[0].tables : tables}
+            doubts={singleDoubts}
+            onOpenField={onOpenField}
+          />
+        ) : isMultiSection ? (
           <div className="print-flow space-y-4">
-            {sortedPages.map((pg, idx) => {
-              const pageMeta = DOC_META[pg.docType];
-              const pageDoubts = findDoubts(pg.fields, [pg], true);
-              return (
-                <div
-                  key={pg.page}
-                  className={`print-only-sheet font-cert mx-auto w-[680px] bg-white p-6 text-[#000] text-[13px] ${
-                    idx > 0 ? "print-page-break" : ""
-                  }`}
-                >
-                  <div className="text-right text-[11px] mb-2">
-                    Page {pg.page} of {sortedPages.length}
-                  </div>
-                  <div className="text-center border-b-2 border-black pb-3 mb-4">
-                    <div className="font-bold text-[15px]">{pageMeta.headerTop}</div>
-                    <div className="text-[13px]">{pageMeta.headerSub}</div>
-                    {pg.docType === "tax_clearance" && (
-                      <div className="italic text-[11.5px]">(Related to Rule 26 of the Income Tax Rules, 2002)</div>
-                    )}
-                    <div className="font-bold text-[15px] underline mt-1.5">{pageMeta.certTitle}</div>
-                  </div>
-                  <table className="w-full border-collapse border border-black text-[12.5px]">
-                    <tbody>
-                      {pg.fields
-                        .filter((f) => f.english.trim() || f.nepali.trim())
-                        .map((f) => (
-                          <tr key={f.key}>
-                            <td className="py-1.5 px-2.5 border border-black font-bold w-[40%] align-top">
-                              {f.label}
-                            </td>
-                            <td className="py-1.5 px-2.5 border border-black align-top">{mark(f.key, f.english || "—", false, pageDoubts)}</td>
-                          </tr>
-                        ))}
-                    </tbody>
-                  </table>
-                  <CertificateScheduleTables docType={pg.docType} tables={pg.tables ?? []} />
-                </div>
+            {sections.map((sec, idx) => {
+              const sectionDoubts = findDoubts(sec.fields, sec.pages, isComplete);
+              const pageLabel = formatSectionPageLabel(sec.pages, sortedPages.length);
+              const key = `${sec.docType}-${sec.pages[0].page}`;
+              const defaultPage = sec.pages[0]?.page;
+              return sec.docType === "citizenship" ? (
+                <CitizenshipCertificateSheet
+                  key={key}
+                  fields={sec.fields}
+                  tables={sec.tables}
+                  doubts={sectionDoubts}
+                  onOpenField={onOpenField}
+                  pageLabel={pageLabel}
+                  pageBreak={idx > 0}
+                  defaultPage={defaultPage}
+                />
+              ) : (
+                <GenericCertificateSheet
+                  key={key}
+                  docType={sec.docType}
+                  fields={sec.fields}
+                  tables={sec.tables}
+                  doubts={sectionDoubts}
+                  onOpenField={onOpenField}
+                  pageLabel={pageLabel}
+                  pageBreak={idx > 0}
+                  defaultPage={defaultPage}
+                />
               );
             })}
           </div>
+        ) : docType === "citizenship" ? (
+          <CitizenshipCertificateSheet
+            fields={fields}
+            tables={tables}
+            doubts={singleDoubts}
+            onOpenField={onOpenField}
+          />
         ) : (
-          <div className="print-only-sheet font-cert mx-auto w-[680px] bg-white p-6 text-[#000] text-[13px]">
-            <div className="text-center border-b-2 border-black pb-3 mb-4">
-              <div className="font-bold text-[15px]">{meta.headerTop}</div>
-              <div className="text-[13px]">{meta.headerSub}</div>
-              {resolvedDocType === "tax_clearance" && (
-                <div className="italic text-[11.5px]">(Related to Rule 26 of the Income Tax Rules, 2002)</div>
-              )}
-              <div className="font-bold text-[15px] underline mt-1.5">{meta.certTitle}</div>
-            </div>
-            <table className="w-full border-collapse border border-black text-[12.5px]">
-              <tbody>
-                {effectiveFields
-                  .filter((f) => f.english.trim() || f.nepali.trim())
-                  .map((f) => (
-                    <tr key={f.key}>
-                      <td className="py-1.5 px-2.5 border border-black font-bold w-[40%] align-top">
-                        {f.label}
-                      </td>
-                      <td className="py-1.5 px-2.5 border border-black align-top">{mark(f.key, f.english || "—")}</td>
-                    </tr>
-                  ))}
-              </tbody>
-            </table>
-            <CertificateScheduleTables docType={resolvedDocType} tables={nonEmptyTables} />
-          </div>
+          <GenericCertificateSheet
+            docType={docType}
+            fields={fields}
+            tables={tables}
+            doubts={singleDoubts}
+            onOpenField={onOpenField}
+          />
         )}
       </div>
     </div>

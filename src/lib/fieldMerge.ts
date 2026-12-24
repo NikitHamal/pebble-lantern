@@ -171,14 +171,71 @@ export function mergePageFields(pages: readonly CertificatePageInput[]): Extract
   return merged;
 }
 
+export interface CertificateSection {
+  docType: DocType;
+  pages: CertificatePageInput[];
+  fields: ExtractedField[];
+  tables: TableResult[];
+}
+
+/**
+ * Partitions scanned pages in ascending page order into typed document sections.
+ * Contiguous citizenship pages are merged into one citizenship section; each
+ * non-citizenship page stays isolated with its own fields and tables.
+ */
+export function partitionCertificateSections(
+  pages: readonly CertificatePageInput[]
+): CertificateSection[] {
+  if (pages.length === 0) return [];
+  const sorted = [...pages].sort((a, b) => a.page - b.page);
+  const sections: CertificateSection[] = [];
+
+  for (const pg of sorted) {
+    const prev = sections[sections.length - 1];
+    if (pg.docType === "citizenship" && prev?.docType === "citizenship") {
+      prev.pages.push(pg);
+    } else {
+      sections.push({
+        docType: pg.docType,
+        pages: [pg],
+        fields: [],
+        tables: [],
+      });
+    }
+  }
+
+  for (const section of sections) {
+    if (section.docType === "citizenship") {
+      section.fields = mergePageFields(section.pages);
+      section.tables = section.pages.flatMap((pg) => pg.tables ?? []);
+    } else {
+      const single = section.pages[0];
+      section.fields = single.fields.map((f) => ({ ...f }));
+      section.tables = [...(single.tables ?? [])];
+    }
+  }
+
+  return sections;
+}
+
+/** Finds the document section that owns a given 1-based page number. */
+export function findSectionForPage(
+  pages: readonly CertificatePageInput[],
+  page: number
+): CertificateSection | undefined {
+  return partitionCertificateSections(pages).find((sec) =>
+    sec.pages.some((pg) => pg.page === page)
+  );
+}
+
 /** Resolves the primary document type across scanned pages. */
 export function resolveDocumentType(
   pages: readonly CertificatePageInput[],
   fallback: DocType
 ): DocType {
   if (pages.length === 0) return fallback;
-  if (fallback === "citizenship") return "citizenship";
   const sorted = [...pages].sort((a, b) => a.page - b.page);
+  if (sorted.every((pg) => pg.docType === "citizenship")) return "citizenship";
   if (sorted[0].docType === "citizenship") return "citizenship";
-  return fallback;
+  return fallback === "citizenship" ? sorted[0].docType : fallback;
 }
