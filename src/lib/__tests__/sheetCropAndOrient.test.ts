@@ -1,10 +1,14 @@
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as ort from "onnxruntime-web/wasm";
 import {
+  canSkipInvertedOrientationProbes,
   cropRgba,
   dbInputSize,
   detectSheetCropBox,
   detectTextAxis,
+  detectTextAxisFromFlattened,
+  downsampleRgbaToGray,
   extractOrientationProbeBoxes,
   flatten,
   rotateFloat180,
@@ -14,6 +18,7 @@ import {
   suppressRedMarks,
 } from "../detect";
 import { OcrClient } from "../ocrClient";
+import { makeGroups } from "../recognition";
 import type { PageRotation } from "../pageRotation";
 
 const CHARSET_JSON = JSON.stringify({
@@ -409,6 +414,28 @@ describe("orthogonal rotation and 4-way orientation analysis helpers", () => {
     expect(detectTextAxis(rot270.rgba, rot270.width, rot270.height).axis).toBe("vertical");
   });
 
+  it("matches detectTextAxis when using detectTextAxisFromFlattened on 960px flattened buffers across all 4 rotations", () => {
+    const W = 560;
+    const H = 720;
+    const upright = makeSolidRgba(W, H, 245);
+    drawShirorekhaText(upright, W, H, 0, 0, W, H, 9);
+
+    const cases = [
+      { rot: 0 as PageRotation, rgba: upright, width: W, height: H },
+      { rot: 180 as PageRotation, ...rotateRgbaOrthogonal(upright, W, H, 180) },
+      { rot: 90 as PageRotation, ...rotateRgbaOrthogonal(upright, W, H, 90) },
+      { rot: 270 as PageRotation, ...rotateRgbaOrthogonal(upright, W, H, 270) },
+    ];
+
+    for (const c of cases) {
+      const expected = detectTextAxis(c.rgba, c.width, c.height);
+      const { gray, width: sw, height: sh } = downsampleRgbaToGray(c.rgba, c.width, c.height, 960);
+      const { fl } = flatten(gray, sw, sh, false);
+      const actual = detectTextAxisFromFlattened(fl, sw, sh);
+      expect(actual.axis).toBe(expected.axis);
+    }
+  });
+
   it("extracts up to 3 high-ink text strips while ignoring square stamps", () => {
     const W = 600;
     const H = 700;
@@ -480,6 +507,264 @@ describe("orthogonal rotation and 4-way orientation analysis helpers", () => {
         [{ text: "कखग", conf: 0.91 }]
       )
     ).toBe(270);
+
+    // Exact 0.88 boundary semantics for upright short-circuit
+    expect(
+      selectCoarseOrientation(
+        "horizontal",
+        [{ text: "कख", conf: 0.88 }],
+        [{ text: "कख", conf: 1.0 }]
+      )
+    ).toBe(180);
+    expect(canSkipInvertedOrientationProbes("horizontal", [{ text: "कख", conf: 0.88 }])).toBe(false);
+    expect(canSkipInvertedOrientationProbes("horizontal", [{ text: "कख", conf: 0.8801 }])).toBe(true);
+    expect(canSkipInvertedOrientationProbes("horizontal", [{ text: "कख", conf: 0.95 }])).toBe(true);
+    expect(canSkipInvertedOrientationProbes("vertical", [{ text: "कख", conf: 0.99 }])).toBe(false);
+    expect(canSkipInvertedOrientationProbes("horizontal", [])).toBe(false);
+  });
+});
+
+describe("batched orientation probes and upright short-circuit", () => {
+  const chars = "कखग";
+  const groups = makeGroups(chars);
+  const geo = { height: 64, wstretch: 1, wmax: 896 };
+
+  /** Builds a batched dual-input (`["image", "widths"]`) orientation-aware mock session.
+   *  Inspects each item in the batch independently: upright shirorekha strips get `uprightLogit`,
+   *  inverted strips get `invertedLogit`. */
+  function makeBatchedOrientationSession(uprightLogit = 6, invertedLogit = 0.3) {
+    const calls: { dims: readonly number[]; widths: bigint[] }[] = [];
+    const session = {
+      inputNames: ["image", "widths"],
+      outputNames: ["logits"],
+      run: vi.fn(async (feeds: Record<string, { data: Float32Array | BigInt64Array; dims: number[] }>) => {
+        const tensor = feeds.image as { data: Float32Array; dims: number[] };
+        const widthsTensor = feeds.widths as { data: BigInt64Array; dims: number[] };
+        const [B, , H, bucketW] = tensor.dims;
+        const widths = Array.from(widthsTensor.data);
+        calls.push({ dims: [...tensor.dims], widths });
+
+        const T = 3;
+        const K = 4;
+        const out = new Float32Array(B * T * K);
+        const plane = H * bucketW;
+        const mid = H >> 1;
+
+        for (let b = 0; b < B; b++) {
+          const itemW = Number(widths[b]);
+          const base = b * plane;
+          let topInk = 0;
+          let botInk = 0;
+          for (let y = 0; y < H; y++) {
+            const off = base + y * bucketW;
+            for (let x = 0; x < itemW; x++) {
+              const darkness = Math.max(0, 0.85 - tensor.data[off + x]);
+              if (y < mid) topInk += darkness;
+              else botInk += darkness;
+            }
+          }
+          const upright = topInk > botInk * 1.15;
+          const itemOff = b * T * K;
+          for (let t = 0; t < T; t++) {
+            const row = itemOff + t * K;
+            if (upright) {
+              out[row + 0] = 0;
+              out[row + 1] = 0;
+              out[row + 2] = 0;
+              out[row + 3] = 0;
+              out[row + (t + 1)] = uprightLogit;
+            } else {
+              out[row + 0] = 0;
+              out[row + 1] = 0;
+              out[row + 2] = 0;
+              out[row + 3] = 0;
+              out[row + (t + 1)] = invertedLogit;
+            }
+          }
+        }
+        return { logits: { dims: [B, T, K], data: out, dispose: vi.fn() } };
+      }),
+    } as unknown as ort.InferenceSession;
+    return { session, calls };
+  }
+
+  function makeUprightPage(W = 560, H = 720): Uint8ClampedArray {
+    const rgba = makeSolidRgba(W, H, 246);
+    drawShirorekhaText(rgba, W, H, 0, 0, W, H, 8);
+    return rgba;
+  }
+
+  it("skips Phase B and executes exactly 1 batched session.run on upright horizontal pages under MT-WASM and WebGPU", async () => {
+    vi.resetModules();
+    const { detectCoarseOrientationForWorker } = await import("../ocr.worker");
+    const rgba = makeUprightPage();
+    const prevThreads = ort.env.wasm.numThreads;
+    try {
+      // Multi-threaded WASM policy (numThreads > 1): regression guard against >1 batched ONNX pass
+      ort.env.wasm.numThreads = 4;
+      const mt = makeBatchedOrientationSession(8, 0.2);
+      const mtRot = await detectCoarseOrientationForWorker(
+        rgba,
+        560,
+        720,
+        Promise.resolve({ session: mt.session, chars, groups, geo }),
+        0
+      );
+      expect(mtRot).toBe(0);
+      expect(mt.calls).toHaveLength(1);
+      expect(mt.calls[0].dims[0]).toBeGreaterThan(1);
+      expect(mt.calls[0].dims[0]).toBeLessThanOrEqual(3);
+
+      // WebGPU policy (even when wasm.numThreads === 1)
+      ort.env.wasm.numThreads = 1;
+      const gpu = makeBatchedOrientationSession(8, 0.2);
+      const gpuRot = await detectCoarseOrientationForWorker(
+        rgba,
+        560,
+        720,
+        Promise.resolve({ session: gpu.session, chars, groups, geo }),
+        0,
+        { executionProvider: "webgpu" }
+      );
+      expect(gpuRot).toBe(0);
+      expect(gpu.calls).toHaveLength(1);
+      expect(gpu.calls[0].dims[0]).toBeGreaterThan(1);
+    } finally {
+      ort.env.wasm.numThreads = prevThreads;
+    }
+  });
+
+  it("skips Phase B and executes at most 3 session.run calls on upright horizontal pages under ST-WASM", async () => {
+    vi.resetModules();
+    const { detectCoarseOrientationForWorker } = await import("../ocr.worker");
+    const rgba = makeUprightPage();
+    const prevThreads = ort.env.wasm.numThreads;
+    try {
+      ort.env.wasm.numThreads = 1;
+      const st = makeBatchedOrientationSession(8, 0.2);
+      const rot = await detectCoarseOrientationForWorker(
+        rgba,
+        560,
+        720,
+        Promise.resolve({ session: st.session, chars, groups, geo }),
+        0
+      );
+      expect(rot).toBe(0);
+      expect(st.calls.length).toBeGreaterThanOrEqual(1);
+      expect(st.calls.length).toBeLessThanOrEqual(3);
+      for (const call of st.calls) {
+        expect(call.dims[0]).toBe(1);
+      }
+    } finally {
+      ort.env.wasm.numThreads = prevThreads;
+    }
+  });
+
+  it("still executes Phase B and flips to 180 when Phase A mean confidence is exactly 0.88 and Phase B scores 1.0", async () => {
+    vi.resetModules();
+    const { detectCoarseOrientationForWorker } = await import("../ocr.worker");
+    const rgba = makeUprightPage();
+    const prevThreads = ort.env.wasm.numThreads;
+    try {
+      ort.env.wasm.numThreads = 4;
+      // With 4 classes and non-target logits = 0, logit = ln(3 * p / (1 - p)) yields softmax prob p.
+      // Use p = 0.88 (nudged down by 1 ulp if needed so float32 softmax is <= 0.88, never > 0.88) for Phase A,
+      // and logit = 24 (~1.0) for Phase B.
+      const logit88 = Math.log((3 * 0.88) / (1 - 0.88));
+      const p88 = Math.exp(Math.fround(logit88)) / (Math.exp(Math.fround(logit88)) + 3);
+      const safeLogit88 = p88 > 0.88 ? Math.fround(logit88) - 1e-6 : logit88;
+      const boundary = makeBatchedOrientationSession(safeLogit88, 24);
+      const rot = await detectCoarseOrientationForWorker(
+        rgba,
+        560,
+        720,
+        Promise.resolve({ session: boundary.session, chars, groups, geo }),
+        0
+      );
+      expect(rot).toBe(180);
+      // 1 batched call for Phase A + 1 batched call for Phase B
+      expect(boundary.calls).toHaveLength(2);
+    } finally {
+      ort.env.wasm.numThreads = prevThreads;
+    }
+  });
+
+  it.each<{ inputRot: PageRotation; expectedFix: PageRotation }>([
+    { inputRot: 90, expectedFix: 270 },
+    { inputRot: 180, expectedFix: 180 },
+    { inputRot: 270, expectedFix: 90 },
+  ])(
+    "batches both Phase A and Phase B on $inputRot-degree rotated pages under MT-WASM and returns $expectedFix",
+    async ({ inputRot, expectedFix }) => {
+      vi.resetModules();
+      const { detectCoarseOrientationForWorker } = await import("../ocr.worker");
+      const upright = makeUprightPage(520, 680);
+      const rotated = rotateRgbaOrthogonal(upright, 520, 680, inputRot);
+      const prevThreads = ort.env.wasm.numThreads;
+      try {
+        ort.env.wasm.numThreads = 4;
+        const mock = makeBatchedOrientationSession(8, 0.2);
+        const rot = await detectCoarseOrientationForWorker(
+          rotated.rgba,
+          rotated.width,
+          rotated.height,
+          Promise.resolve({ session: mock.session, chars, groups, geo }),
+          0
+        );
+        expect(rot).toBe(expectedFix);
+        // 1 batched call for Phase A + 1 batched call for Phase B
+        expect(mock.calls).toHaveLength(2);
+      } finally {
+        ort.env.wasm.numThreads = prevThreads;
+      }
+    }
+  );
+
+  it("aborts promptly between buckets when the job is canceled during orientation probing", async () => {
+    vi.resetModules();
+    const fakeSelf: Record<string, unknown> = {
+      crossOriginIsolated: false,
+      postMessage: vi.fn(),
+      onmessage: null,
+    };
+    vi.stubGlobal("self", fakeSelf);
+    const { detectCoarseOrientationForWorker } = await import("../ocr.worker");
+    const rgba = makeUprightPage();
+    const prevThreads = ort.env.wasm.numThreads;
+    try {
+      ort.env.wasm.numThreads = 1; // Forces 3 separate batch-1 buckets on wide strips
+      let runCount = 0;
+      const session = {
+        inputNames: ["image", "widths"],
+        outputNames: ["logits"],
+        run: vi.fn(async () => {
+          runCount++;
+          // Cancel job 0 during the very first bucket
+          const handler = fakeSelf.onmessage as ((ev: { data: Record<string, unknown> }) => Promise<void>) | null;
+          await handler?.({ data: { type: "cancel", jobId: 0 } });
+          return {
+            logits: {
+              dims: [1, 3, 4],
+              data: new Float32Array([0, 0.2, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 0.2]),
+              dispose: vi.fn(),
+            },
+          };
+        }),
+      } as unknown as ort.InferenceSession;
+
+      const rot = await detectCoarseOrientationForWorker(
+        rgba,
+        560,
+        720,
+        Promise.resolve({ session, chars, groups, geo }),
+        0
+      );
+      expect(rot).toBe(0);
+      expect(runCount).toBe(1);
+    } finally {
+      ort.env.wasm.numThreads = prevThreads;
+      vi.unstubAllGlobals();
+    }
   });
 });
 
