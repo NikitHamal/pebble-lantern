@@ -1,8 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { canvasToPage, chain, mapBoxToPage, turnOf, undoTurn, type Affine } from "../affine";
 import type { Box } from "../detect";
+import { parseDocument } from "../docParsers";
 import type { LineResult } from "../ocrClient";
-import { findCardFaces, separate, splitByPerson, type SplitPage } from "../splitCards";
+import {
+  cardCropToPage,
+  computeCardCropRect,
+  findCardFaces,
+  isFullPageAffine,
+  localizeLinesToCrop,
+  separate,
+  shouldReuseSplitCard,
+  splitByPerson,
+  type SplitPage,
+} from "../splitCards";
 
 // Every person here is invented.
 const PITCH = 25;
@@ -208,5 +219,94 @@ describe("page geometry", () => {
 
   it("keeps a mapped box inside the page", () => {
     expect(mapBoxToPage([-10, 50, 300, 100], [0.01, 0, 0, 0.01, 0, 0])).toEqual([0, 0.5, 1, 0.5]);
+  });
+});
+
+describe("split card direct cropping and OCR reuse", () => {
+  it("maps card-local line boxes and preserves exact toPage affine under 0° and 90° rotations", () => {
+    const faceBox: Box = [240.4, 510.2, 620.3, 410.7];
+    const crop = computeCardCropRect(faceBox, W, H);
+    expect(crop).toEqual({ x: 240, y: 510, w: 621, h: 411 });
+
+    const origLine: LineResult = {
+      text: "ना. प्र. नं. : १२३४५",
+      confidence: 0.92,
+      ms: 2,
+      box: [300, 600, 220, 28],
+      recognitionBox: [298, 598, 224, 32],
+    };
+    const [local] = localizeLinesToCrop([origLine], crop);
+    expect(local.box).toEqual([60, 90, 220, 28]);
+    expect(local.recognitionBox).toEqual([58, 88, 224, 32]);
+
+    for (const rotation of [0, 90] as const) {
+      const origToPage: readonly Affine[] = [
+        [1, 0, 0, 1, 0, 0],
+        canvasToPage([0, 0, 1, 1], rotation, W, H),
+      ];
+      const croppedToPage = cardCropToPage(crop, origToPage);
+      const origMapped = mapBoxToPage(origLine.box, origToPage.reduce(chain));
+      const localMapped = mapBoxToPage(local.box, croppedToPage.reduce(chain));
+      for (let i = 0; i < 4; i++) {
+        expect(localMapped[i]).toBeCloseTo(origMapped[i], 5);
+      }
+      expect(turnOf(croppedToPage.reduce(chain))).toBe(rotation);
+    }
+
+    expect(isFullPageAffine([canvasToPage([0, 0, 1, 1], 0, W, H)], W, H)).toBe(true);
+    expect(isFullPageAffine([canvasToPage([0, 0, 1, 1], 90, W, H)], W, H)).toBe(false);
+    expect(isFullPageAffine(cardCropToPage(crop, [canvasToPage([0, 0, 1, 1], 0, W, H)]), crop.w, crop.h)).toBe(false);
+  });
+
+  it("reuses confident front and back cards and triggers fallback rescan on low confidence or missing fields", () => {
+    const frontLines = print(front("१२३४५", "२०४०"), 300, 100);
+    const backLines = print(back("12345", "1983"), 300, 600);
+    const oldBackLines = print(oldBack("३३३४४४/५५५"), 300, 1100);
+
+    const faces = findCardFaces([...frontLines, ...backLines, ...oldBackLines], W, H);
+    expect(faces).toHaveLength(3);
+
+    // High-confidence front card -> reuse
+    const frontCrop = computeCardCropRect(faces[0].box, W, H);
+    const parsedFront = parseDocument(localizeLinesToCrop(faces[0].lines, frontCrop), "citizenship", []);
+    expect(shouldReuseSplitCard(faces[0], parsedFront)).toBe(true);
+
+    // High-confidence modern back card -> reuse
+    const backCrop = computeCardCropRect(faces[1].box, W, H);
+    const parsedBack = parseDocument(localizeLinesToCrop(faces[1].lines, backCrop), "citizenship", []);
+    expect(shouldReuseSplitCard(faces[1], parsedBack)).toBe(true);
+
+    // High-confidence old Nepali back card -> reuse
+    const oldBackCrop = computeCardCropRect(faces[2].box, W, H);
+    const parsedOldBack = parseDocument(localizeLinesToCrop(faces[2].lines, oldBackCrop), "citizenship", []);
+    expect(shouldReuseSplitCard(faces[2], parsedOldBack)).toBe(true);
+
+    // Low-confidence front card -> fallback rescan
+    const lowConfLines = frontLines.map((l) => ({ ...l, confidence: 0.55 }));
+    const lowFace = { ...faces[0], lines: lowConfLines };
+    const parsedLow = parseDocument(localizeLinesToCrop(lowFace.lines, frontCrop), "citizenship", []);
+    expect(shouldReuseSplitCard(lowFace, parsedLow)).toBe(false);
+
+    // Missing required citizenshipNo -> fallback rescan
+    const missingNoLines = frontLines.filter((l) => !l.text.includes("ना. प्र. नं."));
+    const missingNoFace = { ...faces[0], lines: missingNoLines };
+    const parsedMissingNo = parseDocument(localizeLinesToCrop(missingNoFace.lines, frontCrop), "citizenship", []);
+    expect(shouldReuseSplitCard(missingNoFace, parsedMissingNo)).toBe(false);
+  });
+
+  it("exposes cardFaces on separate() for cut-out cards while keeping whole pages intact", () => {
+    const read = (pg: SplitPage, toPage: Affine) => ({ ...pg, toPage: [toPage] });
+    const identity = canvasToPage([0, 0, 1, 1], 0, W, H);
+    const pages = {
+      1: read(page(1, print(front("१२३४५", "२०४०"), 300, 100), print(front("५५५६६", "२०४२"), 300, 900)), identity),
+      2: read(page(2, print(front("७७७८८", "२०५०"), 300, 100)), identity),
+    };
+    const docs = separate({ name: "packet.pdf", pages, rotations: { 1: 0, 2: 0 } })!;
+    expect(docs).toHaveLength(3);
+    expect(docs[0].cardFaces[1]).toBeDefined();
+    expect(docs[0].cardFaces[1].side).toBe("front");
+    expect(docs[1].cardFaces[1]).toBeDefined();
+    expect(docs[2].cardFaces[1]).toBeUndefined();
+    expect(docs[2].pages[1]).toBe(pages[2]);
   });
 });

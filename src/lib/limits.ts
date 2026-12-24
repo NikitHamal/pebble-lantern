@@ -19,8 +19,8 @@ export function validateFile(file: Pick<File, "size">): void {
 export function boundedSize(
   width: number,
   height: number,
-  maxSide = LIMITS.renderSide,
-  maxPixels = LIMITS.renderPixels
+  maxSide: number = LIMITS.renderSide,
+  maxPixels: number = LIMITS.renderPixels
 ): { width: number; height: number } {
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
     throw new Error("Invalid image dimensions.");
