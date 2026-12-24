@@ -20,7 +20,39 @@ function medianLineHeight<T extends Region>(regions: T[]): number {
   return heights[Math.floor(heights.length / 2)] || 20;
 }
 
-function groupRows<T extends Region>(regions: T[]): RowGroup<T>[] {
+function overlapsHorizontally<T extends Region>(a: T, b: T): boolean {
+  return Math.min(a.box[0] + a.box[2], b.box[0] + b.box[2]) > Math.max(a.box[0], b.box[0]);
+}
+
+function overlapsVertically(aMinY: number, aMaxY: number, bMinY: number, bMaxY: number): boolean {
+  return Math.min(aMaxY, bMaxY) > Math.max(aMinY, bMinY);
+}
+
+function isTallBlockSide<T extends Region>(
+  singleSide: T[],
+  otherRows: RowGroup<T>[],
+  lineHeight: number
+): boolean {
+  if (singleSide.length !== 1 || otherRows.length < 2) return false;
+  const block = singleSide[0];
+  const blockH = block.box[3];
+  if (blockH < lineHeight * 2) return false;
+  const blockMinY = block.box[1];
+  const blockMaxY = blockMinY + blockH;
+  let overlappedRows = 0;
+  for (const row of otherRows) {
+    if (overlapsVertically(blockMinY, blockMaxY, row.minY, row.maxY)) {
+      overlappedRows++;
+      if (overlappedRows >= 2) return true;
+    }
+  }
+  return false;
+}
+
+function groupRows<T extends Region>(
+  regions: T[],
+  lineHeight = medianLineHeight(regions)
+): RowGroup<T>[] {
   const sorted = [...regions].sort(
     (a, b) => a.box[1] + a.box[3] / 2 - (b.box[1] + b.box[3] / 2)
   );
@@ -31,7 +63,17 @@ function groupRows<T extends Region>(regions: T[]): RowGroup<T>[] {
     const cy = minY + region.box[3] / 2;
     const h = region.box[3];
     const last = rows[rows.length - 1];
-    if (last && Math.abs(cy - last.cy) < 0.5 * Math.max(h, last.h)) {
+    const maxH = last ? Math.max(h, last.h) : h;
+    const mergeH =
+      last && maxH > lineHeight * 2 ? Math.min(h, last.h, lineHeight * 2) : maxH;
+    const stacksVerticallyOverExisting =
+      last !== undefined &&
+      last.items.some(
+        (item) =>
+          overlapsHorizontally(region, item) &&
+          !overlapsVertically(minY, maxY, item.box[1], item.box[1] + item.box[3])
+      );
+    if (last && !stacksVerticallyOverExisting && Math.abs(cy - last.cy) < 0.5 * mergeH) {
       last.items.push(region);
       last.minY = Math.min(last.minY, minY);
       last.maxY = Math.max(last.maxY, maxY);
@@ -170,8 +212,8 @@ function isFormBand<T extends Region>(band: T[]): boolean {
   for (let i = 1; i < sorted.length; i++) {
     const space = sorted[i].box[0] - end;
     if (space >= lineHeight * 2 && i >= 2 && sorted.length - i >= 2 && space > bestGutter) {
-      const leftRows = groupRows(sorted.slice(0, i));
-      const rightRows = groupRows(sorted.slice(i));
+      const leftRows = groupRows(sorted.slice(0, i), lineHeight);
+      const rightRows = groupRows(sorted.slice(i), lineHeight);
       if (leftRows.length >= 2 && rightRows.length >= 2) {
         bestGutter = space;
         bestAligned = isFormRowAligned(leftRows, rightRows, space, lineHeight);
@@ -227,7 +269,7 @@ function findFormSeparatingYCut<T extends Region>(
 function analyzeNonFormColumnBand<T extends Region>(
   band: T[]
 ): { hasNonFormCut: boolean; twoRowAligned: boolean } {
-  if (band.length < 4) {
+  if (band.length < 3) {
     return { hasNonFormCut: false, twoRowAligned: false };
   }
   const lineHeight = medianLineHeight(band);
@@ -239,16 +281,25 @@ function analyzeNonFormColumnBand<T extends Region>(
 
   for (let i = 1; i < sorted.length; i++) {
     const space = sorted[i].box[0] - end;
-    if (space > largest && space >= lineHeight * 2 && i >= 2 && sorted.length - i >= 2) {
-      const leftRows = groupRows(sorted.slice(0, i));
-      const rightRows = groupRows(sorted.slice(i));
-      if (leftRows.length >= 2 && rightRows.length >= 2) {
+    if (space > largest && space >= lineHeight * 2) {
+      const leftPart = sorted.slice(0, i);
+      const rightPart = sorted.slice(i);
+      const leftRows = groupRows(leftPart, lineHeight);
+      const rightRows = groupRows(rightPart, lineHeight);
+      if (i >= 2 && sorted.length - i >= 2 && leftRows.length >= 2 && rightRows.length >= 2) {
         const alignment = classifyFormAlignment(leftRows, rightRows, space, lineHeight);
         if (alignment !== "form") {
           largest = space;
           split = i;
           twoRowAligned = alignment === "two-row-aligned";
         }
+      } else if (
+        isTallBlockSide(leftPart, rightRows, lineHeight) ||
+        isTallBlockSide(rightPart, leftRows, lineHeight)
+      ) {
+        largest = space;
+        split = i;
+        twoRowAligned = false;
       }
     }
     end = Math.max(end, sorted[i].box[0] + sorted[i].box[2]);
@@ -334,18 +385,24 @@ export function orderRegions<T extends Region>(regions: T[], depth = 0): T[] {
       const space = sorted[i].box[axis] - end;
       if (space > largest) {
         if (axis === 0) {
-          if (space >= lineHeight * 2 && i >= 2 && sorted.length - i >= 2) {
+          if (space >= lineHeight * 2) {
             const leftPart = sorted.slice(0, i);
             const rightPart = sorted.slice(i);
-            const leftRows = groupRows(leftPart);
-            const rightRows = groupRows(rightPart);
-            if (leftRows.length >= 2 && rightRows.length >= 2) {
+            const leftRows = groupRows(leftPart, lineHeight);
+            const rightRows = groupRows(rightPart, lineHeight);
+            if (i >= 2 && sorted.length - i >= 2 && leftRows.length >= 2 && rightRows.length >= 2) {
               if (isFormRowAligned(leftRows, rightRows, space, lineHeight)) {
                 formAligned = true;
               } else {
                 largest = space;
                 split = i;
               }
+            } else if (
+              isTallBlockSide(leftPart, rightRows, lineHeight) ||
+              isTallBlockSide(rightPart, leftRows, lineHeight)
+            ) {
+              largest = space;
+              split = i;
             }
           }
         } else {
