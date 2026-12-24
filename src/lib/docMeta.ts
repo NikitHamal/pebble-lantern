@@ -13,6 +13,8 @@ export interface ExtractedField {
   nepali: string;
   english: string;
   snapped?: boolean;
+  /** What the other side of the card says, when both sides are on this page and they differ. */
+  otherSide?: string;
   rawOcr?: string;
   initialRawOcr?: string;
   sourceBox?: Box;

@@ -54,7 +54,7 @@ export function cardName(raw: string): string {
   if (/^\s*x+\s*$/i.test(raw)) return raw.trim();
   const name = raw
     .replace(/^[^\u0904-\u0939A-Za-z]+/, "")
-    .replace(/^(?:थर|वतन)[\s,:]+(?:वतन[\s,:]+)?/, "")
+    .replace(/^(?:(?:थर|वतन|र\s+ठेगाना)(?:[\s,:;.\-–]+|$))+/, "")
     .replace(/\s+(?:ना\.?\s*[सप]?\.?\s*[्ा]?\.?\s*(?:नं|न)\.?|ना\.\s*प्र).*$/, "")
     .replace(/[\s,:;|/\-–०-९0-9]+$/, "")
     .trim();
@@ -64,7 +64,11 @@ export function cardName(raw: string): string {
 }
 
 /** A place name without the rule or bracket that stood before it. */
-export const cardPlace = (raw: string) => raw.replace(/^[\s/|\\,;.:()[\]।]+/, "").trim();
+export function cardPlace(raw: string): string {
+  const place = raw.replace(/^[\s/|\\,;.:()[\]।]+/, "").trim();
+  // Only the rest of the printed "उ.म.न.पा./गा.वि.स.", with nothing written after it.
+  return /^(?:गा[.\s]*(?:[बव]ि?)?[.\s]*(?:स[.\s]*)?|न[.\s]*(?:पा)?[.\s]*|थ[.\s]*)$/.test(place) ? "" : place;
+}
 
 /** The district printed after the office name, or nothing when what follows is a stamp or a stray mark. */
 export function officePlace(raw: string): string {
@@ -87,6 +91,8 @@ export function cardDate(raw: string): string {
     const plain = (v: string) => v.replace(/[.\s]+(?=[०-९0-9])/g, "").replace(/\.+(?=\s*$)/, "");
     return a + plain(year) + b + plain(month) + c + plain(day) + rest;
   }
+  // A bracket or stamp mark before the date is not part of it.
+  raw = raw.replace(/^[^\u0900-\u096fA-Za-z0-9]+(?=[०-९0-9])/, "");
   const start = raw.search(NE_DIGIT);
   if (start < 0) return raw;
   const text = raw.slice(start).replace(/[^०-९0-9]+$/, "");

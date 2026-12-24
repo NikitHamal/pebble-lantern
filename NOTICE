@@ -46,6 +46,11 @@ This product includes software and model artifacts developed by third parties:
      - `HumynLabs/Handwritten-Chemistry-Notes-Dataset` (CC BY 4.0)
      - `HumynLabs/Handwritten-Biology-Notes-Dataset` (CC BY 4.0)
      - `HumynLabs/Handwritten-Computer-Science-Notes-Dataset` (CC BY 4.0)
+     - GoodNotes Handwriting Kollection, GNHK (CC BY 4.0), https://github.com/GoodNotes/GNHK-dataset
+     - Devanagari Handwritten Character Dataset, UCI Machine Learning Repository (CC BY 4.0)
+
+   - Other training data
+     - `Process-Venue/Marathi_Handwritten` (MIT License)
 
 5. Self-Hosted Web Fonts (SIL Open Font License, Version 1.1 / OFL-1.1)
    - Crimson Pro (`@fontsource/crimson-pro`, SIL OFL-1.1) — see `licenses/OFL-crimson-pro.txt`
