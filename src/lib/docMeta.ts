@@ -22,6 +22,7 @@ export interface ExtractedField {
   sourceConfidence?: number;
   sourceRawConfidence?: number;
   sourceUsedPadTta?: boolean;
+  sourceReview?: boolean;
   sourceLineText?: string;
   sourcePrefixStripped?: boolean;
   sourceSuffixStripped?: boolean;

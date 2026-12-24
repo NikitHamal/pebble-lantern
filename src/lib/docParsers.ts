@@ -8,6 +8,8 @@
 import { FRONT_MARKS, TITLE, marksIn, sideOf } from "./cardSides";
 import type { Box } from "./detect";
 import type { LineResult, TableResult } from "./ocrClient";
+import { REVIEW_CONFIDENCE_THRESHOLD } from "./recognition";
+import type { TableCellResult } from "./table";
 import {
   bsToAd,
   formatBsDateWithAd,
@@ -178,6 +180,8 @@ function mergeLineResults(lines: LineResult[], joinedValue: string): LineResult 
     : undefined;
   const hasPadTta = lines.some((l) => l.usedPadTta !== undefined);
   const usedPadTta = hasPadTta ? lines.some((l) => Boolean(l.usedPadTta)) : undefined;
+  const review =
+    lines.some((l) => Boolean(l.review)) || confidence < REVIEW_CONFIDENCE_THRESHOLD;
 
   return {
     box: [x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0)],
@@ -186,6 +190,7 @@ function mergeLineResults(lines: LineResult[], joinedValue: string): LineResult 
     confidence,
     ...(rawConfidence !== undefined ? { rawConfidence } : {}),
     ...(usedPadTta !== undefined ? { usedPadTta } : {}),
+    review,
     ms: lines.reduce((n, l) => n + l.ms, 0),
   };
 }
@@ -373,12 +378,115 @@ function detectSubstringStripping(fullText: string, value: string): { prefixStri
   };
 }
 
-function tableOrLine(tableVal: string, lineMatch: MatchedValue, sorted: LineResult[]): MatchedValue {
+interface TableCellMatch {
+  value: string;
+  cell: TableCellResult | null;
+}
+
+function unionBoxes(boxes: readonly Box[]): Box | undefined {
+  if (boxes.length === 0) return undefined;
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const b of boxes) {
+    if (b[0] < x0) x0 = b[0];
+    if (b[1] < y0) y0 = b[1];
+    if (b[0] + b[2] > x1) x1 = b[0] + b[2];
+    if (b[1] + b[3] > y1) y1 = b[1] + b[3];
+  }
+  if (!Number.isFinite(x0)) return undefined;
+  return [x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0)];
+}
+
+function lineFromTableCells(cells: readonly TableCellResult[], joinedValue: string): LineResult | null {
+  if (cells.length === 0) return null;
+  const allBoxes: Box[] = [];
+  const recBoxes: Box[] = [];
+  let hasRecBox = false;
+  for (const cell of cells) {
+    const cellCropUnion = cell.cropBoxes && cell.cropBoxes.length > 0 ? unionBoxes(cell.cropBoxes) : undefined;
+    if (cellCropUnion) {
+      allBoxes.push(cellCropUnion);
+    } else if (cell.recognitionBox) {
+      allBoxes.push(cell.recognitionBox);
+    }
+    if (cell.recognitionBox) {
+      hasRecBox = true;
+      recBoxes.push(cell.recognitionBox);
+    } else if (cellCropUnion) {
+      recBoxes.push(cellCropUnion);
+    }
+  }
+  const box = unionBoxes(allBoxes);
+  if (!box) return null;
+  const recognitionBox = hasRecBox ? unionBoxes(recBoxes) : undefined;
+
+  const confCells = cells.filter((c) => typeof c.confidence === "number");
+  const hasConf = confCells.length > 0;
+  const totalConfWeight = confCells.reduce((n, c) => n + Math.max(1, Array.from(c.text.trim()).length), 0);
+  const confidence = hasConf
+    ? confCells.reduce((n, c) => n + (c.confidence as number) * Math.max(1, Array.from(c.text.trim()).length), 0) /
+      Math.max(1, totalConfWeight)
+    : 1;
+
+  const hasRawConf = cells.some((c) => c.rawConfidence !== undefined);
+  const rawConfCells = hasRawConf
+    ? cells.filter((c) => typeof (c.rawConfidence ?? c.confidence) === "number")
+    : [];
+  const totalRawWeight = rawConfCells.reduce((n, c) => n + Math.max(1, Array.from(c.text.trim()).length), 0);
+  const rawConfidence =
+    hasRawConf && rawConfCells.length > 0
+      ? rawConfCells.reduce(
+          (n, c) => n + ((c.rawConfidence ?? c.confidence) as number) * Math.max(1, Array.from(c.text.trim()).length),
+          0
+        ) / Math.max(1, totalRawWeight)
+      : undefined;
+
+  const hasPadTta = cells.some((c) => c.usedPadTta !== undefined);
+  const usedPadTta = hasPadTta ? cells.some((c) => Boolean(c.usedPadTta)) : undefined;
+
+  const hasReview = cells.some((c) => c.review !== undefined) || hasConf;
+  const review = hasReview
+    ? cells.some((c) => Boolean(c.review)) || (hasConf && confidence < REVIEW_CONFIDENCE_THRESHOLD)
+    : undefined;
+
+  return {
+    box,
+    ...(recognitionBox ? { recognitionBox } : {}),
+    text: joinedValue,
+    confidence,
+    ...(rawConfidence !== undefined ? { rawConfidence } : {}),
+    ...(usedPadTta !== undefined ? { usedPadTta } : {}),
+    ...(review !== undefined ? { review } : {}),
+    ms: 0,
+    isTableCell: true,
+  };
+}
+
+function tableOrLine(
+  tableMatch: string | TableCellMatch | readonly TableCellMatch[] | null,
+  lineMatch: MatchedValue,
+  sorted: LineResult[]
+): MatchedValue {
+  let tableVal = "";
+  let tableCells: TableCellResult[] = [];
+  if (typeof tableMatch === "string") {
+    tableVal = tableMatch;
+  } else if (tableMatch && "value" in tableMatch) {
+    tableVal = tableMatch.value;
+    if (tableMatch.cell) tableCells = [tableMatch.cell];
+  } else if (tableMatch) {
+    tableVal = tableMatch.map((m) => m.value).join(", ");
+    tableCells = tableMatch.map((m) => m.cell).filter((c): c is TableCellResult => c !== null);
+  }
+
   if (tableVal) {
     const trimmed = tableVal.trim();
     const matchedLine =
       sorted.find((l) => l.text.trim() === trimmed) ??
       sorted.find((l) => l.text.includes(trimmed)) ??
+      lineFromTableCells(tableCells, trimmed) ??
       lineMatch.line;
     const flags = matchedLine ? detectSubstringStripping(matchedLine.text, trimmed) : undefined;
     return { value: tableVal, line: matchedLine, ...(flags ?? {}) };
@@ -415,6 +523,7 @@ function provenanceFrom(
     prov.sourceConfidence = line.confidence;
     if (line.rawConfidence !== undefined) prov.sourceRawConfidence = line.rawConfidence;
     if (line.usedPadTta !== undefined) prov.sourceUsedPadTta = line.usedPadTta;
+    if (line.review !== undefined) prov.sourceReview = line.review;
     const fullLine = line.text.trim();
     if (fullLine) prov.sourceLineText = fullLine;
     const inferred = detectSubstringStripping(fullLine, raw);
@@ -430,48 +539,56 @@ function provenanceFrom(
 }
 
 /** Expands tbl.cells rowSpan/colSpan into a bounds-safe 2D grid without mutating tbl.grid. */
-function resolveTableGrid(tbl: TableResult): string[][] {
+function resolveTableGrid(tbl: TableResult): {
+  grid: string[][];
+  cellGrid: (TableCellResult | null)[][];
+} {
   const rows = Math.max(tbl.rows || 0, tbl.grid.length);
   const cols = Math.max(
     tbl.cols || 0,
     tbl.grid.reduce((max, r) => Math.max(max, r.length), 0)
   );
-  if (!rows || !cols || !tbl.cells || tbl.cells.length === 0) return tbl.grid;
+  const cellGrid: (TableCellResult | null)[][] = Array.from({ length: rows }, () =>
+    Array.from({ length: cols }, () => null)
+  );
+  if (!rows || !cols || !tbl.cells || tbl.cells.length === 0) {
+    return { grid: tbl.grid, cellGrid };
+  }
 
   const grid: string[][] = Array.from({ length: rows }, (_, r) =>
     Array.from({ length: cols }, (_, c) => tbl.grid[r]?.[c] ?? "")
   );
   for (const cell of tbl.cells) {
     const text = (cell.text || tbl.grid[cell.row]?.[cell.col] || "").trim();
-    if (!text) continue;
     const rStart = Math.max(0, cell.row);
     const cStart = Math.max(0, cell.col);
     const rEnd = Math.min(rows, cell.row + Math.max(1, cell.rowSpan || 1));
     const cEnd = Math.min(cols, cell.col + Math.max(1, cell.colSpan || 1));
     for (let r = rStart; r < rEnd; r++) {
       for (let c = cStart; c < cEnd; c++) {
-        if (!grid[r][c]) grid[r][c] = text;
+        if (!cellGrid[r][c]) cellGrid[r][c] = cell;
+        if (text && !grid[r][c]) grid[r][c] = text;
       }
     }
   }
-  return grid;
+  return { grid, cellGrid };
 }
 
 const SUMMARY_ROW_LABEL_RE = /^(?:जम्मा|कुल(?:\s*रकम)?|योग|total|grand\s*total)(?:$|\s|[:：\-])/i;
 
-/** Collects all non-empty cell values beneath a matching column header across detected tables. */
-export function findTableValuesByHeader(
+/** Collects all non-empty cell values and their source TableCellResult beneath a matching column header. */
+function findTableMatchesByHeader(
   tables: TableResult[],
   headerRegex: RegExp,
   options?: { skipSummaryRows?: boolean; dedupe?: boolean }
-): string[] {
+): TableCellMatch[] {
   const skipSummary = options?.skipSummaryRows ?? false;
   const dedupe = options?.dedupe ?? false;
-  const values: string[] = [];
+  const matches: TableCellMatch[] = [];
   const seen = new Set<string>();
 
   for (const tbl of tables) {
-    const grid = resolveTableGrid(tbl);
+    const { grid, cellGrid } = resolveTableGrid(tbl);
     for (let r = 0; r < grid.length - 1; r++) {
       const row = grid[r];
       for (let c = 0; c < row.length; c++) {
@@ -490,30 +607,39 @@ export function findTableValuesByHeader(
             if (seen.has(val)) continue;
             seen.add(val);
           }
-          values.push(val);
+          matches.push({ value: val, cell: cellGrid[nr]?.[c] ?? null });
         }
-        if (values.length > 0) return values;
+        if (matches.length > 0) return matches;
       }
     }
   }
-  return values;
+  return matches;
 }
 
-/** Finds the first cell value directly beneath a matching column header in any detected table. */
-function findTableValueByHeader(tables: TableResult[], headerRegex: RegExp): string {
-  return findTableValuesByHeader(tables, headerRegex)[0] ?? "";
+/** Collects all non-empty cell values beneath a matching column header across detected tables. */
+export function findTableValuesByHeader(
+  tables: TableResult[],
+  headerRegex: RegExp,
+  options?: { skipSummaryRows?: boolean; dedupe?: boolean }
+): string[] {
+  return findTableMatchesByHeader(tables, headerRegex, options).map((m) => m.value);
 }
 
-/** Queries structured tables for all values under a matching column header, falling back to key->right value. */
-function matchTableFieldAll(
+/** Finds the first cell match directly beneath a matching column header in any detected table. */
+function findTableMatchByHeader(tables: TableResult[], headerRegex: RegExp): TableCellMatch | null {
+  return findTableMatchesByHeader(tables, headerRegex)[0] ?? null;
+}
+
+/** Queries structured tables for all matches under a matching column header, falling back to key->right value. */
+function matchTableFieldAllMatches(
   tables: TableResult[],
   regex: RegExp,
   options?: { skipSummaryRows?: boolean; dedupe?: boolean }
-): string[] {
+): TableCellMatch[] {
   if (!tables.length) return [];
-  const below = findTableValuesByHeader(tables, regex, options);
+  const below = findTableMatchesByHeader(tables, regex, options);
   if (below.length > 0) return below;
-  const right = findTableValueRight(tables, regex);
+  const right = findTableMatchRight(tables, regex);
   return right ? [right] : [];
 }
 
@@ -536,48 +662,53 @@ function normalizeMultiFieldValues(
   };
 }
 
-/** Finds a cell value to the right of a matching label cell in a key-value table row. */
-function findTableValueRight(tables: TableResult[], labelRegex: RegExp): string {
+/** Finds a cell match to the right of a matching label cell in a key-value table row. */
+function findTableMatchRight(tables: TableResult[], labelRegex: RegExp): TableCellMatch | null {
   for (const tbl of tables) {
-    const grid = resolveTableGrid(tbl);
-    for (const row of grid) {
+    const { grid, cellGrid } = resolveTableGrid(tbl);
+    for (let r = 0; r < grid.length; r++) {
+      const row = grid[r];
       for (let c = 0; c < row.length; c++) {
         const cell = row[c] ?? "";
         if (labelRegex.test(cell)) {
           const inline = stripAfter(cell, labelRegex);
-          if (inline) return inline;
+          if (inline) return { value: inline, cell: cellGrid[r]?.[c] ?? null };
           const labelVal = cleanVal(cell);
           for (let nc = c + 1; nc < row.length; nc++) {
             const val = cleanVal(row[nc] ?? "");
-            if (val && val !== labelVal && !labelRegex.test(val)) return val;
+            if (val && val !== labelVal && !labelRegex.test(val)) {
+              return { value: val, cell: cellGrid[r]?.[nc] ?? null };
+            }
           }
         }
       }
     }
   }
-  return "";
+  return null;
 }
 
 /** Queries structured table grids first (column header -> below cell, then key -> right cell). */
-function matchTableField(tables: TableResult[], regex: RegExp): string {
-  if (!tables.length) return "";
-  return findTableValueByHeader(tables, regex) || findTableValueRight(tables, regex);
+function matchTableFieldMatch(tables: TableResult[], regex: RegExp): TableCellMatch | null {
+  if (!tables.length) return null;
+  return findTableMatchByHeader(tables, regex) ?? findTableMatchRight(tables, regex);
 }
 
 /** Finds a numeric total from a summary row (e.g. "जम्मा" / "कुल") by reading the rightmost numeric cell. */
-function findTableSummaryTotal(tables: TableResult[], labelRegex: RegExp): string {
+function findTableSummaryTotalMatch(tables: TableResult[], labelRegex: RegExp): TableCellMatch | null {
   for (const tbl of tables) {
-    for (const row of tbl.grid) {
+    const { grid, cellGrid } = resolveTableGrid(tbl);
+    for (let r = 0; r < grid.length; r++) {
+      const row = grid[r];
       const labelIdx = row.findIndex((c) => labelRegex.test(c ?? ""));
       if (labelIdx >= 0) {
         for (let c = row.length - 1; c > labelIdx; c--) {
           const val = cleanVal(row[c] ?? "");
-          if (/[०-९0-9]/.test(val)) return val;
+          if (/[०-९0-9]/.test(val)) return { value: val, cell: cellGrid[r]?.[c] ?? null };
         }
       }
     }
   }
-  return "";
+  return null;
 }
 
 const joinAmount = (value: string) => value.replace(/([०-९0-9])\s+(?=[०-९0-9]{2},)/g, "$1");
@@ -941,66 +1072,71 @@ export function parseDocument(
   } else if (docType === "lalpurja") {
     const paper = readLandCertificate(sorted);
     const ownerMatch = layoutOrLabel(paper.owner, tableOrLine(
-      matchTableField(tables, /जग्गाधनीको\s*नाम\s*(?:थर)?\s*[:：\-]?|नाम\s*थर\s*[:：\-]?/),
+      matchTableFieldMatch(tables, /जग्गाधनीको\s*नाम\s*(?:थर)?\s*[:：\-]?|नाम\s*थर\s*[:：\-]?/),
       matchVal(sorted, /जग्गाधनीको\s*नाम\s*(?:थर)?\s*[:：\-]?|नाम\s*थर\s*[:：\-]?/),
       sorted
     ), notHeader);
     const fatherMatch = layoutOrLabel(paper.father, tableOrLine(
-      matchTableField(tables, /(?:[बव]ा[बव]ु|पति)(?:को)?\s*नाम\s*[:：\-]?/),
+      matchTableFieldMatch(tables, /(?:[बव]ा[बव]ु|पति)(?:को)?\s*नाम\s*[:：\-]?/),
       matchVal(sorted, /(?:[बव]ा[बव]ु|पति)(?:को)?\s*नाम\s*[:：\-]?/),
       sorted
     ), notHeader);
     const distMatch = layoutOrLabel(paper.district, tableOrLine(
-      matchTableField(tables, /जिल्ला\s*[:：\-]?/),
+      matchTableFieldMatch(tables, /जिल्ला\s*[:：\-]?/),
       matchVal(sorted, /जिल्ला\s*[:：\-]?/),
       sorted
     ), notHeader);
     const munRe = /(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/;
     const munMatch = layoutOrLabel(paper.municipality, tableOrLine(
-      matchTableField(tables, munRe),
+      matchTableFieldMatch(tables, munRe),
       matchVal(sorted, munRe),
       sorted
     ), notHeader);
-    const wardTableVals = matchTableFieldAll(tables, /[बव]डा\s*नं?\.?\s*[:：\-]?/, {
+    const wardTableMatches = matchTableFieldAllMatches(tables, /[बव]डा\s*नं?\.?\s*[:：\-]?/, {
       skipSummaryRows: true,
       dedupe: true,
     });
+    const wardTableVals = wardTableMatches.map((m) => m.value);
     const wardMatch = layoutOrLabel(paper.ward, tableOrLine(
-      wardTableVals.join(", "),
+      wardTableMatches,
       matchVal(sorted, /[बव]डा\s*नं?\.?\s*[:：\-]?/),
       sorted
     ), notHeader);
-    const sheetTableVals = matchTableFieldAll(tables, /(?:नक्सा\s*)?सिट\s*नं?\.?\s*[:：\-]?/, {
+    const sheetTableMatches = matchTableFieldAllMatches(tables, /(?:नक्सा\s*)?सिट\s*नं?\.?\s*[:：\-]?/, {
       skipSummaryRows: true,
       dedupe: true,
     });
+    const sheetTableVals = sheetTableMatches.map((m) => m.value);
     const sheetMatch = layoutOrLabel(paper.sheet, tableOrLine(
-      sheetTableVals.join(", "),
+      sheetTableMatches,
       matchVal(sorted, /(?:नक्सा\s*)?सिट\s*नं?\.?\s*[:：\-]?/),
       sorted
     ), notHeader);
-    const kittaTableVals = matchTableFieldAll(tables, /कित्ता\s*नं?\.?\s*[:：\-]?/, {
+    const kittaTableMatches = matchTableFieldAllMatches(tables, /कित्ता\s*नं?\.?\s*[:：\-]?/, {
       skipSummaryRows: true,
-    }).filter(plotNumber);
+    }).filter((m) => Boolean(plotNumber(m.value)));
+    const kittaTableVals = kittaTableMatches.map((m) => m.value);
     const kittaMatch = layoutOrLabel(paper.kitta, tableOrLine(
-      kittaTableVals.join(", "),
+      kittaTableMatches,
       matchVal(sorted, /कित्ता\s*नं?\.?\s*[:：\-]?/),
       sorted
     ), plotNumber);
-    const areaTableVals = matchTableFieldAll(tables, /क्षेत्रफल\s*[:：\-]?/, {
+    const areaTableMatches = matchTableFieldAllMatches(tables, /क्षेत्रफल\s*[:：\-]?/, {
       skipSummaryRows: true,
     });
+    const areaTableVals = areaTableMatches.map((m) => m.value);
     const areaMatch = layoutOrLabel(paper.area, tableOrLine(
-      areaTableVals.join(", "),
+      areaTableMatches,
       matchVal(sorted, /क्षेत्रफल\s*[:：\-]?/),
       sorted
     ), (v) => (/[०-९0-9]/.test(v) ? v : ""));
-    const gradeTableVals = matchTableFieldAll(tables, /(?:जग्गाको\s*)?किसिम\s*[:：\-]?/, {
+    const gradeTableMatches = matchTableFieldAllMatches(tables, /(?:जग्गाको\s*)?किसिम\s*[:：\-]?/, {
       skipSummaryRows: true,
       dedupe: true,
     });
+    const gradeTableVals = gradeTableMatches.map((m) => m.value);
     const gradeMatch = layoutOrLabel(paper.landType, tableOrLine(
-      gradeTableVals.join(", "),
+      gradeTableMatches,
       matchVal(sorted, /किसिम\s*[:：\-]?/),
       sorted
     ), notHeader);
@@ -1047,31 +1183,31 @@ export function parseDocument(
   } else if (docType === "tax_receipt") {
     const paper = readTaxReceipt(sorted);
     const receiptMatch = layoutOrLabel(paper.receiptNo, tableOrLine(
-      matchTableField(tables, /रसिद\s*नं?\.?\s*[:：\-]?/),
+      matchTableFieldMatch(tables, /रसिद\s*नं?\.?\s*[:：\-]?/),
       matchVal(sorted, /रसिद\s*नं?\.?\s*[:：\-]?/),
       sorted
     ), plotNumber);
-    const fyTableVals = matchTableFieldAll(tables, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/, {
+    const fyTableMatches = matchTableFieldAllMatches(tables, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/, {
       skipSummaryRows: true,
       dedupe: true,
     });
     const fyMatch = layoutOrLabel(paper.fiscalYear, tableOrLine(
-      fyTableVals.join(", "),
+      fyTableMatches,
       matchVal(sorted, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/),
       sorted
     ), readFiscalYear);
     const dateMatch = layoutOrLabel(paper.date, tableOrLine(
-      matchTableField(tables, /मिति\s*[:：\-]?/),
+      matchTableFieldMatch(tables, /मिति\s*[:：\-]?/),
       matchVal(sorted, /मिति\s*[:：\-]?/),
       sorted
     ), (v) => (/[०-९0-9]{4}|[०-९0-9]\s*[./\-]\s*[०-९0-9]/.test(v) ? v : ""));
     const taxpayerMatch = layoutOrLabel(paper.taxpayer, tableOrLine(
-      matchTableField(tables, /(?:करदाताको\s*नाम|नाम\s*थर|बुझाउनेको\s*नाम)\s*[:：\-]?/),
+      matchTableFieldMatch(tables, /(?:करदाताको\s*नाम|नाम\s*थर|बुझाउनेको\s*नाम)\s*[:：\-]?/),
       matchVal(sorted, /(?:करदाताको\s*नाम|नाम\s*थर|बुझाउनेको\s*नाम)\s*[:：\-]?/),
       sorted
     ), notHeader);
     const distMatch = layoutOrLabel(paper.district, tableOrLine(
-      matchTableField(tables, /जिल्ला\s*[:：\-]?/),
+      matchTableFieldMatch(tables, /जिल्ला\s*[:：\-]?/),
       matchVal(sorted, /जिल्ला\s*[:：\-]?/),
       sorted
     ), notHeader);
@@ -1079,7 +1215,7 @@ export function parseDocument(
     const munInlineLine = sorted.find((l) => munInlineRe.test(l.text)) ?? null;
     const munInlineVal = munInlineLine?.text.match(munInlineRe)?.[1] ?? "";
     const munMatch = layoutOrLabel(paper.municipality, tableOrLine(
-      matchTableField(
+      matchTableFieldMatch(
         tables,
         /(?:(?:^|\s)(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका)\s*[:：\-]?|(?:उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?)/
       ),
@@ -1092,20 +1228,20 @@ export function parseDocument(
       ),
       sorted
     ), notHeader);
-    const kittaTableVals = matchTableFieldAll(tables, /कित्ता\s*नं?\.?\s*[:：\-]?/, {
+    const kittaTableMatches = matchTableFieldAllMatches(tables, /कित्ता\s*नं?\.?\s*[:：\-]?/, {
       skipSummaryRows: true,
       dedupe: true,
-    }).filter(plotNumber);
+    }).filter((m) => Boolean(plotNumber(m.value)));
     const kittaMatch = layoutOrLabel(paper.kitta, tableOrLine(
-      kittaTableVals.join(", "),
+      kittaTableMatches,
       matchVal(sorted, /कित्ता\s*नं?\.?\s*[:：\-]?/),
       sorted
     ), plotNumber);
-    const totalTableVal =
-      findTableSummaryTotal(tables, /(?:जम्मा|कुल\s*रकम|कुल)/) ||
-      matchTableField(tables, /(?:जम्मा\s*रकम|जम्मा|कुल\s*रकम|कर\s*रकम|रकम\s*रु\.?)\s*[:：\-]?/);
+    const totalTableMatch =
+      findTableSummaryTotalMatch(tables, /(?:जम्मा|कुल\s*रकम|कुल)/) ??
+      matchTableFieldMatch(tables, /(?:जम्मा\s*रकम|जम्मा|कुल\s*रकम|कर\s*रकम|रकम\s*रु\.?)\s*[:：\-]?/);
     const totalMatch = layoutOrLabel(paper.total, tableOrLine(
-      totalTableVal,
+      totalTableMatch,
       matchVal(sorted, /(?:जम्मा\s*(?:रकम\s*)?(?:रु\.?)?|कुल\s*रकम\s*(?:रु\.?)?|रकम\s*रु\.?)\s*[:：\-]?/),
       sorted
     ), (v) => (v.length < 40 ? readAmount(v) : ""));
@@ -1180,7 +1316,7 @@ export function parseDocument(
     const applicantLine = rawApplicantLine ?? applicantFallback.line;
 
     const panCand = tableOrLine(
-      matchTableField(tables, /(?:स्थायी\s*लेखा\s*नं?\.?|PAN)\s*[:：\-]?/i),
+      matchTableFieldMatch(tables, /(?:स्थायी\s*लेखा\s*नं?\.?|PAN)\s*[:：\-]?/i),
       matchVal(sorted, /(?:स्थायी\s*लेखा\s*नं?\.?|PAN)\s*[:：\-]?/i),
       sorted
     );
@@ -1188,23 +1324,32 @@ export function parseDocument(
     const panFigures = panCand.value.match(/^[^०-९0-9]*((?:[०-९0-9]\s*){9})(?![०-९0-9])/)?.[1].replace(/\s+/g, "");
     const rawPan = panFigures ?? extractCode(panCand.value);
 
-    const tableFyVals = matchTableFieldAll(tables, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/, {
+    const tableFyMatches = matchTableFieldAllMatches(tables, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/, {
       skipSummaryRows: true,
       dedupe: true,
     })
-      .map((v) => extractFy(v))
-      .filter(Boolean);
+      .map((m) => ({ value: extractFy(m.value), cell: m.cell }))
+      .filter((m) => Boolean(m.value));
+    const tableFyVals = tableFyMatches.map((m) => m.value);
     const tableFy = tableFyVals.join(", ");
+    const tableFyCells = tableFyMatches.map((m) => m.cell).filter((c): c is TableCellResult => c !== null);
     const fyLineObj = sorted.find((l) => /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?\s*[०-९0-9]{4}/.test(l.text)) ?? null;
     const fyFallback = matchVal(sorted, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/);
+    const fyFallbackVal = extractFy(fyFallback.value);
+    const fyForLineObj = sorted.find((l) => FY_FOR_RE.test(l.text)) ?? null;
     const rawFy =
       tableFy ||
       (fyLineObj
         ? extractFy(fyLineObj.text.slice(fyLineObj.text.search(/(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)/)))
-        : extractFy(fyFallback.value) || extractFy(sorted.find((l) => FY_FOR_RE.test(l.text))?.text ?? ""));
-    const fyLine = tableFyVals[0]
-      ? sorted.find((l) => l.text.includes(tableFyVals[0])) ?? fyLineObj ?? fyFallback.line
-      : fyLineObj ?? fyFallback.line;
+        : fyFallbackVal || extractFy(fyForLineObj?.text ?? ""));
+    const fyLine = tableFy
+      ? sorted.find((l) => l.text.trim() === tableFy) ??
+        sorted.find((l) => l.text.includes(tableFy)) ??
+        lineFromTableCells(tableFyCells, tableFy) ??
+        (tableFyVals[0] ? sorted.find((l) => l.text.includes(tableFyVals[0])) : null) ??
+        fyLineObj ??
+        fyFallback.line
+      : fyLineObj ?? (fyFallbackVal ? fyFallback.line : fyForLineObj ?? fyFallback.line);
 
     // Issuing Office: Inland Revenue Office / Taxpayer Service Office / Municipality
     const iroLineObj = sorted.find((l) => /आन्तरिक\s*राजस्व\s*कार्यालय/.test(l.text)) ?? null;
@@ -1259,19 +1404,27 @@ export function parseDocument(
     }
 
     // Bottom income / tax table cells: query structured tables FIRST, then fall back to flat LineResult heuristics
-    const incomeTableVals = findTableValuesByHeader(tables, /पारिश्रमिक\s*आय|करयोग्य\s*आय|कुल\s*आय/, {
+    const incomeTableMatches = findTableMatchesByHeader(tables, /पारिश्रमिक\s*आय|करयोग्य\s*आय|कुल\s*आय/, {
       skipSummaryRows: true,
     });
-    const taxPaidTableVals = findTableValuesByHeader(tables, /दाखिला.*आयकर|आयकर\s*रु|जम्मा\s*कर/, {
+    const taxPaidTableMatches = findTableMatchesByHeader(tables, /दाखिला.*आयकर|आयकर\s*रु|जम्मा\s*कर/, {
       skipSummaryRows: true,
     });
+    const incomeTableVals = incomeTableMatches.map((m) => m.value);
+    const taxPaidTableVals = taxPaidTableMatches.map((m) => m.value);
+    const incomeTableCells = incomeTableMatches.map((m) => m.cell).filter((c): c is TableCellResult => c !== null);
+    const taxPaidTableCells = taxPaidTableMatches.map((m) => m.cell).filter((c): c is TableCellResult => c !== null);
     let rawIncome = incomeTableVals.join(", ");
     let rawTaxPaid = taxPaidTableVals.join(", ");
-    let incomeSourceLine: LineResult | null = incomeTableVals[0]
-      ? sorted.find((l) => l.text.trim() === incomeTableVals[0]) ?? null
+    let incomeSourceLine: LineResult | null = rawIncome
+      ? sorted.find((l) => l.text.trim() === rawIncome) ??
+        lineFromTableCells(incomeTableCells, rawIncome) ??
+        (incomeTableVals[0] ? sorted.find((l) => l.text.trim() === incomeTableVals[0]) ?? null : null)
       : null;
-    let taxPaidSourceLine: LineResult | null = taxPaidTableVals[0]
-      ? sorted.find((l) => l.text.trim() === taxPaidTableVals[0]) ?? null
+    let taxPaidSourceLine: LineResult | null = rawTaxPaid
+      ? sorted.find((l) => l.text.trim() === rawTaxPaid) ??
+        lineFromTableCells(taxPaidTableCells, rawTaxPaid) ??
+        (taxPaidTableVals[0] ? sorted.find((l) => l.text.trim() === taxPaidTableVals[0]) ?? null : null)
       : null;
     if (!rawIncome || !rawTaxPaid) {
       const incomeHdr = sorted.find((l) => /पारिश्रमिक\s*आय|करयोग्य\s*आय/.test(l.text));
