@@ -1,6 +1,7 @@
 import type { ExtractedField } from "./docMeta";
 import type { LineResult } from "./ocrClient";
 import {
+  buildTableHeaderIndex,
   ensureTableCells,
   rebuildTableDerived,
   stripMarkdownTables,
@@ -444,22 +445,50 @@ export function computeTablesTranslationFingerprint(params: {
 
 /**
  * Returns the dirty cell keys affected by editing Nepali cell `(row, col)`:
- * - For body cells (`row > 0`), only `"row:col"`.
- * - For header cells (`row === 0`), `"0:col"` plus all non-overridden cells in `[col, col + colSpan)`.
+ * - Always includes `"row:col"`.
+ * - For any header cell in the leading header band (`0 <= row <= lastHeaderRow`), also includes
+ *   all non-overridden cells strictly below `row` whose `col` falls in `[col, col + colSpan)`.
+ * - If `previousTable` is provided, also includes every non-overridden cell whose resolved
+ *   multi-row header context changed (for example, when an edit changes which leading rows qualify
+ *   as headers).
  */
-export function getDirtyCellKeysForEdit(table: TableResult, row: number, col: number): Set<string> {
+export function getDirtyCellKeysForEdit(
+  table: TableResult,
+  row: number,
+  col: number,
+  previousTable?: TableResult
+): Set<string> {
   const dirty = new Set<string>([tableCellKey(row, col)]);
-  if (row !== 0) return dirty;
   const cells = table.cells && table.cells.length > 0 ? table.cells : ensureTableCells(table);
-  const editedHeader = cells.find((c) => c.row === 0 && c.col === col);
-  const span = Math.max(1, editedHeader?.colSpan || 1);
-  const colEnd = col + span;
-  for (let i = 0; i < cells.length; i++) {
-    const c = cells[i];
-    if (c.row > 0 && !c.englishOverridden && c.col >= col && c.col < colEnd) {
-      dirty.add(tableCellKey(c.row, c.col));
+  const headerIndex = buildTableHeaderIndex(cells);
+
+  if (headerIndex.isHeaderRow(row)) {
+    const editedHeader = cells.find((c) => c.row === row && c.col === col);
+    const span = Math.max(1, editedHeader?.colSpan || 1);
+    const colEnd = col + span;
+    for (let i = 0; i < cells.length; i++) {
+      const c = cells[i];
+      if (c.row > row && !c.englishOverridden && c.col >= col && c.col < colEnd) {
+        dirty.add(tableCellKey(c.row, c.col));
+      }
     }
   }
+
+  if (previousTable) {
+    const prevCells =
+      previousTable.cells && previousTable.cells.length > 0
+        ? previousTable.cells
+        : ensureTableCells(previousTable);
+    const prevHeaderIndex = buildTableHeaderIndex(prevCells);
+    for (let i = 0; i < cells.length; i++) {
+      const c = cells[i];
+      if (c.row <= 0 || c.englishOverridden) continue;
+      if (prevHeaderIndex.getHeader(c.row, c.col) !== headerIndex.getHeader(c.row, c.col)) {
+        dirty.add(tableCellKey(c.row, c.col));
+      }
+    }
+  }
+
   return dirty;
 }
 
@@ -473,7 +502,7 @@ export function collectDirtyTableCells(
 ): Set<string>[] {
   return tables.map((tbl) => {
     const cells = tbl.cells && tbl.cells.length > 0 ? tbl.cells : ensureTableCells(tbl);
-    const headerByCol = buildTableHeaderMap(cells);
+    const headerIndex = buildTableHeaderIndex(cells);
     const dirty = new Set<string>();
     for (let i = 0; i < cells.length; i++) {
       const cell = cells[i];
@@ -482,7 +511,7 @@ export function collectDirtyTableCells(
         providerKey: context.providerKey,
         district: context.district,
         entitySignature: context.entitySignature,
-        header: cell.row > 0 ? headerByCol.get(cell.col) : undefined,
+        header: headerIndex.getHeader(cell.row, cell.col),
         text: cell.text,
       });
       if (cell.translationProvenance !== expected) {
@@ -520,7 +549,7 @@ export function mergeTranslatedTables(
     }
 
     const curCells = ensureTableCells(curTbl);
-    const headerByCol = provenanceContext ? buildTableHeaderMap(curCells) : null;
+    const headerIndex = provenanceContext ? buildTableHeaderIndex(curCells) : null;
     let tableChanged = false;
     const nextCells = curCells.map((cell) => {
       if (cell.englishOverridden) return cell;
@@ -529,12 +558,12 @@ export function mergeTranslatedTables(
         return cell;
       }
       const nextProvenance =
-        provenanceContext && headerByCol
+        provenanceContext && headerIndex
           ? computeTableCellProvenance({
               providerKey: provenanceContext.providerKey,
               district: provenanceContext.district,
               entitySignature: provenanceContext.entitySignature,
-              header: cell.row > 0 ? headerByCol.get(cell.col) : undefined,
+              header: headerIndex.getHeader(cell.row, cell.col),
               text: cell.text,
             })
           : match.translationProvenance;
