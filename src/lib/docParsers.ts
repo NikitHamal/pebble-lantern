@@ -16,7 +16,7 @@ import {
   snapDistrict,
 } from "./nepaliGazetteer";
 import { repairCardLabels } from "./cardLabels";
-import { cardName, cardNumber, cardPlace, cardSex, cardType, cardWard, officePlace } from "./cardValues";
+import { cardDate, cardName, cardNumber, cardPlace, cardSex, cardType, cardWard, officePlace } from "./cardValues";
 import { normalizeFieldValue } from "./fieldNormalizer";
 
 import {
@@ -671,7 +671,7 @@ export function parseDocument(
           .map((l) => l.text.match(/महिना[\s.]*([०-९0-9]{1,2})(?![०-९0-9])/)?.[1])
           .find(Boolean)
       : null;
-    const rawDob = oldDob ? `साल: ${oldDob[1]} महिना: ${oldDob[2]}${oldDay ? ` गते: ${oldDay}` : ""}` : dobMatch.value;
+    const rawDob = oldDob ? `साल: ${oldDob[1]} महिना: ${oldDob[2]}${oldDay ? ` गते: ${oldDay}` : ""}` : cardDate(dobMatch.value);
     const backJoined = backLines.map((l) => l.text).join(" ");
     const backDobMatch = backJoined.match(/Ye\s*ar\s*[:.\-\s]*(\d{4}).*?Month\s*[:.\-\s]*([A-Za-z0-9]+).*?Day\s*[:.\-\s]*(\d{1,2})/i);
     const backDobAd = backDobMatch
@@ -785,7 +785,7 @@ export function parseDocument(
     );
     const rawDesig = desigMatch.value;
     const issueMatch = matchVal(sorted, /जारी\s*मिति\s*[:：\-/]?/);
-    const rawIssue = issueMatch.value;
+    const rawIssue = cardDate(issueMatch.value);
 
     const titleCaseEn = (s: string) => s.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
     const nameNorm = normalizeFieldValue("fullName", rawNameNe).patch;
