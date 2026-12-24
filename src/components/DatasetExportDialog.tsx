@@ -18,6 +18,61 @@ const CONSENT_LABELS: Record<SelectableConsentStatus, string> = {
   commercial_approved: "Approved for commercial training",
 };
 
+const PREFERRED_COMMERCIAL_LICENSE_ORDER = [
+  "LicenseRef-FirstParty-ClientData",
+  "LicenseRef-FirstParty-Synthetic",
+  "CC-BY-4.0",
+  "CC0-1.0",
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "OFL-1.1",
+] as const;
+
+const COMMERCIAL_LICENSE_LABELS: Record<string, string> = {
+  "LicenseRef-FirstParty-ClientData": "Client data",
+  "LicenseRef-FirstParty-Synthetic": "Synthetic data",
+  "CC-BY-4.0": "Attribution 4.0",
+  "CC0-1.0": "Public domain",
+  MIT: "MIT License",
+  "Apache-2.0": "Apache 2.0",
+  "BSD-2-Clause": "BSD 2-Clause",
+  "BSD-3-Clause": "BSD 3-Clause",
+  "OFL-1.1": "Open Font License 1.1",
+};
+
+export interface CommercialLicenseOption {
+  spdx: string;
+  label: string;
+}
+
+export function formatCommercialLicenseOption(spdx: string): string {
+  const description = COMMERCIAL_LICENSE_LABELS[spdx];
+  return description ? `${spdx} — ${description}` : spdx;
+}
+
+export function getCommercialLicenseOptions(
+  allowlist: readonly string[] = COMMERCIAL_ALLOWLIST_LICENSES
+): CommercialLicenseOption[] {
+  const allowlistSet = new Set(allowlist);
+  const ordered: string[] = [];
+  for (const spdx of PREFERRED_COMMERCIAL_LICENSE_ORDER) {
+    if (allowlistSet.has(spdx)) {
+      ordered.push(spdx);
+    }
+  }
+  for (const spdx of allowlist) {
+    if (!ordered.includes(spdx)) {
+      ordered.push(spdx);
+    }
+  }
+  return ordered.map((spdx) => ({
+    spdx,
+    label: formatCommercialLicenseOption(spdx),
+  }));
+}
+
 export interface DatasetExportDialogProps {
   open: boolean;
   verifiedCount: number;
@@ -116,9 +171,9 @@ export function DatasetExportDialog({
                 className="control-input mt-1 font-normal"
               >
                 <option value={DEFAULT_EXPORT_LICENSE_STATUS}>Choose a license</option>
-                {COMMERCIAL_ALLOWLIST_LICENSES.map((lic) => (
-                  <option key={lic} value={lic}>
-                    {lic}
+                {getCommercialLicenseOptions().map(({ spdx, label }) => (
+                  <option key={spdx} value={spdx}>
+                    {label}
                   </option>
                 ))}
               </select>
