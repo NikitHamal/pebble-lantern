@@ -69,16 +69,15 @@ export const COMMERCIAL_CONSENT_STATUSES: ReadonlySet<ConsentStatus> = new Set([
 ]);
 
 export const COMMERCIAL_ALLOWLIST_LICENSES = [
-  "proprietary-consented",
-  "CC-BY-4.0",
+  "LicenseRef-FirstParty-ClientData",
+  "LicenseRef-FirstParty-Synthetic",
   "CC0-1.0",
-  "CC-BY-3.0",
   "MIT",
-  "Apache-2.0",
   "BSD-2-Clause",
   "BSD-3-Clause",
-  "ISC",
-  "Unlicense",
+  "Apache-2.0",
+  "CC-BY-4.0",
+  "OFL-1.1",
 ] as const;
 
 export type CommercialAllowlistLicense = (typeof COMMERCIAL_ALLOWLIST_LICENSES)[number];
@@ -120,7 +119,7 @@ export function validateExportSelection(selection: DatasetExportSelection): {
     return {
       valid: false,
       commercialEligible: false,
-      error: "Select an allowlisted commercial license (such as proprietary-consented or CC-BY-4.0).",
+      error: "Select an allowlisted commercial license (such as LicenseRef-FirstParty-ClientData or CC-BY-4.0).",
     };
   }
   if (!selection.commercialConsentConfirmed) {

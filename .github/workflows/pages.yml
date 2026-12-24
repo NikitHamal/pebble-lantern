@@ -29,6 +29,8 @@ jobs:
       - name: Install & Build
         run: |
           npm ci
+          npm run license:check
+          npm run allowlist:check
           npm test
           npm run build
 

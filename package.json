@@ -12,7 +12,8 @@
     "check": "npm run test && npm run build",
     "assets:setup": "node scripts/setup-assets.mjs",
     "assets:verify": "node scripts/setup-assets.mjs --verify",
-    "license:check": "node scripts/check-licenses.mjs"
+    "license:check": "node scripts/check-licenses.mjs",
+    "allowlist:check": "node scripts/check-export-allowlist.mjs"
   },
   "dependencies": {
     "@fontsource/crimson-pro": "^5.3.1",

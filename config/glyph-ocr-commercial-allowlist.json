@@ -1,0 +1,16 @@
+{
+  "source": "glyph-ocr/config/dataset_registry.json",
+  "schema_version": "1.0",
+  "audit_date": "2026-12-20",
+  "commercial_allowlist_spdx": [
+    "CC0-1.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Apache-2.0",
+    "CC-BY-4.0",
+    "OFL-1.1",
+    "LicenseRef-FirstParty-ClientData",
+    "LicenseRef-FirstParty-Synthetic"
+  ]
+}

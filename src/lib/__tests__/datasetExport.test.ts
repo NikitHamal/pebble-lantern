@@ -821,7 +821,7 @@ describe("buildActiveLearningBundle", () => {
 
     const bundle = await buildActiveLearningBundle(pageInputs, mockEncoder, {
       consentStatus: "user_consented",
-      licenseStatus: "proprietary-consented",
+      licenseStatus: "LicenseRef-FirstParty-ClientData",
     });
 
     expect(bundle.failedPages).toEqual([]);
@@ -855,7 +855,7 @@ describe("buildActiveLearningBundle", () => {
     expect(metaEntries).toHaveLength(TOTAL_PAGES * 2);
     for (const entry of metaEntries) {
       expect(entry.consentStatus).toBe("user_consented");
-      expect(entry.licenseStatus).toBe("proprietary-consented");
+      expect(entry.licenseStatus).toBe("LicenseRef-FirstParty-ClientData");
     }
   });
 
@@ -943,9 +943,21 @@ describe("buildActiveLearningBundle", () => {
       }).valid
     ).toBe(false);
 
-    // Commercial consent with allowlisted license + explicit confirmation passes
-    for (const lic of ["proprietary-consented", "CC-BY-4.0"]) {
-      expect(COMMERCIAL_ALLOWLIST_LICENSES).toContain(lic);
+    const expectedRegistryLicenses = [
+      "LicenseRef-FirstParty-ClientData",
+      "LicenseRef-FirstParty-Synthetic",
+      "CC0-1.0",
+      "MIT",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "Apache-2.0",
+      "CC-BY-4.0",
+      "OFL-1.1",
+    ];
+    expect(COMMERCIAL_ALLOWLIST_LICENSES).toEqual(expectedRegistryLicenses);
+
+    // Commercial consent with any allowlisted registry license + explicit confirmation passes
+    for (const lic of expectedRegistryLicenses) {
       expect(
         validateExportSelection({
           consentStatus: "user_consented",
@@ -953,6 +965,21 @@ describe("buildActiveLearningBundle", () => {
           commercialConsentConfirmed: true,
         })
       ).toEqual({ valid: true, commercialEligible: true });
+    }
+
+    // Legacy or non-registry licenses rejected by glyph-ocr must fail validation
+    for (const rejected of ["proprietary-consented", "CC-BY-3.0", "ISC", "Unlicense"]) {
+      expect(COMMERCIAL_ALLOWLIST_LICENSES).not.toContain(rejected);
+      const result = validateExportSelection({
+        consentStatus: "user_consented",
+        licenseStatus: rejected,
+        commercialConsentConfirmed: true,
+      });
+      expect(result.valid).toBe(false);
+      expect(result.commercialEligible).toBe(false);
+      expect(result.error).toContain("LicenseRef-FirstParty-ClientData");
+      expect(result.error).toContain("CC-BY-4.0");
+      expect(result.error).not.toContain("proprietary-consented");
     }
   });
 
