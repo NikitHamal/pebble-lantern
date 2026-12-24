@@ -145,8 +145,8 @@ describe("ocr.worker width-masked dual-input batching and legacy fallback", () =
       // Primary pass: 1 batched call of size 3; Retry pass: 1 batched call of size 3
       expect(recorded).toHaveLength(2);
       expect(recorded[0].dims[0]).toBe(3);
-      expect(recorded[0].widths).toEqual([160n, 176n, 192n]);
-      expect(recorded[0].dims[3]).toBe(192);
+      expect(recorded[0].widths).toEqual([146n, 159n, 173n]);
+      expect(recorded[0].dims[3]).toBe(173);
       expect(recorded[1].dims[0]).toBe(3);
       expect(recorded[1].widths.length).toBe(3);
     } finally {
@@ -230,7 +230,7 @@ describe("ocr.worker width-masked dual-input batching and legacy fallback", () =
 
         const model = { session, chars, groups, geo };
         const page = makeBlankPage(400, 200);
-        // Primary outWs: 240, 248, 256; Retry outWs: 203, 208, 213 (all > 160)
+        // Primary outWs: 213, 219, 226; Retry outWs: 203, 208, 213 (all > 160)
         const boxes: Box[] = [
           [10, 10, 150, 40],
           [10, 60, 155, 40],
@@ -252,7 +252,7 @@ describe("ocr.worker width-masked dual-input batching and legacy fallback", () =
           expect(call.dims[0]).toBe(1);
           expect(call.widths).toHaveLength(1);
         }
-        expect(recorded.slice(0, 3).map((c) => c.dims[3])).toEqual([240, 248, 256]);
+        expect(recorded.slice(0, 3).map((c) => c.dims[3])).toEqual([213, 219, 226]);
         expect(recorded.slice(3, 6).map((c) => c.dims[3])).toEqual([203, 208, 213]);
       }
     } finally {
@@ -290,7 +290,7 @@ describe("ocr.worker width-masked dual-input batching and legacy fallback", () =
 
       const model = { session, chars, groups, geo };
       const page = makeBlankPage(400, 200);
-      // Primary outWs: 120, 123 (<= 126 -> batched), 144 (> 126 -> separate bucket)
+      // Primary outWs: 113, 115 (batched), 133 (more than 5% wider -> separate bucket)
       // Retry outWs: 123, 125 (<= 129.15 -> batched), 139 (> 129.15 -> separate bucket)
       const boxes: Box[] = [
         [10, 10, 75, 40],
@@ -309,13 +309,37 @@ describe("ocr.worker width-masked dual-input batching and legacy fallback", () =
       expect(results).not.toBeNull();
       expect(results).toHaveLength(3);
       expect(recorded).toHaveLength(4);
-      expect(recorded[0].widths).toEqual([120n, 123n]);
-      expect(recorded[1].widths).toEqual([144n]);
+      expect(recorded[0].widths).toEqual([113n, 115n]);
+      expect(recorded[1].widths).toEqual([133n]);
       expect(recorded[2].widths).toEqual([123n, 125n]);
       expect(recorded[3].widths).toEqual([139n]);
     } finally {
       ort.env.wasm.numThreads = prevThreads;
     }
+  });
+
+  it("shows the model a little of the page above, below and beside a line, but only the cell's own part of a table", async () => {
+    const seen: number[] = [];
+    const session = {
+      inputNames: ["image", "widths"],
+      outputNames: ["logits"],
+      run: vi.fn(async (feeds: Record<string, ort.Tensor>) => {
+        const [B, , , W] = feeds.image.dims;
+        seen.push(Math.min(...(feeds.image.data as Float32Array)));
+        const T = Math.ceil(W / 4);
+        return {
+          logits: { dims: [B, T, chars.length + 1], data: makeLogits(B, T, chars.length + 1, 2, true), dispose: vi.fn() } as unknown as ort.Tensor,
+        };
+      }),
+    } as unknown as ort.InferenceSession;
+    const page = makeBlankPage(400, 200);
+    // A vowel sign two pixels above the box.
+    for (let x = 40; x < 80; x++) for (let y = 47; y < 49; y++) page[y * 400 + x] = 0;
+    for (const isTableCell of [false, true]) {
+      await recognizeBoxes({ session, chars, groups, geo }, page, 400, 200, [{ box: [20, 50, 120, 40], isTableCell, padding: UNPADDED_CROP }], 0);
+    }
+    expect(seen[0]).toBeLessThan(0.5);
+    expect(seen[1]).toBeGreaterThan(0.9);
   });
 
   it("falls back to unpadded batch-1 execution in recognizeBoxes for legacy single-input sessions", async () => {
@@ -368,6 +392,6 @@ describe("ocr.worker width-masked dual-input batching and legacy fallback", () =
       expect(call.dims[0]).toBe(1);
     }
     // Primary widths match exact crop outWs without padding to bucket max
-    expect(recorded.slice(0, 3).map((c) => c.dims[3])).toEqual([160, 176, 192]);
+    expect(recorded.slice(0, 3).map((c) => c.dims[3])).toEqual([146, 159, 173]);
   });
 });

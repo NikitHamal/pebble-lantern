@@ -1117,6 +1117,17 @@ async function recognizeBox(
   };
 }
 
+/** Detected boxes sit tight on the letters and cut vowel signs above and below them. */
+const LINE_MARGIN = { x: 0.12, y: 0.1 };
+
+function withMargin([x, y, w, h]: Box, W: number, H: number, sides: boolean): Box {
+  const mx = sides ? LINE_MARGIN.x * h : 0;
+  const my = LINE_MARGIN.y * h;
+  const x0 = Math.max(0, x - mx);
+  const y0 = Math.max(0, y - my);
+  return [x0, y0, Math.min(W, x + w + mx) - x0, Math.min(H, y + h + my) - y0];
+}
+
 type BatchBoxInput = {
   box: Box;
   isTableCell: boolean;
@@ -1127,6 +1138,8 @@ type BatchBoxInput = {
 type LeafCrop = {
   leafIdx: number;
   box: Box;
+  /** The part of the page given to the model: the box with a little paper around it. */
+  crop: Box;
   outW: number;
   isTableCell: boolean;
   padding: CropPadding;
@@ -1165,10 +1178,12 @@ export async function recognizeBoxes(
       const pieceBounds = bounds ? intersectBoxes(piece, bounds) : piece;
       const leafIdx = leaves.length;
       leafIndices.push(leafIdx);
+      const crop = isTableCell ? piece : withMargin(piece, W, H, pieces.length === 1);
       leaves.push({
         leafIdx,
         box: piece,
-        outW: computeOutWidth(piece[2], piece[3], m.geo),
+        crop,
+        outW: computeOutWidth(crop[2], crop[3], m.geo),
         isTableCell,
         padding,
         bounds: pieceBounds,
@@ -1188,7 +1203,7 @@ export async function recognizeBoxes(
   for (const bucket of buckets) {
     if (latestJobId !== jobId) return null;
     const resized = bucket.items.map((leaf) => {
-      const [x, y, w, h] = leaf.box;
+      const [x, y, w, h] = leaf.crop;
       return {
         data: resizeRegion(gray, W, H, x, y, w, h, leaf.outW, geoH, 250),
         outW: leaf.outW,

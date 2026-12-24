@@ -16,6 +16,7 @@ import {
   snapDistrict,
   snapMunicipality,
   snapPersonName,
+  transliterateDeva,
 } from "./nepaliGazetteer";
 import { applyLegalGlossaryOnly, translateLegalPhrase } from "./nepaliLegalGlossary";
 
@@ -238,6 +239,15 @@ export function normalizeFieldValue(
   if (DIGITS_ONLY_KEYS.has(fieldKey)) {
     const digits = neDigitsToAscii(val).replace(/[^\d]/g, "");
     patch.english = digits || toCleanEnglish(val);
+    return { patch };
+  }
+
+  if (fieldKey === "sheetNo" || fieldKey === "kittaNo") {
+    // Map sheets are lettered: "१ख" is "1Kha".
+    patch.english = neDigitsToAscii(val)
+      .replace(/(\d)\s*।\s*(?=[\u0900-\u0963])/g, "$1")
+      .replace(/[\u0900-\u0963]+/g, (s) => (/^[\u0915-\u0939]$/.test(s) ? transliterateDeva(`${s}ा`) : transliterateDeva(s)))
+      .replace(/\s*\/\s*/g, "/");
     return { patch };
   }
 
