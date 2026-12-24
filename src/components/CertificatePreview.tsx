@@ -1,7 +1,7 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { DOC_META, type DocType, type ExtractedField } from "../lib/docMeta";
 import type { TableResult } from "../lib/ocrClient";
-import { ensureTableCells } from "../lib/table";
+import { ensureTableCells, resolveCellEnglishText } from "../lib/table";
 import type { ExportScope } from "../lib/export";
 import {
   mergePageFields,
@@ -60,6 +60,17 @@ function extractDateParts(segment: string): DateParts {
   return EMPTY_DATE_PARTS;
 }
 
+const AD_MARKER_RE = /\bA\.?\s*D\.?\b/i;
+const BS_MARKER_RE = /\bB\.?\s*S\.?\b/i;
+
+function detectExplicitCalendar(segment: string): "bs" | "ad" | null {
+  const hasBs = BS_MARKER_RE.test(segment);
+  const hasAd = AD_MARKER_RE.test(segment);
+  if (hasBs && !hasAd) return "bs";
+  if (hasAd && !hasBs) return "ad";
+  return null;
+}
+
 export function splitDualDateParts(raw: string): { bs: DateParts; ad: DateParts } {
   const text = raw.trim();
   if (!text) return { bs: EMPTY_DATE_PARTS, ad: EMPTY_DATE_PARTS };
@@ -68,16 +79,40 @@ export function splitDualDateParts(raw: string): { bs: DateParts; ad: DateParts 
   if (parenMatch) {
     const before = text.slice(0, parenMatch.index).trim();
     const inside = parenMatch[1].trim();
+    const beforeParts = extractDateParts(before);
+    const insideParts = extractDateParts(inside);
+
+    const beforeCal = detectExplicitCalendar(before);
+    const insideCal = detectExplicitCalendar(inside);
+
+    if (
+      (beforeCal === "ad" && insideCal !== "ad") ||
+      (insideCal === "bs" && beforeCal !== "bs")
+    ) {
+      return { bs: insideParts, ad: beforeParts };
+    }
+    if (beforeCal === "bs" || insideCal === "ad") {
+      return { bs: beforeParts, ad: insideParts };
+    }
+
+    const beforeYr = parseInt(beforeParts.year, 10);
+    const insideYr = parseInt(insideParts.year, 10);
+    const beforeIsBs = Number.isFinite(beforeYr) && beforeYr >= BS_UNAMBIGUOUS_YEAR_MIN;
+    const insideIsBs = Number.isFinite(insideYr) && insideYr >= BS_UNAMBIGUOUS_YEAR_MIN;
+    if (insideIsBs && !beforeIsBs) {
+      return { bs: insideParts, ad: beforeParts };
+    }
+
     return {
-      bs: extractDateParts(before),
-      ad: extractDateParts(inside),
+      bs: beforeParts,
+      ad: insideParts,
     };
   }
 
-  if (/\bA\.?\s*D\.?\b/i.test(text)) {
+  if (AD_MARKER_RE.test(text)) {
     return { bs: EMPTY_DATE_PARTS, ad: extractDateParts(text) };
   }
-  if (/\bB\.?\s*S\.?\b/i.test(text)) {
+  if (BS_MARKER_RE.test(text)) {
     return { bs: extractDateParts(text), ad: EMPTY_DATE_PARTS };
   }
 
@@ -89,10 +124,12 @@ export function splitDualDateParts(raw: string): { bs: DateParts; ad: DateParts 
   return { bs: EMPTY_DATE_PARTS, ad: parts };
 }
 
-function getTranslatedCellText(cell: { text: string; english?: string }): string {
-  const en = cell.english?.trim();
-  if (en) return en;
-  return cell.text?.trim() || "";
+function getTranslatedCellText(cell: {
+  text: string;
+  english?: string;
+  englishOverridden?: boolean;
+}): string {
+  return resolveCellEnglishText(cell).trim();
 }
 
 function getScheduleHeading(docType: DocType, index: number, total: number): string {
