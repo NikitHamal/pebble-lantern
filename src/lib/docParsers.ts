@@ -1172,12 +1172,29 @@ export function parseDocument(
     const rawDateMatch = dateCand.value.match(/([०-९0-9]{4}\s*[./\-]\s*[०-९0-9]{1,2}\s*[./\-]\s*[०-९0-9]{1,2})/);
     const rawDate = rawDateMatch ? rawDateMatch[1].replace(/\s+/g, "") : dateCand.value;
 
-    const rawApplicantLine = sorted.find((l) => /^(?:श्री|सुश्री|करदाता(?!\s*सेवा)|नाम\s*थर)\s*[:：\-]?\s*\S/.test(l.text.trim())) ?? null;
-    const applicantFallback = matchVal(sorted, /(?:नाम\s*थर|श्री|सुश्री|करदाता(?!\s*सेवा))\s*[:：\-]?/);
-    const rawApplicant = rawApplicantLine
-      ? rawApplicantLine.text.trim().replace(/^(?:श्री|सुश्री|करदाताको\s*नाम|करदाता|नाम\s*थर)\s*[:：\-]?\s*/, "")
-      : applicantFallback.value;
-    const applicantLine = rawApplicantLine ?? applicantFallback.line;
+    const isApplicantValue = (v: string) => Boolean(v.trim()) && !/कार्यालय|अधिकृत/.test(v);
+    const applicantMatch = firstMatch(
+      matchVal(
+        sorted,
+        /(?:करदाताको\s*नाम(?:\s*थर)?|निवेदकको\s*नाम(?:\s*थर)?|नाम\s*थर|निवेदक)(?![\u0900-\u0963])\s*[:：\-]?/,
+        undefined,
+        isApplicantValue
+      ),
+      matchVal(
+        sorted,
+        /(?:^|\s)करदाता(?![\u0900-\u0963])\s*[:：\-]/,
+        undefined,
+        isApplicantValue
+      ),
+      matchVal(
+        sorted,
+        /(?:^|\s)(?:श्रीमती|सुश्री|श्री)(?![\u0900-\u0963])\s*[:：.\-]?/,
+        undefined,
+        isApplicantValue
+      )
+    );
+    const rawApplicant = applicantMatch.value;
+    const applicantLine = applicantMatch.line;
 
     const panCand = tableOrLine(
       matchTableField(tables, /(?:स्थायी\s*लेखा\s*नं?\.?|PAN)\s*[:：\-]?/i),
@@ -1220,8 +1237,8 @@ export function parseDocument(
     // "जिल्ला: <District>", or a known district in address lines. The letter's text names the employer's.
     let rawDist = "";
     let distSourceLine: LineResult | null = null;
-    const address = rawApplicantLine && sorted.find(
-      (l) => l !== rawApplicantLine && l.box[1] > rawApplicantLine.box[1] && l.box[1] - rawApplicantLine.box[1] < rawApplicantLine.box[3] * 3 &&
+    const address = applicantLine && sorted.find(
+      (l) => l !== applicantLine && l.box[1] > applicantLine.box[1] && l.box[1] - applicantLine.box[1] < applicantLine.box[3] * 3 &&
         /^[\u0900-\u0963.\s]+[-–]\s*[०-९0-9]{1,2}\s*,/.test(l.text.trim())
     );
     const addressDistrict = address?.text.split(",")[1]?.replace(/\(.*$/, "").trim() ?? "";
@@ -1309,7 +1326,7 @@ export function parseDocument(
       { key: "refNo", label: "Reference / Cert. No.", labelNe: "च.नं. / नं.", nepali: refNorm.nepali, english: refNorm.english, ...provenanceFrom(refLine, rawRef), group: "office" },
       { key: "dispatchNo", label: "Dispatch / Patra Sankhya", labelNe: "प.सं.", nepali: dispatchNorm.nepali, english: dispatchNorm.english, ...provenanceFrom(dispatchLine, rawDispatch), group: "office" },
       { key: "issueDate", label: "Certificate Date", labelNe: "मिति", nepali: dateNorm.nepali, english: dateNorm.english, ...provenanceFrom(dateCand.line, rawDate), badge: dateNorm.badge, group: "office" },
-      { key: "applicantName", label: "Applicant / Entity Name", labelNe: "निवेदक / करदाताको नाम", nepali: nameNorm.nepali, english: nameNorm.english, snapped: nameNorm.snapped, rawOcr: rawApplicant, ...provenanceFrom(applicantLine, rawApplicant), group: "identity" },
+      { key: "applicantName", label: "Applicant / Entity Name", labelNe: "निवेदक / करदाताको नाम", nepali: nameNorm.nepali, english: nameNorm.english, snapped: nameNorm.snapped, rawOcr: rawApplicant, ...provenanceFrom(applicantLine, rawApplicant, applicantMatch), group: "identity" },
       { key: "panNo", label: "PAN Number", labelNe: "स्थायी लेखा नं.", nepali: panNorm.nepali, english: panNorm.english, ...provenanceFrom(panCand.line, rawPan), group: "financial" },
       { key: "fiscalYear", label: "Cleared Fiscal Year(s)", labelNe: "आर्थिक वर्ष", nepali: fyNorm.nepali, english: fyNorm.english, ...provenanceFrom(fyLine, rawFy), group: "financial" },
       { key: "taxableIncome", label: "Remuneration / Income (NPR)", labelNe: "पारिश्रमिक आय रु.", nepali: incomeNorm.nepali, english: incomeNorm.english, ...provenanceFrom(incomeSourceLine, rawIncome), group: "financial" },
