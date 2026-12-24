@@ -711,6 +711,8 @@ function findTableSummaryTotalMatch(tables: TableResult[], labelRegex: RegExp): 
   return null;
 }
 
+const joinAmount = (value: string) => value.replace(/([०-९0-9])\s+(?=[०-९0-9]{2},)/g, "$1");
+
 /** Column headers and other labels that a label search can pick up as the value next to it. */
 const HEADER_WORDS_RE = /किसि?म|वर्ग|कित्ता|शीट|सिट|जग्गाको|हकहिस्सा|नागरि?कता|विवरण|कैफियत|मूल्य|सम्पत्ति|भू?मी?िकर/;
 const notHeader = (value: string) => (HEADER_WORDS_RE.test(value) || value.length > 60 ? "" : value.replace(/^[\s/.:\-]+/, ""));
@@ -1280,6 +1282,8 @@ export function parseDocument(
       const m = s.match(/([०-९0-9]{4}\s*[./\-]\s*[०-९0-9]{2,4})/);
       return m ? m[1].replace(/\s+/g, "") : "";
     };
+    // "आ.व" can end the line before the year it belongs to.
+    const FY_FOR_RE = /^[०-९0-9]{4}\s*[./\-]\s*[०-९0-9]{2,4}\s*को\s*लागि/;
     const extractCode = (s: string) => {
       const m = s.match(/([०-९0-9][०-९0-9\-./]{1,22})/);
       return m ? m[1].replace(/\s+/g, "") : "";
@@ -1304,8 +1308,8 @@ export function parseDocument(
     const rawDateMatch = dateCand.value.match(/([०-९0-9]{4}\s*[./\-]\s*[०-९0-9]{1,2}\s*[./\-]\s*[०-९0-9]{1,2})/);
     const rawDate = rawDateMatch ? rawDateMatch[1].replace(/\s+/g, "") : dateCand.value;
 
-    const rawApplicantLine = sorted.find((l) => /^(?:श्री|सुश्री|करदाता|नाम\s*थर)\s*[:：\-]?\s*\S/.test(l.text.trim())) ?? null;
-    const applicantFallback = matchVal(sorted, /(?:नाम\s*थर|श्री|सुश्री|करदाता)\s*[:：\-]?/);
+    const rawApplicantLine = sorted.find((l) => /^(?:श्री|सुश्री|करदाता(?!\s*सेवा)|नाम\s*थर)\s*[:：\-]?\s*\S/.test(l.text.trim())) ?? null;
+    const applicantFallback = matchVal(sorted, /(?:नाम\s*थर|श्री|सुश्री|करदाता(?!\s*सेवा))\s*[:：\-]?/);
     const rawApplicant = rawApplicantLine
       ? rawApplicantLine.text.trim().replace(/^(?:श्री|सुश्री|करदाताको\s*नाम|करदाता|नाम\s*थर)\s*[:：\-]?\s*/, "")
       : applicantFallback.value;
@@ -1316,7 +1320,9 @@ export function parseDocument(
       matchVal(sorted, /(?:स्थायी\s*लेखा\s*नं?\.?|PAN)\s*[:：\-]?/i),
       sorted
     );
-    const rawPan = (neDigitsToAscii(panCand.value).match(/\d{9}/) ? panCand.value.match(/[०-९0-9]{9}/)?.[0] || panCand.value : extractCode(panCand.value));
+    // The nine figures are often printed in groups.
+    const panFigures = panCand.value.match(/^[^०-९0-9]*((?:[०-९0-9]\s*){9})(?![०-९0-9])/)?.[1].replace(/\s+/g, "");
+    const rawPan = panFigures ?? extractCode(panCand.value);
 
     const tableFyMatches = matchTableFieldAllMatches(tables, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/, {
       skipSummaryRows: true,
@@ -1329,11 +1335,13 @@ export function parseDocument(
     const tableFyCells = tableFyMatches.map((m) => m.cell).filter((c): c is TableCellResult => c !== null);
     const fyLineObj = sorted.find((l) => /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?\s*[०-९0-9]{4}/.test(l.text)) ?? null;
     const fyFallback = matchVal(sorted, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/);
+    const fyFallbackVal = extractFy(fyFallback.value);
+    const fyForLineObj = sorted.find((l) => FY_FOR_RE.test(l.text)) ?? null;
     const rawFy =
       tableFy ||
       (fyLineObj
         ? extractFy(fyLineObj.text.slice(fyLineObj.text.search(/(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)/)))
-        : extractFy(fyFallback.value));
+        : fyFallbackVal || extractFy(fyForLineObj?.text ?? ""));
     const fyLine = tableFy
       ? sorted.find((l) => l.text.trim() === tableFy) ??
         sorted.find((l) => l.text.includes(tableFy)) ??
@@ -1341,7 +1349,7 @@ export function parseDocument(
         (tableFyVals[0] ? sorted.find((l) => l.text.includes(tableFyVals[0])) : null) ??
         fyLineObj ??
         fyFallback.line
-      : fyLineObj ?? fyFallback.line;
+      : fyLineObj ?? (fyFallbackVal ? fyFallback.line : fyForLineObj ?? fyFallback.line);
 
     // Issuing Office: Inland Revenue Office / Taxpayer Service Office / Municipality
     const iroLineObj = sorted.find((l) => /आन्तरिक\s*राजस्व\s*कार्यालय/.test(l.text)) ?? null;
@@ -1353,10 +1361,20 @@ export function parseDocument(
     const rawOfficeLine = iroLine || tsoLine || munLine;
     const officeSourceLine = iroLineObj ?? tsoLineObj ?? munLineObj;
 
-    // District: match "<District> जिल्ला", explicit "जिल्ला: <District>", or known district in address lines
+    // District: the one in the address under the applicant's name, "<District> जिल्ला", explicit
+    // "जिल्ला: <District>", or a known district in address lines. The letter's text names the employer's.
     let rawDist = "";
     let distSourceLine: LineResult | null = null;
-    for (const l of sorted) {
+    const address = rawApplicantLine && sorted.find(
+      (l) => l !== rawApplicantLine && l.box[1] > rawApplicantLine.box[1] && l.box[1] - rawApplicantLine.box[1] < rawApplicantLine.box[3] * 3 &&
+        /^[\u0900-\u0963.\s]+[-–]\s*[०-९0-9]{1,2}\s*,/.test(l.text.trim())
+    );
+    const addressDistrict = address?.text.split(",")[1]?.replace(/\(.*$/, "").trim() ?? "";
+    if (address && addressDistrict && snapDistrict(addressDistrict, { exactOnly: true }).meta) {
+      rawDist = addressDistrict;
+      distSourceLine = address;
+    }
+    for (const l of rawDist ? [] : sorted) {
       const mAfter = l.text.match(/जिल्ला\s*[:：\-]\s*([\u0900-\u097F]{2,20})/);
       if (mAfter) {
         rawDist = mAfter[1];
@@ -1425,6 +1443,10 @@ export function parseDocument(
       }
     }
 
+    // A stamp or a wide gap can put a space inside an amount.
+    rawIncome = joinAmount(rawIncome);
+    rawTaxPaid = joinAmount(rawTaxPaid);
+
     const distNorm = normalizeFieldValue("district", rawDist).patch;
     const officeNorm = normalizeFieldValue("municipality", rawOfficeLine, { district: distNorm.english }).patch;
     const nameNorm = normalizeFieldValue("applicantName", rawApplicant).patch;
@@ -1433,8 +1455,8 @@ export function parseDocument(
     const dateNorm = normalizeFieldValue("issueDate", rawDate).patch;
     const panNorm = normalizeFieldValue("panNo", rawPan).patch;
     const fyNorm = normalizeMultiFieldValues("fiscalYear", tableFyVals.length > 1 ? tableFyVals : [rawFy]);
-    const incomeNorm = normalizeMultiFieldValues("taxableIncome", incomeTableVals.length > 1 ? incomeTableVals : [rawIncome]);
-    const taxPaidNorm = normalizeMultiFieldValues("taxPaid", taxPaidTableVals.length > 1 ? taxPaidTableVals : [rawTaxPaid]);
+    const incomeNorm = normalizeMultiFieldValues("taxableIncome", incomeTableVals.length > 1 ? incomeTableVals.map(joinAmount) : [rawIncome]);
+    const taxPaidNorm = normalizeMultiFieldValues("taxPaid", taxPaidTableVals.length > 1 ? taxPaidTableVals.map(joinAmount) : [rawTaxPaid]);
 
     fields = [
       { key: "refNo", label: "Reference / Cert. No.", labelNe: "च.नं. / नं.", nepali: refNorm.nepali, english: refNorm.english, ...provenanceFrom(refLine, rawRef), group: "office" },
