@@ -18,6 +18,7 @@ import {
 import { repairCardLabels } from "./cardLabels";
 import { cardDate, cardName, cardNumber, cardPlace, cardSex, cardType, cardWard, officePlace } from "./cardValues";
 import { normalizeFieldValue } from "./fieldNormalizer";
+import { readAmount, readFiscalYear, readLandCertificate, readTaxReceipt, type Reading } from "./landPapers";
 
 import {
   DOC_META,
@@ -579,6 +580,21 @@ function findTableSummaryTotal(tables: TableResult[], labelRegex: RegExp): strin
   return "";
 }
 
+/** Column headers and other labels that a label search can pick up as the value next to it. */
+const HEADER_WORDS_RE = /किसि?म|वर्ग|कित्ता|शीट|सिट|जग्गाको|हकहिस्सा|नागरि?कता|विवरण|कैफियत|मूल्य|सम्पत्ति|भू?मी?िकर/;
+const notHeader = (value: string) => (HEADER_WORDS_RE.test(value) || value.length > 60 ? "" : value.replace(/^[\s/.:\-]+/, ""));
+const plotNumber = (value: string) =>
+  /[०-९0-9]/.test(value) && !/[\u0900-\u0963]{4,}/.test(value) ? value : "";
+
+/** The value from the paper's own layout, or else the one found by its label if it can be this field's. */
+function layoutOrLabel(layout: Reading, label: MatchedValue, clean: (raw: string) => string): MatchedValue {
+  if (layout.value) {
+    const flags = layout.line ? detectSubstringStripping(layout.line.text, layout.value) : undefined;
+    return { ...layout, ...(flags ?? {}) };
+  }
+  return firstValue(clean, label);
+}
+
 const BACK_NUMBER_RE = /Citizens?\s*hip\s*Certificate\s*No\.?\s*[:：\-]?/i;
 
 export function parseDocument(
@@ -921,70 +937,71 @@ export function parseDocument(
       { key: "issueDate", label: "Issued Date", labelNe: "जारी मिति", nepali: issueNorm.nepali, english: issueNorm.english, ...provenanceFrom(issueMatch.line, rawIssue, issueMatch), badge: issueNorm.badge, group: "office" },
     ];
   } else if (docType === "lalpurja") {
-    const ownerMatch = tableOrLine(
+    const paper = readLandCertificate(sorted);
+    const ownerMatch = layoutOrLabel(paper.owner, tableOrLine(
       matchTableField(tables, /जग्गाधनीको\s*नाम\s*(?:थर)?\s*[:：\-]?|नाम\s*थर\s*[:：\-]?/),
       matchVal(sorted, /जग्गाधनीको\s*नाम\s*(?:थर)?\s*[:：\-]?|नाम\s*थर\s*[:：\-]?/),
       sorted
-    );
-    const fatherMatch = tableOrLine(
+    ), notHeader);
+    const fatherMatch = layoutOrLabel(paper.father, tableOrLine(
       matchTableField(tables, /(?:[बव]ा[बव]ु|पति)(?:को)?\s*नाम\s*[:：\-]?/),
       matchVal(sorted, /(?:[बव]ा[बव]ु|पति)(?:को)?\s*नाम\s*[:：\-]?/),
       sorted
-    );
-    const distMatch = tableOrLine(
+    ), notHeader);
+    const distMatch = layoutOrLabel(paper.district, tableOrLine(
       matchTableField(tables, /जिल्ला\s*[:：\-]?/),
       matchVal(sorted, /जिल्ला\s*[:：\-]?/),
       sorted
-    );
+    ), notHeader);
     const munRe = /(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका|उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?/;
-    const munMatch = tableOrLine(
+    const munMatch = layoutOrLabel(paper.municipality, tableOrLine(
       matchTableField(tables, munRe),
       matchVal(sorted, munRe),
       sorted
-    );
+    ), notHeader);
     const wardTableVals = matchTableFieldAll(tables, /[बव]डा\s*नं?\.?\s*[:：\-]?/, {
       skipSummaryRows: true,
       dedupe: true,
     });
-    const wardMatch = tableOrLine(
+    const wardMatch = layoutOrLabel(paper.ward, tableOrLine(
       wardTableVals.join(", "),
       matchVal(sorted, /[बव]डा\s*नं?\.?\s*[:：\-]?/),
       sorted
-    );
+    ), notHeader);
     const sheetTableVals = matchTableFieldAll(tables, /(?:नक्सा\s*)?सिट\s*नं?\.?\s*[:：\-]?/, {
       skipSummaryRows: true,
       dedupe: true,
     });
-    const sheetMatch = tableOrLine(
+    const sheetMatch = layoutOrLabel(paper.sheet, tableOrLine(
       sheetTableVals.join(", "),
       matchVal(sorted, /(?:नक्सा\s*)?सिट\s*नं?\.?\s*[:：\-]?/),
       sorted
-    );
+    ), notHeader);
     const kittaTableVals = matchTableFieldAll(tables, /कित्ता\s*नं?\.?\s*[:：\-]?/, {
       skipSummaryRows: true,
-    });
-    const kittaMatch = tableOrLine(
+    }).filter(plotNumber);
+    const kittaMatch = layoutOrLabel(paper.kitta, tableOrLine(
       kittaTableVals.join(", "),
       matchVal(sorted, /कित्ता\s*नं?\.?\s*[:：\-]?/),
       sorted
-    );
+    ), plotNumber);
     const areaTableVals = matchTableFieldAll(tables, /क्षेत्रफल\s*[:：\-]?/, {
       skipSummaryRows: true,
     });
-    const areaMatch = tableOrLine(
+    const areaMatch = layoutOrLabel(paper.area, tableOrLine(
       areaTableVals.join(", "),
       matchVal(sorted, /क्षेत्रफल\s*[:：\-]?/),
       sorted
-    );
+    ), (v) => (/[०-९0-9]/.test(v) ? v : ""));
     const gradeTableVals = matchTableFieldAll(tables, /(?:जग्गाको\s*)?किसिम\s*[:：\-]?/, {
       skipSummaryRows: true,
       dedupe: true,
     });
-    const gradeMatch = tableOrLine(
+    const gradeMatch = layoutOrLabel(paper.landType, tableOrLine(
       gradeTableVals.join(", "),
       matchVal(sorted, /किसिम\s*[:：\-]?/),
       sorted
-    );
+    ), notHeader);
 
     const rawOwner = ownerMatch.value;
     const rawFather = fatherMatch.value;
@@ -1000,16 +1017,16 @@ export function parseDocument(
     const fatherNorm = normalizeFieldValue("fatherName", rawFather).patch;
     const distNorm = normalizeFieldValue("district", rawDist).patch;
     const munNorm = normalizeFieldValue("municipality", rawMun, { district: distNorm.english }).patch;
-    const wardNorm = normalizeMultiFieldValues("wardNo", wardTableVals.length > 1 ? wardTableVals : [rawWard]);
-    const sheetNorm = normalizeMultiFieldValues("sheetNo", sheetTableVals.length > 1 ? sheetTableVals : [rawSheet]);
-    const kittaNorm = normalizeMultiFieldValues("kittaNo", kittaTableVals.length > 1 ? kittaTableVals : [rawKitta]);
+    const wardNorm = normalizeMultiFieldValues("wardNo", !paper.ward.value && wardTableVals.length > 1 ? wardTableVals : [rawWard]);
+    const sheetNorm = normalizeMultiFieldValues("sheetNo", !paper.sheet.value && sheetTableVals.length > 1 ? sheetTableVals : [rawSheet]);
+    const kittaNorm = normalizeMultiFieldValues("kittaNo", !paper.kitta.value && kittaTableVals.length > 1 ? kittaTableVals : [rawKitta]);
     const areaNorm = normalizeMultiFieldValues(
       "area",
-      areaTableVals.length > 1 ? areaTableVals : [rawArea],
+      paper.area.value ? rawArea.split("; ") : areaTableVals.length > 1 ? areaTableVals : [rawArea],
       { district: distNorm.english || rawDist },
       "; "
     );
-    const gradeNorm = normalizeMultiFieldValues("landType", gradeTableVals.length > 1 ? gradeTableVals : [rawGrade]);
+    const gradeNorm = normalizeMultiFieldValues("landType", !paper.landType.value && gradeTableVals.length > 1 ? gradeTableVals : [rawGrade]);
     const officeSource = distNorm.nepali ? `मालपोत कार्यालय, ${distNorm.nepali}` : "";
     const officeNorm = normalizeFieldValue("office", officeSource, { district: distNorm.english }).patch;
 
@@ -1026,39 +1043,40 @@ export function parseDocument(
       { key: "office", label: "Land Revenue Office", labelNe: "मालपोत कार्यालय", nepali: officeNorm.nepali, english: officeNorm.english || "Land Revenue Office", ...provenanceFrom(distMatch.line, officeSource, distMatch), group: "office" },
     ];
   } else if (docType === "tax_receipt") {
-    const receiptMatch = tableOrLine(
+    const paper = readTaxReceipt(sorted);
+    const receiptMatch = layoutOrLabel(paper.receiptNo, tableOrLine(
       matchTableField(tables, /रसिद\s*नं?\.?\s*[:：\-]?/),
       matchVal(sorted, /रसिद\s*नं?\.?\s*[:：\-]?/),
       sorted
-    );
+    ), plotNumber);
     const fyTableVals = matchTableFieldAll(tables, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/, {
       skipSummaryRows: true,
       dedupe: true,
     });
-    const fyMatch = tableOrLine(
+    const fyMatch = layoutOrLabel(paper.fiscalYear, tableOrLine(
       fyTableVals.join(", "),
       matchVal(sorted, /(?:आर्थिक\s*[बव]र्ष|आ\.?\s*[बव]\.?)\s*[:：\-]?/),
       sorted
-    );
-    const dateMatch = tableOrLine(
+    ), readFiscalYear);
+    const dateMatch = layoutOrLabel(paper.date, tableOrLine(
       matchTableField(tables, /मिति\s*[:：\-]?/),
       matchVal(sorted, /मिति\s*[:：\-]?/),
       sorted
-    );
-    const taxpayerMatch = tableOrLine(
+    ), (v) => (/[०-९0-9]{4}|[०-९0-9]\s*[./\-]\s*[०-९0-9]/.test(v) ? v : ""));
+    const taxpayerMatch = layoutOrLabel(paper.taxpayer, tableOrLine(
       matchTableField(tables, /(?:करदाताको\s*नाम|नाम\s*थर|बुझाउनेको\s*नाम)\s*[:：\-]?/),
       matchVal(sorted, /(?:करदाताको\s*नाम|नाम\s*थर|बुझाउनेको\s*नाम)\s*[:：\-]?/),
       sorted
-    );
-    const distMatch = tableOrLine(
+    ), notHeader);
+    const distMatch = layoutOrLabel(paper.district, tableOrLine(
       matchTableField(tables, /जिल्ला\s*[:：\-]?/),
       matchVal(sorted, /जिल्ला\s*[:：\-]?/),
       sorted
-    );
+    ), notHeader);
     const munInlineRe = /([\u0900-\u097F][\u0900-\u097F\s]{1,35}?(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका))/;
     const munInlineLine = sorted.find((l) => munInlineRe.test(l.text)) ?? null;
     const munInlineVal = munInlineLine?.text.match(munInlineRe)?.[1] ?? "";
-    const munMatch = tableOrLine(
+    const munMatch = layoutOrLabel(paper.municipality, tableOrLine(
       matchTableField(
         tables,
         /(?:(?:^|\s)(?:उपमहानगरपालिका|महानगरपालिका|नगरपालिका|गाउँपालिका)\s*[:：\-]?|(?:उ\.?\s*म\.?\s*न\.?\s*पा\.?|म\.?\s*न\.?\s*पा\.?|न\.?\s*पा\.?|गा\.?\s*[बव]ि\.?\s*स\.?|गा\.?\s*पा\.?)\s*[:：\-]?)/
@@ -1071,24 +1089,24 @@ export function parseDocument(
         munInlineVal ? { value: munInlineVal, line: munInlineLine } : EMPTY_MATCH
       ),
       sorted
-    );
+    ), notHeader);
     const kittaTableVals = matchTableFieldAll(tables, /कित्ता\s*नं?\.?\s*[:：\-]?/, {
       skipSummaryRows: true,
       dedupe: true,
-    });
-    const kittaMatch = tableOrLine(
+    }).filter(plotNumber);
+    const kittaMatch = layoutOrLabel(paper.kitta, tableOrLine(
       kittaTableVals.join(", "),
       matchVal(sorted, /कित्ता\s*नं?\.?\s*[:：\-]?/),
       sorted
-    );
+    ), plotNumber);
     const totalTableVal =
       findTableSummaryTotal(tables, /(?:जम्मा|कुल\s*रकम|कुल)/) ||
       matchTableField(tables, /(?:जम्मा\s*रकम|जम्मा|कुल\s*रकम|कर\s*रकम|रकम\s*रु\.?)\s*[:：\-]?/);
-    const totalMatch = tableOrLine(
+    const totalMatch = layoutOrLabel(paper.total, tableOrLine(
       totalTableVal,
       matchVal(sorted, /(?:जम्मा\s*(?:रकम\s*)?(?:रु\.?)?|कुल\s*रकम\s*(?:रु\.?)?|रकम\s*रु\.?)\s*[:：\-]?/),
       sorted
-    );
+    ), (v) => (v.length < 40 ? readAmount(v) : ""));
 
     const rawReceipt = receiptMatch.value;
     const rawFy = fyMatch.value;
