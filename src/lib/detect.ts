@@ -2120,6 +2120,47 @@ export function extractOrientationProbeBoxes(
   return candidates.slice(0, maxBoxes).map((c) => c.box);
 }
 
+export const COARSE_ORIENT_EARLY_EXIT_MIN_CHARS = 4;
+export const COARSE_ORIENT_EARLY_EXIT_MIN_CONF = 0.85;
+export const COARSE_ORIENT_EARLY_EXIT_MIN_MARGIN = 0.25;
+
+/** Checks whether a single paired orientation probe (`probeA` vs opposite `probeB`) is decisive
+ *  enough to return a final `PageRotation` without evaluating additional probe strips.
+ *  Returns the winning `PageRotation` when the winner has at least 4 non-space characters,
+ *  confidence >= 0.85, and a confidence lead >= 0.25 over its opposite; otherwise returns `null`. */
+export function selectEarlyCoarseOrientation(
+  axis: TextAxis,
+  probeA: OrientationProbeScore,
+  probeB: OrientationProbeScore
+): PageRotation | null {
+  const nonSpaceChars = (text: string) => Array.from(text.replace(/\s+/g, "")).length;
+  const clampConf = (p: OrientationProbeScore) =>
+    p.text.trim().length > 0 && Number.isFinite(p.conf) ? Math.max(0, Math.min(1, p.conf)) : 0;
+
+  const confA = clampConf(probeA);
+  const confB = clampConf(probeB);
+  const charsA = nonSpaceChars(probeA.text);
+  const charsB = nonSpaceChars(probeB.text);
+
+  if (
+    charsA >= COARSE_ORIENT_EARLY_EXIT_MIN_CHARS &&
+    confA >= COARSE_ORIENT_EARLY_EXIT_MIN_CONF &&
+    confA - confB >= COARSE_ORIENT_EARLY_EXIT_MIN_MARGIN - 1e-9
+  ) {
+    return axis === "horizontal" ? 0 : 90;
+  }
+
+  if (
+    charsB >= COARSE_ORIENT_EARLY_EXIT_MIN_CHARS &&
+    confB >= COARSE_ORIENT_EARLY_EXIT_MIN_CONF &&
+    confB - confA >= COARSE_ORIENT_EARLY_EXIT_MIN_MARGIN - 1e-9
+  ) {
+    return axis === "horizontal" ? 180 : 270;
+  }
+
+  return null;
+}
+
 /** Margin-guarded coarse orientation selector from paired greedy CTC probe scores.
  *  - For `axis === "horizontal"`, compares 0° (probesA) vs 180° (probesB) and requires a clear
  *    confidence margin (`>= 0.12`) and absolute floor (`>= 0.45`) before flipping upside down.

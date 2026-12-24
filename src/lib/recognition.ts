@@ -33,6 +33,7 @@ export const DEFAULT_BORDER_FILL = 250;
 export const PAD_PIXEL_VALUE = 250 / 255;
 export const BATCH_MAX_SIZE = 8;
 export const BATCH_MAX_WIDTH_RATIO = 1.25;
+export const BATCH_MAX_WIDTH_SUM = 3072;
 export const MODEL_STRIDE_W = 4;
 export const SINGLE_THREAD_MAX_BATCH_WIDTH = 160;
 export const SINGLE_THREAD_MAX_WIDTH_RATIO = 1.05;
@@ -45,6 +46,7 @@ export type WidthBucket<T extends { outW: number }> = {
 export type BatchPolicy = {
   maxBatchSize: number;
   maxWidthRatio: number;
+  maxBatchWidthSum: number;
   narrowMaxBatchSize: number;
   narrowMaxWidth: number;
   narrowMaxWidthRatio: number;
@@ -56,7 +58,8 @@ export type BatchRuntimeContext = {
 };
 
 /** Resolves the width-bucketing batch policy from model capabilities and active ORT thread/provider state.
- *  Multi-threaded WASM (`numThreads > 1`) and WebGPU enable full width-bucketed batching (`<= 8`, ratio `1.25`).
+ *  Multi-threaded WASM (`numThreads > 1`) and WebGPU enable width-bucketed batching (`<= 8`, ratio `1.25`,
+ *  width-sum budget `<= 3072`).
  *  Single-threaded WASM disables variable-width batching on wide crops (`maxBatchSize = 1`) and allows
  *  tight-ratio batching (`<= 1.05`) only on narrow crops (`outW <= 160`). */
 export function resolveBatchPolicy(
@@ -68,6 +71,7 @@ export function resolveBatchPolicy(
     return {
       maxBatchSize: 1,
       maxWidthRatio: 1,
+      maxBatchWidthSum: 0,
       narrowMaxBatchSize: 1,
       narrowMaxWidth: 0,
       narrowMaxWidthRatio: 1,
@@ -82,6 +86,7 @@ export function resolveBatchPolicy(
     return {
       maxBatchSize: BATCH_MAX_SIZE,
       maxWidthRatio: BATCH_MAX_WIDTH_RATIO,
+      maxBatchWidthSum: BATCH_MAX_WIDTH_SUM,
       narrowMaxBatchSize: BATCH_MAX_SIZE,
       narrowMaxWidth: Infinity,
       narrowMaxWidthRatio: BATCH_MAX_WIDTH_RATIO,
@@ -91,6 +96,7 @@ export function resolveBatchPolicy(
   return {
     maxBatchSize: 1,
     maxWidthRatio: 1,
+    maxBatchWidthSum: BATCH_MAX_WIDTH_SUM,
     narrowMaxBatchSize: BATCH_MAX_SIZE,
     narrowMaxWidth: SINGLE_THREAD_MAX_BATCH_WIDTH,
     narrowMaxWidthRatio: SINGLE_THREAD_MAX_WIDTH_RATIO,
@@ -98,15 +104,18 @@ export function resolveBatchPolicy(
 }
 
 /** Groups crops into tight width buckets (each item within `maxWidthRatio` of bucket width)
- *  of up to `maxBatchSize` items. Wide outliers naturally form single-item (`batch=1`) buckets. */
+ *  of up to `maxBatchSize` items while keeping `bucket.items.length * bucket.width <= maxBatchWidthSum`.
+ *  Wide outliers (including single crops exceeding `maxBatchWidthSum`) form single-item (`batch=1`) buckets. */
 export function groupWidthBuckets<T extends { outW: number }>(
   items: readonly T[],
   maxBatchSize = BATCH_MAX_SIZE,
-  maxWidthRatio = BATCH_MAX_WIDTH_RATIO
+  maxWidthRatio = BATCH_MAX_WIDTH_RATIO,
+  maxBatchWidthSum = BATCH_MAX_WIDTH_SUM
 ): WidthBucket<T>[] {
   if (items.length === 0) return [];
   const limit = Math.max(1, maxBatchSize);
   const ratio = Math.max(1, maxWidthRatio);
+  const widthBudget = Number.isFinite(maxBatchWidthSum) ? Math.max(0, maxBatchWidthSum) : Infinity;
   const sorted = [...items].sort((a, b) => a.outW - b.outW);
   const buckets: WidthBucket<T>[] = [];
   let cur: T[] = [sorted[0]];
@@ -114,7 +123,11 @@ export function groupWidthBuckets<T extends { outW: number }>(
 
   for (let i = 1; i < sorted.length; i++) {
     const item = sorted[i];
-    if (cur.length < limit && item.outW <= minW * ratio) {
+    if (
+      cur.length < limit &&
+      item.outW <= minW * ratio &&
+      (cur.length + 1) * item.outW <= widthBudget
+    ) {
       cur.push(item);
     } else {
       buckets.push({ width: cur[cur.length - 1].outW, items: cur });
@@ -133,7 +146,7 @@ export function groupWidthBucketsWithPolicy<T extends { outW: number }>(
 ): WidthBucket<T>[] {
   if (items.length === 0) return [];
   if (policy.maxBatchSize > 1) {
-    return groupWidthBuckets(items, policy.maxBatchSize, policy.maxWidthRatio);
+    return groupWidthBuckets(items, policy.maxBatchSize, policy.maxWidthRatio, policy.maxBatchWidthSum);
   }
   if (policy.narrowMaxBatchSize > 1 && policy.narrowMaxWidth > 0) {
     const narrow: T[] = [];
@@ -142,7 +155,12 @@ export function groupWidthBucketsWithPolicy<T extends { outW: number }>(
       if (item.outW <= policy.narrowMaxWidth) narrow.push(item);
       else wide.push(item);
     }
-    const narrowBuckets = groupWidthBuckets(narrow, policy.narrowMaxBatchSize, policy.narrowMaxWidthRatio);
+    const narrowBuckets = groupWidthBuckets(
+      narrow,
+      policy.narrowMaxBatchSize,
+      policy.narrowMaxWidthRatio,
+      policy.maxBatchWidthSum
+    );
     const wideBuckets: WidthBucket<T>[] = wide.map((item) => ({ width: item.outW, items: [item] }));
     return [...narrowBuckets, ...wideBuckets];
   }

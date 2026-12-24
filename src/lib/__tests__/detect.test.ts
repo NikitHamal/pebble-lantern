@@ -10,6 +10,7 @@ import {
   readingOrder,
   resizeRegion,
   rotateGray,
+  selectEarlyCoarseOrientation,
   shouldSuppressRed,
   shouldSuppressStamps,
   splitBoxBySoftValley,
@@ -1308,5 +1309,105 @@ describe("resizeRegion bicubic upscaling and area-averaging downscaling", () => 
 
     expect(resizeRegion(src, 16, 16, 0, 0, 10, 10, 0, 8, 250).length).toBe(0);
     expect(resizeRegion(src, 16, 16, 0, 0, 10, 10, 8, 0, 250).length).toBe(0);
+  });
+});
+
+describe("selectEarlyCoarseOrientation early-exit predicate", () => {
+  it("returns 0, 180, 90, and 270 immediately on high-confidence decisive probe 1 results", () => {
+    expect(
+      selectEarlyCoarseOrientation(
+        "horizontal",
+        { text: "नेपाल सरकार", conf: 0.92 },
+        { text: "कख", conf: 0.41 }
+      )
+    ).toBe(0);
+
+    expect(
+      selectEarlyCoarseOrientation(
+        "horizontal",
+        { text: "कख", conf: 0.45 },
+        { text: "नेपाल सरकार", conf: 0.91 }
+      )
+    ).toBe(180);
+
+    expect(
+      selectEarlyCoarseOrientation(
+        "vertical",
+        { text: "जिल्ला प्रशासन", conf: 0.88 },
+        { text: "कख", conf: 0.52 }
+      )
+    ).toBe(90);
+
+    expect(
+      selectEarlyCoarseOrientation(
+        "vertical",
+        { text: "कख", conf: 0.35 },
+        { text: "जिल्ला प्रशासन", conf: 0.85 }
+      )
+    ).toBe(270);
+
+    // Exact boundary thresholds: 4 non-space chars, conf === 0.85, margin === 0.25
+    expect(
+      selectEarlyCoarseOrientation(
+        "horizontal",
+        { text: "क ख ग घ", conf: 0.85 },
+        { text: "कखगघ", conf: 0.60 }
+      )
+    ).toBe(0);
+
+    // IEEE-754 boundary check: 0.93 - 0.68 === 0.2499999999999999 -> still meets 0.25 margin
+    expect(
+      selectEarlyCoarseOrientation(
+        "horizontal",
+        { text: "कखगघ", conf: 0.93 },
+        { text: "कखगघ", conf: 0.68 }
+      )
+    ).toBe(0);
+  });
+
+  it("returns null to continue to probes 2 and 3 on short text, low confidence, or tight margin", () => {
+    // Fewer than 4 non-space characters (even with spaces)
+    expect(
+      selectEarlyCoarseOrientation(
+        "horizontal",
+        { text: "क ख ग", conf: 0.98 },
+        { text: "", conf: 0 }
+      )
+    ).toBeNull();
+
+    // Confidence below 0.85
+    expect(
+      selectEarlyCoarseOrientation(
+        "horizontal",
+        { text: "नेपाल सरकार", conf: 0.84 },
+        { text: "कख", conf: 0.20 }
+      )
+    ).toBeNull();
+
+    // Margin below 0.25
+    expect(
+      selectEarlyCoarseOrientation(
+        "horizontal",
+        { text: "नेपाल सरकार", conf: 0.90 },
+        { text: "कखगघ", conf: 0.66 }
+      )
+    ).toBeNull();
+
+    expect(
+      selectEarlyCoarseOrientation(
+        "vertical",
+        { text: "कखगघ", conf: 0.66 },
+        { text: "नेपाल सरकार", conf: 0.90 }
+      )
+    ).toBeNull();
+
+    // Non-finite confidence never triggers early exit
+    expect(
+      selectEarlyCoarseOrientation(
+        "horizontal",
+        { text: "नेपाल सरकार", conf: Number.NaN },
+        { text: "", conf: 0 }
+      )
+    ).toBeNull();
   });
 });

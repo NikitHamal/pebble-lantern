@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { resizeRegion, type Box } from "../detect";
 import {
+  BATCH_MAX_WIDTH_SUM,
   borderMedianGrey,
   computeRetryCrop,
   computeSegmentOverlaps,
@@ -10,10 +11,12 @@ import {
   DEFAULT_LM_DEVANAGARI_THRESHOLD,
   evaluateDevanagariScriptGate,
   groupWidthBuckets,
+  groupWidthBucketsWithPolicy,
   keepLine,
   makeGroups,
   PAD_PIXEL_VALUE,
   packBatchTensor,
+  resolveBatchPolicy,
   REVIEW_CONFIDENCE_THRESHOLD,
   scriptDecode,
   selectRetryResult,
@@ -317,6 +320,66 @@ describe("width-bucket grouping, packing, and timestep truncation", () => {
     const outlierBucket = buckets.find((b) => b.items.some((x) => x.id === "outlier"));
     expect(outlierBucket?.items).toHaveLength(1);
     expect(outlierBucket?.width).toBe(720);
+  });
+
+  it("caps bucket.items.length * bucket.width at maxBatchWidthSum across 384, 768, and 1536 px crops", () => {
+    expect(BATCH_MAX_WIDTH_SUM).toBe(3072);
+    const mtPolicy = resolveBatchPolicy({ inputNames: ["image", "widths"] }, { env: { wasm: { numThreads: 4 } } });
+    const gpuPolicy = resolveBatchPolicy(
+      { inputNames: ["image", "widths"] },
+      { env: { wasm: { numThreads: 1 } } },
+      { executionProvider: "webgpu" }
+    );
+    expect(mtPolicy.maxBatchWidthSum).toBe(3072);
+    expect(gpuPolicy.maxBatchWidthSum).toBe(3072);
+
+    // 8 crops at 384 px -> 1 bucket of 8 (8 * 384 = 3072)
+    const narrow384 = Array.from({ length: 8 }, (_, i) => ({ id: i, outW: 384 }));
+    for (const buckets of [groupWidthBuckets(narrow384), groupWidthBucketsWithPolicy(narrow384, mtPolicy)]) {
+      expect(buckets.map((b) => b.items.length)).toEqual([8]);
+      expect(buckets[0].width).toBe(384);
+      expect(buckets[0].items.length * buckets[0].width).toBeLessThanOrEqual(BATCH_MAX_WIDTH_SUM);
+    }
+
+    // 8 crops at 768 px -> 2 buckets of 4 (4 * 768 = 3072)
+    const medium768 = Array.from({ length: 8 }, (_, i) => ({ id: i, outW: 768 }));
+    for (const buckets of [groupWidthBuckets(medium768), groupWidthBucketsWithPolicy(medium768, mtPolicy)]) {
+      expect(buckets.map((b) => b.items.length)).toEqual([4, 4]);
+      for (const b of buckets) {
+        expect(b.width).toBe(768);
+        expect(b.items.length * b.width).toBeLessThanOrEqual(BATCH_MAX_WIDTH_SUM);
+      }
+    }
+
+    // 6 crops at 1536 px -> 3 buckets of 2 (2 * 1536 = 3072)
+    const wide1536 = Array.from({ length: 6 }, (_, i) => ({ id: i, outW: 1536 }));
+    for (const buckets of [groupWidthBuckets(wide1536), groupWidthBucketsWithPolicy(wide1536, mtPolicy)]) {
+      expect(buckets.map((b) => b.items.length)).toEqual([2, 2, 2]);
+      for (const b of buckets) {
+        expect(b.width).toBe(1536);
+        expect(b.items.length * b.width).toBeLessThanOrEqual(BATCH_MAX_WIDTH_SUM);
+      }
+    }
+  });
+
+  it("still yields a valid single-item bucket when a single crop outW exceeds maxBatchWidthSum", () => {
+    const oversized = [{ id: "huge", outW: 3500 }];
+    const buckets = groupWidthBuckets(oversized, 8, 1.25, 3072);
+    expect(buckets).toHaveLength(1);
+    expect(buckets[0].width).toBe(3500);
+    expect(buckets[0].items).toEqual(oversized);
+
+    const mixedWithOversized = [
+      { id: "a", outW: 1200 },
+      { id: "b", outW: 1200 },
+      { id: "huge1", outW: 3200 },
+      { id: "huge2", outW: 3400 },
+    ];
+    const mtPolicy = resolveBatchPolicy({ inputNames: ["image", "widths"] }, { env: { wasm: { numThreads: 4 } } });
+    const mixedBuckets = groupWidthBucketsWithPolicy(mixedWithOversized, mtPolicy);
+    expect(mixedBuckets.map((b) => b.items.map((x) => x.id))).toEqual([["a", "b"], ["huge1"], ["huge2"]]);
+    expect(mixedBuckets[1].width).toBe(3200);
+    expect(mixedBuckets[2].width).toBe(3400);
   });
 
   it("packs crops into [B, 1, H, W_bucket] with 250/255 right-padding", () => {
