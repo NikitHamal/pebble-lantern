@@ -34,19 +34,45 @@ async function defaultPdfLoader(file: File): Promise<PdfLoadHandle> {
 }
 
 interface PdfCacheEntry {
+  file: File;
+  owners: Set<string>;
   promise: Promise<PDFDocumentProxy>;
   pdf: PDFDocumentProxy | null;
   destroyHandle?: () => Promise<unknown> | void;
   released: boolean;
 }
 
+const CLOSED_ERROR = "Document was closed before loading completed.";
+
+function findEntryByDoc(entries: Map<File, PdfCacheEntry>, docId: string): PdfCacheEntry | undefined {
+  for (const entry of entries.values()) {
+    if (!entry.released && entry.owners.has(docId)) return entry;
+  }
+  return undefined;
+}
+
+async function destroyCacheEntry(entries: Map<File, PdfCacheEntry>, entry: PdfCacheEntry): Promise<void> {
+  entry.released = true;
+  entry.owners.clear();
+  if (entries.get(entry.file) === entry) entries.delete(entry.file);
+  if (entry.pdf) {
+    const pdf = entry.pdf;
+    entry.pdf = null;
+    await pdf.destroy().catch(() => {});
+  } else if (entry.destroyHandle) {
+    const destroy = entry.destroyHandle;
+    entry.destroyHandle = undefined;
+    await Promise.resolve(destroy()).catch(() => {});
+  }
+}
+
 /**
- * Caches one open PDFDocumentProxy per document ID.
- * Deduplicates concurrent opens for the same docId, validates LIMITS.pages once on open,
- * and destroys the PDFDocumentProxy only when explicitly released or on load failure.
+ * Caches one open PDFDocumentProxy per File object identity, reference-counted by docId.
+ * Deduplicates opens across docIds sharing the same File, validates LIMITS.pages once on open,
+ * and destroys the PDFDocumentProxy only when the last owning docId releases or on load failure.
  */
 export class PdfDocumentCache {
-  private readonly entries = new Map<string, PdfCacheEntry>();
+  private readonly entries = new Map<File, PdfCacheEntry>();
   private readonly loader: PdfDocumentLoader;
 
   constructor(loader: PdfDocumentLoader = defaultPdfLoader) {
@@ -54,77 +80,70 @@ export class PdfDocumentCache {
   }
 
   getDocument(docId: string, file: File): Promise<PDFDocumentProxy> {
-    const existing = this.entries.get(docId);
-    if (existing && !existing.released) {
+    const existing = this.entries.get(file);
+    if (existing) {
+      existing.owners.add(docId);
       return existing.promise;
     }
 
     const entry: PdfCacheEntry = {
-      promise: Promise.resolve(null as unknown as PDFDocumentProxy),
+      file,
+      owners: new Set([docId]),
+      promise: undefined as unknown as Promise<PDFDocumentProxy>,
       pdf: null,
       released: false,
     };
 
     entry.promise = (async () => {
-      let handle: PdfLoadHandle | null = null;
-      let pdf: PDFDocumentProxy | null = null;
       try {
-        handle = await this.loader(file);
+        const handle = await this.loader(file);
         entry.destroyHandle = handle.destroy;
-        if (entry.released) {
-          await handle.destroy?.();
-          throw new Error("Document was closed before loading completed.");
-        }
-        pdf = await handle.promise;
-        if (entry.released) {
+        if (entry.released) throw new Error(CLOSED_ERROR);
+        const pdf = await handle.promise;
+        entry.destroyHandle = undefined;
+        if (entry.released || pdf.numPages > LIMITS.pages) {
           await pdf.destroy().catch(() => {});
-          throw new Error("Document was closed before loading completed.");
-        }
-        if (pdf.numPages > LIMITS.pages) {
-          await pdf.destroy().catch(() => {});
-          throw new Error(`This PDF exceeds ${LIMITS.pages} pages. Split it into smaller documents.`);
+          throw new Error(
+            entry.released
+              ? CLOSED_ERROR
+              : `This PDF exceeds ${LIMITS.pages} pages. Split it into smaller documents.`
+          );
         }
         entry.pdf = pdf;
         return pdf;
       } catch (err) {
-        if (this.entries.get(docId) === entry) {
-          this.entries.delete(docId);
-        }
-        if (!pdf && handle?.destroy) {
-          await Promise.resolve(handle.destroy()).catch(() => {});
-        }
+        await destroyCacheEntry(this.entries, entry);
         throw err;
       }
     })();
 
     // Prevent unhandled rejections if a released document's load rejects after removal
     entry.promise.catch(() => {});
-    this.entries.set(docId, entry);
+    this.entries.set(file, entry);
     return entry.promise;
   }
 
+  /** Attaches additional docIds to an active cached File entry before an existing owner releases it. */
+  retain(file: File, docIds: Iterable<string>): boolean {
+    const entry = this.entries.get(file);
+    if (!entry) return false;
+    for (const id of docIds) entry.owners.add(id);
+    return true;
+  }
+
   has(docId: string): boolean {
-    const entry = this.entries.get(docId);
-    return Boolean(entry && !entry.released);
+    return Boolean(findEntryByDoc(this.entries, docId));
   }
 
   async release(docId: string): Promise<void> {
-    const entry = this.entries.get(docId);
+    const entry = findEntryByDoc(this.entries, docId);
     if (!entry) return;
-    entry.released = true;
-    this.entries.delete(docId);
-    if (entry.pdf) {
-      const pdf = entry.pdf;
-      entry.pdf = null;
-      await pdf.destroy().catch(() => {});
-    } else if (entry.destroyHandle) {
-      await Promise.resolve(entry.destroyHandle()).catch(() => {});
-    }
+    entry.owners.delete(docId);
+    if (entry.owners.size === 0) await destroyCacheEntry(this.entries, entry);
   }
 
   async releaseAll(): Promise<void> {
-    const ids = Array.from(this.entries.keys());
-    await Promise.all(ids.map((id) => this.release(id)));
+    await Promise.all(Array.from(this.entries.values(), (entry) => destroyCacheEntry(this.entries, entry)));
   }
 }
 

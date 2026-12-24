@@ -109,6 +109,212 @@ describe("PdfDocumentCache", () => {
     expect(mock.destroy).toHaveBeenCalledTimes(1);
     expect(cache.has("doc-huge")).toBe(false);
   });
+
+  it("shares one PDFDocumentProxy across multiple docIds referencing the same File and destroys on last release", async () => {
+    const mock = makeMockPdf(4);
+    const loader = vi.fn(async () => ({ promise: Promise.resolve(mock.pdf) }));
+    const cache = new PdfDocumentCache(loader);
+    const file = new File([new Uint8Array([1, 2, 3])], "shared.pdf", { type: "application/pdf" });
+
+    const pdf1 = await cache.getDocument("doc-a", file);
+    const pdf2 = await cache.getDocument("doc-b", file);
+    const pdf3 = await cache.getDocument("doc-c", file);
+
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(pdf1).toBe(mock.pdf);
+    expect(pdf2).toBe(mock.pdf);
+    expect(pdf3).toBe(mock.pdf);
+    expect(cache.has("doc-a")).toBe(true);
+    expect(cache.has("doc-b")).toBe(true);
+    expect(cache.has("doc-c")).toBe(true);
+
+    await cache.release("doc-a");
+    expect(cache.has("doc-a")).toBe(false);
+    expect(cache.has("doc-b")).toBe(true);
+    expect(cache.has("doc-c")).toBe(true);
+    expect(mock.destroy).not.toHaveBeenCalled();
+
+    await cache.release("doc-b");
+    expect(cache.has("doc-b")).toBe(false);
+    expect(cache.has("doc-c")).toBe(true);
+    expect(mock.destroy).not.toHaveBeenCalled();
+
+    await cache.release("doc-c");
+    expect(cache.has("doc-c")).toBe(false);
+    expect(mock.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("keys entries by File object identity rather than filename or size", async () => {
+    const mock1 = makeMockPdf(2);
+    const mock2 = makeMockPdf(2);
+    const loader = vi
+      .fn()
+      .mockResolvedValueOnce({ promise: Promise.resolve(mock1.pdf) })
+      .mockResolvedValueOnce({ promise: Promise.resolve(mock2.pdf) });
+    const cache = new PdfDocumentCache(loader);
+    const file1 = new File([new Uint8Array([1, 2, 3])], "same-name.pdf", { type: "application/pdf" });
+    const file2 = new File([new Uint8Array([1, 2, 3])], "same-name.pdf", { type: "application/pdf" });
+
+    const pdf1 = await cache.getDocument("doc-1", file1);
+    const pdf2 = await cache.getDocument("doc-2", file2);
+
+    expect(loader).toHaveBeenCalledTimes(2);
+    expect(pdf1).toBe(mock1.pdf);
+    expect(pdf2).toBe(mock2.pdf);
+
+    await cache.release("doc-1");
+    expect(mock1.destroy).toHaveBeenCalledTimes(1);
+    expect(mock2.destroy).not.toHaveBeenCalled();
+
+    await cache.release("doc-2");
+    expect(mock2.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("hands off ownership during separatePeople without re-parsing or premature destroy", async () => {
+    const mock = makeMockPdf(8);
+    const loader = vi.fn(async () => ({ promise: Promise.resolve(mock.pdf) }));
+    const cache = new PdfDocumentCache(loader);
+    const file = new File([new Uint8Array([9, 8, 7])], "multi-person.pdf", { type: "application/pdf" });
+    const splitIds = Array.from({ length: 8 }, (_, i) => `person-${i + 1}`);
+
+    const origPdf = await cache.getDocument("orig-doc", file);
+    expect(origPdf).toBe(mock.pdf);
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    expect(cache.retain(file, splitIds)).toBe(true);
+    await cache.release("orig-doc");
+
+    expect(cache.has("orig-doc")).toBe(false);
+    expect(mock.destroy).not.toHaveBeenCalled();
+
+    for (const splitId of splitIds) {
+      expect(cache.has(splitId)).toBe(true);
+      const splitPdf = await cache.getDocument(splitId, file);
+      expect(splitPdf).toBe(mock.pdf);
+    }
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(mock.destroy).not.toHaveBeenCalled();
+
+    for (let i = 0; i < splitIds.length - 1; i++) {
+      await cache.release(splitIds[i]);
+      expect(mock.destroy).not.toHaveBeenCalled();
+    }
+    await cache.release(splitIds[splitIds.length - 1]);
+    expect(mock.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps an in-flight load alive when one of two owners releases and cancels when all owners release", async () => {
+    const mockKeep = makeMockPdf(3);
+    let resolveKeep!: (pdf: PDFDocumentProxy) => void;
+    const handleDestroyKeep = vi.fn(async () => {});
+    const loaderKeep = vi.fn(async () => ({
+      promise: new Promise<PDFDocumentProxy>((resolve) => {
+        resolveKeep = resolve;
+      }),
+      destroy: handleDestroyKeep,
+    }));
+    const cacheKeep = new PdfDocumentCache(loaderKeep);
+    const fileKeep = new File([new Uint8Array([1])], "inflight-keep.pdf", { type: "application/pdf" });
+
+    const p1 = cacheKeep.getDocument("doc-1", fileKeep);
+    const p2 = cacheKeep.getDocument("doc-2", fileKeep);
+    expect(p1).toBe(p2);
+    await Promise.resolve();
+
+    await cacheKeep.release("doc-1");
+    expect(handleDestroyKeep).not.toHaveBeenCalled();
+    expect(cacheKeep.has("doc-1")).toBe(false);
+    expect(cacheKeep.has("doc-2")).toBe(true);
+
+    resolveKeep(mockKeep.pdf);
+    await expect(p2).resolves.toBe(mockKeep.pdf);
+    expect(mockKeep.destroy).not.toHaveBeenCalled();
+
+    await cacheKeep.release("doc-2");
+    expect(mockKeep.destroy).toHaveBeenCalledTimes(1);
+
+    // Releasing all owners during an in-flight load cancels the handle and rejects
+    const mockCancel = makeMockPdf(3);
+    let resolveCancel!: (pdf: PDFDocumentProxy) => void;
+    const handleDestroyCancel = vi.fn(async () => {});
+    const loaderCancel = vi.fn(async () => ({
+      promise: new Promise<PDFDocumentProxy>((resolve) => {
+        resolveCancel = resolve;
+      }),
+      destroy: handleDestroyCancel,
+    }));
+    const cacheCancel = new PdfDocumentCache(loaderCancel);
+    const fileCancel = new File([new Uint8Array([2])], "inflight-cancel.pdf", { type: "application/pdf" });
+
+    const pendingA = cacheCancel.getDocument("doc-a", fileCancel);
+    const pendingB = cacheCancel.getDocument("doc-b", fileCancel);
+    expect(pendingA).toBe(pendingB);
+    await Promise.resolve();
+
+    await cacheCancel.release("doc-a");
+    expect(handleDestroyCancel).not.toHaveBeenCalled();
+    await cacheCancel.release("doc-b");
+    expect(handleDestroyCancel).toHaveBeenCalledTimes(1);
+
+    resolveCancel(mockCancel.pdf);
+    await expect(pendingA).rejects.toThrow("Document was closed before loading completed.");
+    expect(mockCancel.destroy).toHaveBeenCalledTimes(1);
+    expect(cacheCancel.has("doc-a")).toBe(false);
+    expect(cacheCancel.has("doc-b")).toBe(false);
+  });
+
+  it("destroys each shared PDFDocumentProxy once on releaseAll()", async () => {
+    const mockA = makeMockPdf(2);
+    const mockB = makeMockPdf(2);
+    const loader = vi
+      .fn()
+      .mockResolvedValueOnce({ promise: Promise.resolve(mockA.pdf) })
+      .mockResolvedValueOnce({ promise: Promise.resolve(mockB.pdf) });
+    const cache = new PdfDocumentCache(loader);
+    const fileA = new File([new Uint8Array([1])], "a.pdf", { type: "application/pdf" });
+    const fileB = new File([new Uint8Array([2])], "b.pdf", { type: "application/pdf" });
+
+    await cache.getDocument("a-1", fileA);
+    await cache.getDocument("a-2", fileA);
+    await cache.getDocument("a-3", fileA);
+    await cache.getDocument("b-1", fileB);
+    await cache.getDocument("b-2", fileB);
+
+    await cache.releaseAll();
+
+    expect(mockA.destroy).toHaveBeenCalledTimes(1);
+    expect(mockB.destroy).toHaveBeenCalledTimes(1);
+    expect(cache.has("a-1")).toBe(false);
+    expect(cache.has("a-2")).toBe(false);
+    expect(cache.has("a-3")).toBe(false);
+    expect(cache.has("b-1")).toBe(false);
+    expect(cache.has("b-2")).toBe(false);
+  });
+
+  it("clears shared entry on load failure so a later retry can reload the file", async () => {
+    const mock = makeMockPdf(2);
+    const loader = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("transient parse error"))
+      .mockResolvedValueOnce({ promise: Promise.resolve(mock.pdf) });
+    const cache = new PdfDocumentCache(loader);
+    const file = new File([new Uint8Array([1])], "retry.pdf", { type: "application/pdf" });
+
+    const p1 = cache.getDocument("doc-1", file);
+    const p2 = cache.getDocument("doc-2", file);
+    await expect(p1).rejects.toThrow("transient parse error");
+    await expect(p2).rejects.toThrow("transient parse error");
+    expect(cache.has("doc-1")).toBe(false);
+    expect(cache.has("doc-2")).toBe(false);
+
+    const recovered = await cache.getDocument("doc-1", file);
+    expect(recovered).toBe(mock.pdf);
+    expect(loader).toHaveBeenCalledTimes(2);
+    expect(cache.has("doc-1")).toBe(true);
+
+    await cache.release("doc-1");
+    expect(mock.destroy).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("PreparedCanvasEntry cache reuse and cleanup", () => {

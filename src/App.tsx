@@ -1397,6 +1397,10 @@ export default function App() {
       // Edits made while the pages were being read stay in the original, which is not separated again.
       const keep = hasUserEdits(doc);
       const original = { parts: Array.from({ length: doc.pageCount }, (_, i) => ({ page: i + 1 })) };
+      pdfCacheRef.current.retain(
+        doc.file,
+        created.map((d) => d.id)
+      );
       setPacket((prev) =>
         prev.flatMap((d) => (d.id !== docId ? [d] : keep ? [...created, { ...d, ...original }] : created))
       );
