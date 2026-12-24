@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { estimateRgbaSkew, rotateRgbaBounded } from "../detect";
+import { estimateRgbaSkew, flatten, MIN_DESKEW_ANGLE_DEG, rotateRgbaBounded } from "../detect";
 import { LIMITS } from "../limits";
 import { OcrClient } from "../ocrClient";
+import { detectTables } from "../table";
 
 const CHARSET_JSON = JSON.stringify({
   chars: "abc",
@@ -211,6 +212,84 @@ describe("worker RGBA deskew helpers (estimateRgbaSkew & rotateRgbaBounded)", ()
     const skew = estimateRgbaSkew(rgba, 800, 600, 15);
     expect(Math.abs(skew - 8.5)).toBeLessThanOrEqual(0.5);
   });
+
+  function makeSyntheticTableRgba(
+    W: number,
+    H: number,
+    rows: number,
+    cols: number,
+    borderPx: number,
+    angleDeg: number
+  ): { rgba: Uint8ClampedArray; width: number; height: number } {
+    const rgba = new Uint8ClampedArray(W * H * 4);
+    for (let i = 0; i < W * H; i++) {
+      rgba[i * 4] = 248;
+      rgba[i * 4 + 1] = 248;
+      rgba[i * 4 + 2] = 248;
+      rgba[i * 4 + 3] = 255;
+    }
+    const x0 = 150;
+    const x1 = W - 150;
+    const y0 = 120;
+    const y1 = H - 120;
+    const xs = Array.from({ length: cols + 1 }, (_, c) => Math.round(x0 + (c * (x1 - x0)) / cols));
+    const ys = Array.from({ length: rows + 1 }, (_, r) => Math.round(y0 + (r * (y1 - y0)) / rows));
+    const drawRect = (rx0: number, ry0: number, rx1: number, ry1: number, val: number) => {
+      for (let y = Math.max(0, ry0); y <= Math.min(H - 1, ry1); y++) {
+        for (let x = Math.max(0, rx0); x <= Math.min(W - 1, rx1); x++) {
+          const off = (y * W + x) * 4;
+          rgba[off] = val;
+          rgba[off + 1] = val;
+          rgba[off + 2] = val;
+        }
+      }
+    };
+    for (const y of ys) drawRect(xs[0], y, xs[cols] + borderPx - 1, y + borderPx - 1, 25);
+    for (const x of xs) drawRect(x, ys[0], x + borderPx - 1, ys[rows] + borderPx - 1, 25);
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const cx = Math.round((xs[c] + xs[c + 1]) / 2);
+        const cy = Math.round((ys[r] + ys[r + 1]) / 2);
+        drawRect(cx - 50, cy - 10, cx + 50, cy + 10, 35);
+      }
+    }
+    if (angleDeg === 0) return { rgba, width: W, height: H };
+    return rotateRgbaBounded(rgba, W, H, angleDeg, 248);
+  }
+
+  it("recovers 2000x1200 4x4 bordered tables with 1px and 2px rules at 0.25°, 0.35°, and 0.45° without bogus merges or clamped crops", () => {
+    for (const borderPx of [1, 2]) {
+      for (const deg of [0.25, 0.35, 0.45]) {
+        const img = makeSyntheticTableRgba(2000, 1200, 4, 4, borderPx, deg);
+        const skew = estimateRgbaSkew(img.rgba, img.width, img.height, 15);
+        expect(Math.abs(skew)).toBeGreaterThanOrEqual(MIN_DESKEW_ANGLE_DEG);
+        expect(Math.abs(skew - deg)).toBeLessThanOrEqual(0.15);
+
+        const deskewed = rotateRgbaBounded(img.rgba, img.width, img.height, -skew, 255);
+        const lum = new Float32Array(deskewed.width * deskewed.height);
+        for (let i = 0; i < lum.length; i++) lum[i] = deskewed.rgba[i * 4];
+        const { fl } = flatten(lum, deskewed.width, deskewed.height);
+        const { tables } = detectTables(fl, deskewed.width, deskewed.height);
+
+        expect(tables).toHaveLength(1);
+        expect(tables[0].rows).toBe(4);
+        expect(tables[0].cols).toBe(4);
+        expect(tables[0].cells).toHaveLength(16);
+        for (const cell of tables[0].cells) {
+          expect(cell.rowSpan).toBe(1);
+          expect(cell.colSpan).toBe(1);
+          expect(cell.cropBoxes).toHaveLength(1);
+          expect(cell.cropClampedX).toEqual([false]);
+          expect(cell.cropClampedY).toEqual([false]);
+        }
+      }
+    }
+  });
+
+  it("returns 0 on an upright 0.0° 2000x1200 page", () => {
+    const img = makeSyntheticTableRgba(2000, 1200, 4, 4, 2, 0);
+    expect(estimateRgbaSkew(img.rgba, img.width, img.height, 15)).toBe(0);
+  });
 });
 
 describe("ocr.worker prepared deskew message protocol", () => {
@@ -294,6 +373,47 @@ describe("ocr.worker prepared deskew message protocol", () => {
     });
 
     expect(posted.some((p) => p.msg.type === "prepared")).toBe(false);
+    expect(posted.some((p) => p.msg.type === "done")).toBe(true);
+  });
+
+  it("skips deskew and does not post prepared on an upright 0.0° page when deskew is true", async () => {
+    const { posted, dispatch } = await loadWorker();
+    const { rgba } = makeTiltedRgba(800, 600, 0);
+
+    await dispatch({
+      type: "run",
+      jobId: 3,
+      baseUrl: "https://example.test/",
+      rgba: rgba.buffer,
+      width: 800,
+      height: 600,
+      mode: "auto",
+      options: { deskew: true, denoise: true },
+    });
+
+    expect(posted.some((p) => p.msg.type === "prepared")).toBe(false);
+    expect(posted.some((p) => p.msg.type === "done")).toBe(true);
+  });
+
+  it("deskews and posts prepared with toSource on a sub-0.5° tilted page", async () => {
+    const { posted, dispatch } = await loadWorker();
+    const { rgba } = makeTiltedRgba(1600, 1000, 0.35);
+
+    await dispatch({
+      type: "run",
+      jobId: 4,
+      baseUrl: "https://example.test/",
+      rgba: rgba.buffer,
+      width: 1600,
+      height: 1000,
+      mode: "auto",
+      options: { deskew: true, denoise: true },
+    });
+
+    const prepared = posted.find((p) => p.msg.type === "prepared");
+    expect(prepared).toBeDefined();
+    expect(Math.abs((prepared!.msg.deskewAngle as number) - 0.35)).toBeLessThanOrEqual(0.15);
+    expect(prepared!.msg.toSource).toBeDefined();
     expect(posted.some((p) => p.msg.type === "done")).toBe(true);
   });
 });

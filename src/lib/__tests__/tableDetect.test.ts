@@ -401,4 +401,93 @@ describe("detectTables adaptive & relaxed border detection", () => {
     const direct = extractCellLineCrops(gray, W, xs[1] + 2, ys[0] + 2, xs[2] - 2, ys[1] - 2, 195, 250);
     expect(direct.cropBoxes).toHaveLength(1);
   });
+
+  it("erases 2px, 6px, 8px, and 10px borders cleanly on upright 2000x1200 3x3 tables with 0/9 false empty-cell crops and tight populated crops", () => {
+    const W = 2000;
+    const H = 1200;
+    const x0 = 150;
+    const x1 = W - 150;
+    const y0 = 120;
+    const y1 = H - 120;
+    const xs = Array.from({ length: 4 }, (_, c) => Math.round(x0 + (c * (x1 - x0)) / 3));
+    const ys = Array.from({ length: 4 }, (_, r) => Math.round(y0 + (r * (y1 - y0)) / 3));
+
+    const buildThickTable = (borderPx: number, populate: boolean) => {
+      const gray = new Float32Array(W * H).fill(248);
+      const drawRect = (rx0: number, ry0: number, rx1: number, ry1: number, val: number) => {
+        for (let y = Math.max(0, ry0); y <= Math.min(H - 1, ry1); y++) {
+          for (let x = Math.max(0, rx0); x <= Math.min(W - 1, rx1); x++) {
+            gray[y * W + x] = val;
+          }
+        }
+      };
+      for (const y of ys) drawRect(xs[0], y, xs[3] + borderPx - 1, y + borderPx - 1, 25);
+      for (const x of xs) drawRect(x, ys[0], x + borderPx - 1, ys[3] + borderPx - 1, 25);
+      if (populate) {
+        for (let r = 0; r < 3; r++) {
+          for (let c = 0; c < 3; c++) {
+            const cx = Math.round((xs[c] + xs[c + 1]) / 2);
+            const cy = Math.round((ys[r] + ys[r + 1]) / 2);
+            drawRect(cx - 50, cy - 10, cx + 50, cy + 10, 35);
+          }
+        }
+      }
+      return gray;
+    };
+
+    for (const borderPx of [2, 6, 8, 10]) {
+      const emptyRes = detectTables(buildThickTable(borderPx, false), W, H);
+      expect(emptyRes.tables).toHaveLength(1);
+      expect(emptyRes.tables[0].cells).toHaveLength(9);
+      for (const cell of emptyRes.tables[0].cells) {
+        expect(cell.cropBoxes).toHaveLength(0);
+      }
+
+      const popRes = detectTables(buildThickTable(borderPx, true), W, H);
+      expect(popRes.tables).toHaveLength(1);
+      expect(popRes.tables[0].cells).toHaveLength(9);
+      for (const cell of popRes.tables[0].cells) {
+        expect(cell.cropBoxes).toHaveLength(1);
+        expect(cell.cropClampedX).toEqual([false]);
+        expect(cell.cropClampedY).toEqual([false]);
+        const [, , cw, ch] = cell.cropBoxes[0];
+        // Text ink is 101x21; padded crop should stay tight (~119x31), not inflated to cell dimensions
+        expect(cw).toBeLessThan(160);
+        expect(ch).toBeLessThan(60);
+      }
+    }
+  });
+
+  it("caps adaptive border erasure half-width to preserve shirorekha and matras in compact Devanagari rows", () => {
+    const W = 500;
+    const H = 200;
+    const gray = new Float32Array(W * H).fill(250);
+    // Compact 28px rows with 4px borders: y=30..33, y=58..61, y=86..89
+    const ys = [30, 58, 86];
+    const xs = [40, 250, 460];
+    for (const y of ys) {
+      for (let dy = 0; dy < 4; dy++) drawHLine(gray, W, y + dy, xs[0], xs[2] + 3, 25);
+    }
+    for (const x of xs) {
+      for (let dx = 0; dx < 4; dx++) drawVLine(gray, W, x + dx, ys[0], ys[2] + 3, 25);
+    }
+    // Place Devanagari shirorekha + body + lower matra in Row 0 Col 0 (interior y=35..56)
+    for (let y = 39; y <= 41; y++) {
+      for (let x = 90; x <= 180; x++) gray[y * W + x] = 30;
+    }
+    for (let y = 42; y <= 50; y++) {
+      for (let x = 90; x <= 180; x++) if ((x - 90) % 6 < 3) gray[y * W + x] = 35;
+    }
+    for (let y = 52; y <= 54; y++) {
+      for (let x = 120; x <= 145; x++) gray[y * W + x] = 35;
+    }
+
+    const { tables, cleanGray } = detectTables(gray, W, H);
+    expect(tables).toHaveLength(1);
+    const cell = tables[0].cells.find((c) => c.row === 0 && c.col === 0)!;
+    expect(cell.cropBoxes).toHaveLength(1);
+    // Shirorekha (y=39) and lower matra (y=54) must still be dark in cleanGray
+    expect(cleanGray[39 * W + 120]).toBeLessThan(100);
+    expect(cleanGray[54 * W + 130]).toBeLessThan(100);
+  });
 });

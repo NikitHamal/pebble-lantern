@@ -40,35 +40,52 @@ interface VerticalSegment {
   end: number;
 }
 
+interface SpanCluster {
+  pos: number;
+  min: number;
+  max: number;
+}
+
 interface CachedRowVerticals {
   x0: number;
   x1: number;
   y0: number;
   y1: number;
-  xs: number[];
+  spans: SpanCluster[];
 }
 
 const MIN_VERTICAL_RUN = 12;
+const MIN_BORDER_ERASE_HALF = 2;
+const MAX_BORDER_ERASE_HALF = 12;
 
-/** Clusters adjacent 1D coordinates within `tol` pixels into their mean position. */
-function clusterPositions(vals: number[], tol = 6): number[] {
-  if (!vals.length) return [];
-  const sorted = [...vals].sort((a, b) => a - b);
-  const out: number[] = [];
-  let sum = sorted[0], cnt = 1, last = sorted[0];
+/** Clusters adjacent 1D spans within `tol` pixels into their mean position while preserving [min, max] bounds. */
+function clusterSpans(items: SpanCluster[], tol = 6): SpanCluster[] {
+  if (!items.length) return [];
+  const sorted = [...items].sort((a, b) => a.pos - b.pos);
+  const out: SpanCluster[] = [];
+  let sum = sorted[0].pos;
+  let cnt = 1;
+  let last = sorted[0].pos;
+  let curMin = sorted[0].min;
+  let curMax = sorted[0].max;
   for (let i = 1; i < sorted.length; i++) {
-    if (sorted[i] - last <= tol) {
-      sum += sorted[i];
+    const it = sorted[i];
+    if (it.pos - last <= tol) {
+      sum += it.pos;
       cnt++;
-      last = sorted[i];
+      last = it.pos;
+      if (it.min < curMin) curMin = it.min;
+      if (it.max > curMax) curMax = it.max;
     } else {
-      out.push(Math.round(sum / cnt));
-      sum = sorted[i];
+      out.push({ pos: Math.round(sum / cnt), min: curMin, max: curMax });
+      sum = it.pos;
       cnt = 1;
-      last = sorted[i];
+      last = it.pos;
+      curMin = it.min;
+      curMax = it.max;
     }
   }
-  out.push(Math.round(sum / cnt));
+  out.push({ pos: Math.round(sum / cnt), min: curMin, max: curMax });
   return out;
 }
 
@@ -221,7 +238,7 @@ function findVerticalLinesInBand(
   y0: number,
   y1: number,
   requireEndpoints = false
-): number[] {
+): SpanCluster[] {
   const bandH = y1 - y0 + 1;
   if (bandH < 14 || !vSegs.length) return [];
   const minRun = Math.max(MIN_VERTICAL_RUN, Math.floor(bandH * (requireEndpoints ? 0.78 : 0.5)));
@@ -283,7 +300,11 @@ function findVerticalLinesInBand(
       }
     }
   }
-  return clusterPositions(xs, 6);
+  // Un-dilate the ±1px xL/xR neighborhood check so [min, max] reflects true rule ink width
+  return clusterSpans(
+    xs.map((x) => ({ pos: x, min: x, max: x })),
+    6
+  ).map((c) => (c.max - c.min >= 2 ? { pos: c.pos, min: c.min + 1, max: c.max - 1 } : c));
 }
 
 /** Checks whether a continuous dark horizontal border exists near `y` across [x0..x1]. */
@@ -718,7 +739,7 @@ export function detectTables<T extends Uint8Array | Float32Array>(
       const vBetween = findVerticalLinesInBand(dark, W, vSegs, bandX0, bandX1, last.pos, cand.pos, true);
       if (vBetween.length >= 2) {
         groupIdx.push(j);
-        groupRowVs.push({ x0: bandX0, x1: bandX1, y0: last.pos, y1: cand.pos, xs: vBetween });
+        groupRowVs.push({ x0: bandX0, x1: bandX1, y0: last.pos, y1: cand.pos, spans: vBetween });
         gx0 = Math.min(gx0, cand.start);
         gx1 = Math.max(gx1, cand.end);
       }
@@ -726,10 +747,15 @@ export function detectTables<T extends Uint8Array | Float32Array>(
 
     if (groupIdx.length < 2) continue;
 
-    const rowYs = clusterPositions(
-      groupIdx.map((idx) => hLines[idx].pos),
+    const rowClusters = clusterSpans(
+      groupIdx.map((idx) => ({
+        pos: hLines[idx].pos,
+        min: hLines[idx].minPos,
+        max: hLines[idx].maxPos,
+      })),
       6
     );
+    const rowYs = rowClusters.map((c) => c.pos);
     const nRows = rowYs.length - 1;
     if (nRows < 1) continue;
     const y0 = rowYs[0];
@@ -738,7 +764,7 @@ export function detectTables<T extends Uint8Array | Float32Array>(
     // Collect candidate vertical dividers and keep partial column dividers (minRowsForCol = 1)
     const tableX0 = Math.max(0, gx0 - 5);
     const tableX1 = Math.min(W - 1, gx1 + 5);
-    const allVXs: number[] = [...findVerticalLinesInBand(dark, W, vSegs, tableX0, tableX1, y0, y1, false)];
+    const allVSpans: SpanCluster[] = [...findVerticalLinesInBand(dark, W, vSegs, tableX0, tableX1, y0, y1, false)];
     for (let r = 0; r < nRows; r++) {
       const cached = groupRowVs[r];
       const rv =
@@ -747,19 +773,20 @@ export function detectTables<T extends Uint8Array | Float32Array>(
         cached.y1 === rowYs[r + 1] &&
         !hasVerticalSegmentInRange(vSegs, tableX0, cached.x0 - 1) &&
         !hasVerticalSegmentInRange(vSegs, cached.x1 + 1, tableX1)
-          ? cached.xs
+          ? cached.spans
           : findVerticalLinesInBand(dark, W, vSegs, tableX0, tableX1, rowYs[r], rowYs[r + 1], true);
-      for (const vx of rv) allVXs.push(vx);
+      for (const vs of rv) allVSpans.push(vs);
     }
-    const candXs = clusterPositions(allVXs, 6);
+    const candXClusters = clusterSpans(allVSpans, 6);
     const minRowsForCol = 1;
-    const colXs = candXs.filter((vx) => {
+    const colClusters = candXClusters.filter((vc) => {
       let count = 0;
       for (let r = 0; r < nRows; r++) {
-        if (hasVerticalBorder(dark, W, vx, rowYs[r], rowYs[r + 1])) count++;
+        if (hasVerticalBorder(dark, W, vc.pos, rowYs[r], rowYs[r + 1])) count++;
       }
       return count >= minRowsForCol;
     });
+    const colXs = colClusters.map((c) => c.pos);
     if (colXs.length < 2) continue;
 
     const nCols = colXs.length - 1;
@@ -780,26 +807,70 @@ export function detectTables<T extends Uint8Array | Float32Array>(
       )
     );
 
-    // Selectively erase ONLY borders that actually exist (thin ±2px pad protects matras in compact rows)
-    const padErase = 2;
+    // Compute per-rule erasure bounds from measured spans (+1px anti-alias), capped to protect adjacent row/col ink
+    const rowEraseMin = new Int32Array(nRows + 1);
+    const rowEraseMax = new Int32Array(nRows + 1);
     for (let r = 0; r <= nRows; r++) {
-      const ry = rowYs[r];
+      const { pos: ry, min, max } = rowClusters[r];
+      const rawAbove = Math.max(MIN_BORDER_ERASE_HALF, ry - (min - 1));
+      const rawBelow = Math.max(MIN_BORDER_ERASE_HALF, max + 1 - ry);
+      const capAbove =
+        r > 0
+          ? Math.max(MIN_BORDER_ERASE_HALF, Math.min(MAX_BORDER_ERASE_HALF, Math.floor((ry - rowYs[r - 1]) * 0.25)))
+          : MAX_BORDER_ERASE_HALF;
+      const capBelow =
+        r < nRows
+          ? Math.max(MIN_BORDER_ERASE_HALF, Math.min(MAX_BORDER_ERASE_HALF, Math.floor((rowYs[r + 1] - ry) * 0.25)))
+          : MAX_BORDER_ERASE_HALF;
+      rowEraseMin[r] = ry - Math.min(rawAbove, capAbove);
+      rowEraseMax[r] = ry + Math.min(rawBelow, capBelow);
+    }
+
+    const colEraseMin = new Int32Array(nCols + 1);
+    const colEraseMax = new Int32Array(nCols + 1);
+    for (let c = 0; c <= nCols; c++) {
+      const { pos: cx, min, max } = colClusters[c];
+      const rawLeft = Math.max(MIN_BORDER_ERASE_HALF, cx - (min - 1));
+      const rawRight = Math.max(MIN_BORDER_ERASE_HALF, max + 1 - cx);
+      const capLeft =
+        c > 0
+          ? Math.max(MIN_BORDER_ERASE_HALF, Math.min(MAX_BORDER_ERASE_HALF, Math.floor((cx - colXs[c - 1]) * 0.25)))
+          : MAX_BORDER_ERASE_HALF;
+      const capRight =
+        c < nCols
+          ? Math.max(MIN_BORDER_ERASE_HALF, Math.min(MAX_BORDER_ERASE_HALF, Math.floor((colXs[c + 1] - cx) * 0.25)))
+          : MAX_BORDER_ERASE_HALF;
+      colEraseMin[c] = cx - Math.min(rawLeft, capLeft);
+      colEraseMax[c] = cx + Math.min(rawRight, capRight);
+    }
+
+    // Selectively erase ONLY borders that actually exist using measured rule spans
+    for (let r = 0; r <= nRows; r++) {
+      const ey0 = Math.max(0, rowEraseMin[r]);
+      const ey1 = Math.min(H - 1, rowEraseMax[r]);
       for (let c = 0; c < nCols; c++) {
         if (!hBorder[r][c]) continue;
-        for (let yy = Math.max(0, ry - padErase); yy <= Math.min(H - 1, ry + padErase); yy++) {
-          for (let xx = Math.max(0, colXs[c] - padErase); xx <= Math.min(W - 1, colXs[c + 1] + padErase); xx++) {
-            cleanGray[yy * W + xx] = paperLum;
+        const ex0 = Math.max(0, colEraseMin[c]);
+        const ex1 = Math.min(W - 1, colEraseMax[c + 1]);
+        for (let yy = ey0; yy <= ey1; yy++) {
+          const rowOff = yy * W;
+          for (let xx = ex0; xx <= ex1; xx++) {
+            cleanGray[rowOff + xx] = paperLum;
           }
         }
       }
     }
     for (let r = 0; r < nRows; r++) {
+      const ey0 = Math.max(0, rowEraseMin[r]);
+      const ey1 = Math.min(H - 1, rowEraseMax[r + 1]);
       for (let c = 0; c <= nCols; c++) {
         if (!vBorder[r][c]) continue;
-        const cx = colXs[c];
-        for (let yy = Math.max(0, rowYs[r] - padErase); yy <= Math.min(H - 1, rowYs[r + 1] + padErase); yy++) {
-          for (let xx = Math.max(0, cx - padErase); xx <= Math.min(W - 1, cx + padErase); xx++) {
-            cleanGray[yy * W + xx] = paperLum;
+        const ex0 = Math.max(0, colEraseMin[c]);
+        const ex1 = Math.min(W - 1, colEraseMax[c]);
+        for (let yy = ey0; yy <= ey1; yy++) {
+          const rowOff = yy * W;
+          for (let xx = ex0; xx <= ex1; xx++) {
+            cleanGray[rowOff + xx] = paperLum;
           }
         }
       }
@@ -871,10 +942,10 @@ export function detectTables<T extends Uint8Array | Float32Array>(
         const { cropBoxes, cropClampedX, cropClampedY } = extractCellLineCrops(
           cleanGray,
           W,
-          x0Cell + 2,
-          y0Cell + 2,
-          x1Cell - 2,
-          y1Cell - 2,
+          colEraseMax[c],
+          rowEraseMax[r],
+          colEraseMin[c + colSpan],
+          rowEraseMin[r + rowSpan],
           Math.min(220, inkThr + 10),
           paperLum,
           cellCropOptions
