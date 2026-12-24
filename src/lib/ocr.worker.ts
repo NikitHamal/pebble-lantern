@@ -37,6 +37,7 @@ import {
   type OrientationProbeScore,
 } from "./detect";
 import { boundedSize } from "./limits";
+import { countTextRows } from "./textRows";
 import type { PageRotation } from "./pageRotation";
 import { orderRegions } from "./layout";
 import { beamDecode, CharLM, ctcAlignSummary, isIllegalDevaTransition } from "./lm";
@@ -1469,7 +1470,7 @@ if (typeof self !== "undefined") {
       const tStart = performance.now();
       const aspect = width / Math.max(1, height);
       const effectiveMode: Exclude<LayoutMode, "auto"> =
-        mode !== "auto" ? mode : aspect > 4.2 && height < 220 ? "line" : "notebook";
+        mode !== "auto" ? mode : aspect > 4.2 && height < 220 && countTextRows(rgba, width, height) < 2 ? "line" : "notebook";
 
       if (!modelPromise) downloadProgress.register(MODEL_FILE, MODEL_BYTES);
       if (effectiveMode !== "line" && !detectorPromise) downloadProgress.register(DET_FILE, DET_BYTES);
