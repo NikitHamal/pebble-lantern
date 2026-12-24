@@ -1022,6 +1022,17 @@ export function snapMunicipality(raw: string, districtHint?: string): SnapResult
     }
   }
 
+  // Without a district, a former V.D.C. read letter for letter is kept rather than turned into the nearest name.
+  if (isVdc && !districtEn) {
+    const key = formerVdcKey(base);
+    const spellings = new Set(
+      Object.keys(rawVdcs).flatMap((d) => formerVdcsOf(d).filter((v) => v.key === key).map((v) => v.en))
+    );
+    if (spellings.size === 1) {
+      return { original: raw, nepali: base + fallbackSuffixNe, english: [...spellings][0] + fallbackSuffixEn, snapped: false };
+    }
+  }
+
   // Step 2: Bounded edit-distance fallback (district-scoped first, then length-bucketed global search)
   const baseNorm = normalizeDeva(base);
   const threshold = base.length <= 4 ? 1 : 2;
