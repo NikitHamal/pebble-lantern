@@ -1415,13 +1415,52 @@ export function isLikelyBsDate(dateText: string, surroundingContext = ""): boole
   return false;
 }
 
+export interface BsDateSpan {
+  start: number;
+  end: number;
+  raw: string;
+  parsed: ParsedBsDate;
+  bs: string;
+  ad: string;
+  formatted: string;
+}
+
+const DEVA_MONTH_KEYS = Object.keys(NE_MONTH_MAP)
+  .filter((k) => /[\u0900-\u097F]/.test(k))
+  .sort((a, b) => b.length - a.length)
+  .join("|");
+const LATIN_MONTH_KEYS = Object.keys(NE_MONTH_MAP)
+  .filter((k) => !/[\u0900-\u097F]/.test(k))
+  .sort((a, b) => b.length - a.length)
+  .join("|");
+const BS_MONTH_TOKEN_RE = `(?:(?<![\\u0900-\\u0963\\u0966-\\u097F])(?:${DEVA_MONTH_KEYS})(?![\\u0900-\\u0963\\u0966-\\u097F])|(?<![A-Za-z])(?:${LATIN_MONTH_KEYS})(?![A-Za-z]))`;
+const BS_YEAR_TOKEN = "(?:19\\d{2}|20\\d{2}|2100)";
+const BS_NUM_LEFT_BOUNDARY = "(?<!\\d)(?<!\\d[-/.])";
+const BS_NUM_RIGHT_BOUNDARY = "(?!\\d)(?![-/.]\\d)";
+
+const BS_DATE_CANDIDATE_RE = new RegExp(
+  [
+    // 1. Labeled Nepali date: "साल २०५६ महिना साउन गते ०५" / "साल: २०५६ महिना: ०४ गते: ०५"
+    `(?<![\\u0900-\\u0963\\u0966-\\u097F])साल[ \\t]*[:：\\-]?[ \\t]*${BS_YEAR_TOKEN}[ \\t,]*महिना[ \\t]*[:：\\-]?[ \\t]*(?:${BS_MONTH_TOKEN_RE}|\\d{1,2})[ \\t,]*गते[ \\t]*[:：\\-]?[ \\t]*\\d{1,2}${BS_NUM_RIGHT_BOUNDARY}`,
+    // 2. Named Nepali/English B.S. date: "२०८१ साल भाद्र १५ गते", "२०८२ बैशाख २२", "2082 Baisakh 22"
+    `${BS_NUM_LEFT_BOUNDARY}${BS_YEAR_TOKEN}(?:[ \\t]*साल)?[ \\t,:\\-]+${BS_MONTH_TOKEN_RE}(?:[ \\t]*महिना)?(?:[ \\t,:\\-]+गते[ \\t]*[:：\\-]?[ \\t]*\\d{1,2}${BS_NUM_RIGHT_BOUNDARY}|[ \\t,:\\-]+\\d{1,2}(?:[ \\t]*गते(?![\\u0900-\\u0963\\u0966-\\u097F])|${BS_NUM_RIGHT_BOUNDARY}))`,
+    // 3. Bounded numeric YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD
+    `${BS_NUM_LEFT_BOUNDARY}${BS_YEAR_TOKEN}[ \\t]*[/\\-.][ \\t]*\\d{1,2}[ \\t]*[/\\-.][ \\t]*\\d{1,2}${BS_NUM_RIGHT_BOUNDARY}`,
+    // 4. Bounded numeric DD-MM-YYYY / DD/MM/YYYY / DD.MM.YYYY
+    `${BS_NUM_LEFT_BOUNDARY}\\d{1,2}[ \\t]*[/\\-.][ \\t]*\\d{1,2}[ \\t]*[/\\-.][ \\t]*${BS_YEAR_TOKEN}${BS_NUM_RIGHT_BOUNDARY}`,
+  ].join("|"),
+  "gi"
+);
+
 /** Parse a Nepali Bikram Sambat (B.S.) date (numeric or handwritten साल/महिना/गते) into validated structured parts. */
 export function parseBsDate(bsInput: string): ParsedBsDate | null {
   const asciiRaw = neDigitsToAscii(bsInput);
   let by = 0, bm = 0, bd = 0;
 
-  // Pattern 1: Numeric YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD
-  const m = asciiRaw.match(/(19\d{2}|20\d{2}|2100)\s*[/\-.,:]\s*(\d{1,2})\s*[/\-.,:]\s*(\d{1,2})/);
+  // Pattern 1: Bounded numeric YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD
+  const m = asciiRaw.match(
+    /(?<!\d)(?<!\d\s*[/\-]\s*)(?<!\d\.)(19\d{2}|20\d{2}|2100)\s*[/\-.,:]\s*(\d{1,2})\s*[/\-.,:]\s*(\d{1,2})(?!\d)(?!\s*[/\-]\s*\d)(?!\.\d)/
+  );
   if (m) {
     by = parseInt(m[1], 10);
     bm = parseInt(m[2], 10);
@@ -1511,6 +1550,39 @@ export function parseBsDate(bsInput: string): ParsedBsDate | null {
   };
 }
 
+/**
+ * Scans free-form text for bounded YYYY-MM-DD, bounded DD-MM-YYYY, and named/labeled Nepali B.S. dates.
+ * Validates every candidate through `parseBsDate` and returns exact character offsets, canonical B.S. text,
+ * and A.D. conversions.
+ */
+export function scanBsDateSpans(text: string): BsDateSpan[] {
+  if (!text) return [];
+  const asciiText = neDigitsToAscii(text);
+  const spans: BsDateSpan[] = [];
+  BS_DATE_CANDIDATE_RE.lastIndex = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = BS_DATE_CANDIDATE_RE.exec(asciiText)) !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    const raw = text.slice(start, end);
+    const parsed = parseBsDate(raw);
+    if (!parsed) continue;
+    const ad = bsPartsToAd(parsed);
+    if (!ad) continue;
+    spans.push({
+      start,
+      end,
+      raw,
+      parsed,
+      bs: parsed.formatted,
+      ad,
+      formatted: `${parsed.formatted} (${ad})`,
+    });
+  }
+  return spans;
+}
+
 /** Parse a Gregorian (A.D.) date string ("January 29, 2001 A.D.", "2001-JAN-29 A.D.", "2001-01-29") into canonical parts. */
 export function parseAdDate(adInput: string): ParsedAdDate | null {
   const s = neDigitsToAscii(adInput).trim();
@@ -1541,12 +1613,10 @@ export function parseAdDate(adInput: string): ParsedAdDate | null {
   return null;
 }
 
-export function bsToAd(bsInput: string): string {
-  const parsed = parseBsDate(bsInput);
-  if (!parsed) return "";
-
+function bsPartsToAd(parsed: ParsedBsDate): string {
   const { year: by, month: bm, day: bd } = parsed;
   const yearMonths = BS_MONTH_DAYS[by];
+  if (!yearMonths) return "";
 
   let dayOffset = 0;
   if (by >= BS_ANCHOR_YEAR) {
@@ -1567,6 +1637,12 @@ export function bsToAd(bsInput: string): string {
   dt.setUTCDate(dt.getUTCDate() + dayOffset);
 
   return `${AD_MONTH_NAMES[dt.getUTCMonth()]} ${dt.getUTCDate()}, ${dt.getUTCFullYear()} A.D.`;
+}
+
+export function bsToAd(bsInput: string): string {
+  const parsed = parseBsDate(bsInput);
+  if (!parsed) return "";
+  return bsPartsToAd(parsed);
 }
 
 /** Format a B.S. date input alongside its Gregorian A.D. date (or override A.D. date) in clean English. */

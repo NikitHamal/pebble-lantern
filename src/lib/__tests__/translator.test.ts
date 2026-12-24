@@ -367,4 +367,52 @@ describe("Pluggable TranslationProvider with entity protection and offline fallb
     expect(normalizeTableCellOffline("NPR 4,850")).toBe("NPR 4,850");
     expect(normalizeTableCellOffline("NRs. 4,850/-")).toBe("NPR 4,850");
   });
+
+  it("converts DD-MM-YYYY and named Nepali B.S. dates in prose while preserving four-part registration codes", async () => {
+    const dmy = await defaultOfflineTranslator.translate("मिति: १२-०४-२०५६");
+    expect(dmy).toContain("2056-04-12 B.S. (July 28, 1999 A.D.)");
+
+    const namedGate = await defaultOfflineTranslator.translate("मिति: २०८१ साल भाद्र १५ गते");
+    expect(namedGate).toContain("2081-05-15 B.S. (August 31, 2024 A.D.)");
+
+    const namedShort = await defaultOfflineTranslator.translate("मिति: २०८२ बैशाख २२");
+    expect(namedShort).toContain("2082-01-22 B.S. (May 5, 2025 A.D.)");
+
+    const regCode = await defaultOfflineTranslator.translate("दर्ता नं. 2081-09-15-0421");
+    expect(regCode).toContain("2081-09-15-0421");
+    expect(regCode).not.toContain("B.S.");
+    expect(regCode).not.toContain("A.D.");
+
+    const digitTail = await defaultOfflineTranslator.translate("दर्ता नं. 2056-04-12345");
+    expect(digitTail).toContain("2056-04-12345");
+    expect(digitTail).not.toContain("B.S.");
+  });
+
+  it("normalizes standalone DD-MM-YYYY and named B.S. date cells and guards four-part area tuples", () => {
+    // Standalone non-ISO B.S. date table cells
+    expect(normalizeTableCellOffline("१२-०४-२०५६")).toBe("2056-04-12 B.S. (July 28, 1999 A.D.)");
+    expect(normalizeTableCellOffline("२०८२ बैशाख २२")).toBe("2082-01-22 B.S. (May 5, 2025 A.D.)");
+    expect(normalizeTableCellOffline("२०८१ साल भाद्र १५ गते")).toBe("2081-05-15 B.S. (August 31, 2024 A.D.)");
+
+    // Four-part registration codes must remain verbatim under non-area headers and headerless context
+    expect(normalizeTableCellOffline("2081-09-15-0421", { header: "Registration No." })).toBe("2081-09-15-0421");
+    expect(normalizeTableCellOffline("2081-09-15-0421")).toBe("2081-09-15-0421");
+    expect(normalizeTableCellOffline("२०८१-०९-१५-०४२१")).toBe("2081-09-15-0421");
+    expect(normalizeTableCellOffline("0-4-2-0", { header: "Registration No." })).toBe("0-4-2-0");
+
+    // Out-of-bounds Ropani sub-units or 4-digit year prefix without area header are rejected
+    expect(normalizeTableCellOffline("0-16-0-0")).toBe("0-16-0-0");
+    expect(normalizeTableCellOffline("0-4-4-0")).toBe("0-4-4-0");
+    expect(normalizeTableCellOffline("0-4-2-4")).toBe("0-4-2-4");
+    expect(normalizeTableCellOffline("2081-02-01-03")).toBe("2081-02-01-03");
+
+    // Valid Ropani tuples convert under Area headers and in headerless context
+    expect(normalizeTableCellOffline("0-4-2-0")).toBe("0-4-2-0 (143.10 sq. m (1540.3 sq. ft))");
+    expect(normalizeTableCellOffline("०-४-२-०", { header: "क्षेत्रफल" })).toBe(
+      "0-4-2-0 (143.10 sq. m (1540.3 sq. ft))"
+    );
+    expect(normalizeTableCellOffline("0-4-2-0", { header: "Area" })).toBe(
+      "0-4-2-0 (143.10 sq. m (1540.3 sq. ft))"
+    );
+  });
 });

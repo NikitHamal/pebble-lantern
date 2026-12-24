@@ -527,4 +527,43 @@ describe("parseDocument — tax_clearance exact district fallback", () => {
     expect(byKey.district.snapped).toBe(true);
     expect(byKey.district.rawOcr).toBe("काठमान्डौ");
   });
+
+  it("extracts bounded YYYY-MM-DD and DD-MM-YYYY dates in citizenship DOB fallback and tax clearance without matching registration codes", () => {
+    const citizenshipLines = makeVerticalLines([
+      "नेपाली नागरिकताको प्रमाणपत्र",
+      "ना.प्र.नं.: 2081-09-15-0421",
+      "नाम थर: सीता शर्मा",
+      "१२-०४-२०५६",
+    ]);
+    const parsedCit = parseDocument(citizenshipLines, "citizenship");
+    const dob = parsedCit.fields.find((f) => f.key === "dateOfBirth")!;
+    expect(dob.nepali).toBe("१२-०४-२०५६");
+    expect(dob.english).toBe("2056-04-12 B.S. (July 28, 1999 A.D.)");
+
+    const taxClearanceDmyLines = makeVerticalLines([
+      "आन्तरिक राजस्व कार्यालय, नयाँबानेश्वर",
+      "कर चुक्ता प्रमाणपत्र",
+      "च.नं.: ४१९२",
+      "मिति: १२-०४-२०८१",
+      "स्थायी लेखा नं.: ६०९८२१४५३",
+      "आर्थिक वर्ष: २०८०/०८१",
+    ]);
+    const parsedTaxDmy = parseDocument(taxClearanceDmyLines, "tax_clearance");
+    const issueDateDmy = parsedTaxDmy.fields.find((f) => f.key === "issueDate")!;
+    expect(issueDateDmy.nepali).toBe("१२-०४-२०८१");
+    expect(issueDateDmy.english).toBe("2081-04-12 B.S. (July 27, 2024 A.D.)");
+
+    const taxClearanceCodeLines = makeVerticalLines([
+      "आन्तरिक राजस्व कार्यालय, नयाँबानेश्वर",
+      "कर चुक्ता प्रमाणपत्र",
+      "मिति: 2081-09-15-0421",
+      "प्रिन्ट मिति: २०८१-०९-१५",
+      "स्थायी लेखा नं.: ६०९८२१४५३",
+      "आर्थिक वर्ष: २०८०/०८१",
+    ]);
+    const parsedTaxCode = parseDocument(taxClearanceCodeLines, "tax_clearance");
+    const issueDateCode = parsedTaxCode.fields.find((f) => f.key === "issueDate")!;
+    expect(issueDateCode.nepali).toBe("२०८१-०९-१५");
+    expect(issueDateCode.english).toBe("2081-09-15 B.S. (December 30, 2024 A.D.)");
+  });
 });

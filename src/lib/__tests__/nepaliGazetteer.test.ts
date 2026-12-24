@@ -13,6 +13,7 @@ import {
   nprToWords,
   parseAdDate,
   parseBsDate,
+  scanBsDateSpans,
   snapDistrict,
   snapMunicipality,
   snapPersonName,
@@ -117,6 +118,53 @@ describe("BS-to-AD exact Panchanga date conversion", () => {
     expect(parseBsDate("12-01-75-01234")).toBeNull();
     expect(parseBsDate("12-01-75-2056")).toBeNull();
     expect(parseBsDate("01-04-2056-12")).toBeNull();
+
+    // Multi-segment registration codes and digit tails must not match as YYYY-MM-DD dates
+    expect(parseBsDate("2081-09-15-0421")).toBeNull();
+    expect(parseBsDate("2056-04-12345")).toBeNull();
+    expect(parseBsDate("12-2081-09-15")).toBeNull();
+    expect(parseBsDate("2081-09-15.4")).toBeNull();
+    expect(parseBsDate("1.2081-09-15")).toBeNull();
+    expect(parseBsDate("2081-09-15")?.iso).toBe("2081-09-15");
+  });
+
+  it("scans bounded YYYY-MM-DD, DD-MM-YYYY, and named Nepali B.S. date spans with exact offsets", () => {
+    const prose =
+      "दर्ता नं. 2081-09-15-0421 र कोड 2056-04-12345 बाहेक मिति: १२-०४-२०५६, २०८१ साल भाद्र १५ गते, २०८२ बैशाख २२ र २०८१-०९-१५ मान्य छन्।";
+    const spans = scanBsDateSpans(prose);
+    expect(spans).toHaveLength(4);
+
+    for (const span of spans) {
+      expect(prose.slice(span.start, span.end)).toBe(span.raw);
+    }
+
+    expect(spans[0]).toMatchObject({
+      raw: "१२-०४-२०५६",
+      bs: "2056-04-12 B.S.",
+      ad: "July 28, 1999 A.D.",
+      formatted: "2056-04-12 B.S. (July 28, 1999 A.D.)",
+    });
+    expect(spans[1]).toMatchObject({
+      raw: "२०८१ साल भाद्र १५ गते",
+      bs: "2081-05-15 B.S.",
+      ad: "August 31, 2024 A.D.",
+      formatted: "2081-05-15 B.S. (August 31, 2024 A.D.)",
+    });
+    expect(spans[2]).toMatchObject({
+      raw: "२०८२ बैशाख २२",
+      bs: "2082-01-22 B.S.",
+      ad: "May 5, 2025 A.D.",
+      formatted: "2082-01-22 B.S. (May 5, 2025 A.D.)",
+    });
+    expect(spans[3]).toMatchObject({
+      raw: "२०८१-०९-१५",
+      bs: "2081-09-15 B.S.",
+      ad: "December 30, 2024 A.D.",
+      formatted: "2081-09-15 B.S. (December 30, 2024 A.D.)",
+    });
+
+    // Rejects invalid calendar dates and multi-segment codes
+    expect(scanBsDateSpans("2081-09-15-0421 2056-04-12345 2080-09-30 2081-13-01")).toEqual([]);
   });
 
   it("parses '<day> गते' prose dates and restricts standalone day fallback after month/year", () => {

@@ -13,6 +13,7 @@ import {
   formatBsDateWithAd,
   neDigitsToAscii,
   parseAdDate,
+  scanBsDateSpans,
   snapDistrict,
 } from "./nepaliGazetteer";
 import { repairCardLabels } from "./cardLabels";
@@ -401,6 +402,24 @@ function matchRegexInLines(lines: LineResult[], joined: string, regex: RegExp): 
   return EMPTY_MATCH;
 }
 
+function matchBsDateInLines(lines: LineResult[], joined: string): MatchedValue {
+  for (const l of lines) {
+    const spans = scanBsDateSpans(l.text);
+    if (spans.length > 0) {
+      const value = spans[0].raw;
+      return { value, line: l, ...detectSubstringStripping(l.text, value) };
+    }
+  }
+  const joinedSpans = scanBsDateSpans(joined);
+  if (joinedSpans.length > 0) {
+    const value = joinedSpans[0].raw;
+    const hit = lines.find((l) => l.text.includes(value)) ?? null;
+    const flags = hit ? detectSubstringStripping(hit.text, value) : undefined;
+    return { value, line: hit, ...(flags ?? {}) };
+  }
+  return EMPTY_MATCH;
+}
+
 function provenanceFrom(
   line: LineResult | null | undefined,
   initialRawOcr?: string,
@@ -661,7 +680,7 @@ export function parseDocument(
     const dobMatch = firstMatch(
       isDateLike(dobCand.value) ? dobCand : EMPTY_MATCH,
       onlyBack ? EMPTY_MATCH : matchRegexInLines(sorted, joined, /साल\s*[:：]?\s*[०-९0-9]{4}\s*महिना\s*[:：]?\s*\S+\s*गते\s*[:：]?\s*[०-९0-9]{1,2}/),
-      onlyBack ? EMPTY_MATCH : matchRegexInLines(sorted, joined, /(?:२०|१९|20|19)[०-९0-9]{2}[-/.][०-९0-9]{1,2}[-/.][०-९0-9]{1,2}/)
+      onlyBack ? EMPTY_MATCH : matchBsDateInLines(sorted, joined)
     );
     // Older cards print "२०४६ साल ०५ महिना १९ गते", with each word after its number.
     const oldDob = dobMatch.value.match(/^[^०-९0-9]*([०-९0-9]{4})\s*साल[\s.]*([०-९0-9]{1,2})/u);
@@ -1095,12 +1114,13 @@ export function parseDocument(
     const rawDispatch = isCodeLike(dispatchCand.value) ? extractCode(dispatchCand.value) : "";
     const dispatchLine = rawDispatch ? dispatchCand.line : null;
 
+    const hasBsDateSpan = (s: string) => scanBsDateSpans(s).length > 0;
     const dateCand = firstMatch(
-      matchVal(sorted, /(?:प्रमाण\s*पत्र\s*तयार\s*मिति|जारी\s*मिति|मिति)\s*[:：\-]?/),
-      matchVal(sorted, /प्रिन्ट\s*मिति\s*[:：\-]?/)
+      matchVal(sorted, /(?:प्रमाण\s*पत्र\s*तयार\s*मिति|जारी\s*मिति|मिति)\s*[:：\-]?/, undefined, hasBsDateSpan),
+      matchVal(sorted, /प्रिन्ट\s*मिति\s*[:：\-]?/, undefined, hasBsDateSpan)
     );
-    const rawDateMatch = dateCand.value.match(/([०-९0-9]{4}\s*[./\-]\s*[०-९0-9]{1,2}\s*[./\-]\s*[०-९0-9]{1,2})/);
-    const rawDate = rawDateMatch ? rawDateMatch[1].replace(/\s+/g, "") : dateCand.value;
+    const rawDateSpan = scanBsDateSpans(dateCand.value)[0];
+    const rawDate = rawDateSpan ? rawDateSpan.raw.replace(/\s*([./\-])\s*/g, "$1") : "";
 
     const rawApplicantLine = sorted.find((l) => /^(?:श्री|सुश्री|करदाता|नाम\s*थर)\s*[:：\-]?\s*\S/.test(l.text.trim())) ?? null;
     const applicantFallback = matchVal(sorted, /(?:नाम\s*थर|श्री|सुश्री|करदाता)\s*[:：\-]?/);
