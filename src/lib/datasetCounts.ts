@@ -129,6 +129,10 @@ export function resolveTableCellExport(cell: TableCellResult): ResolvedTableCell
   };
 }
 
+export function isHumanVerifiedField(field: ExtractedField): boolean {
+  return Boolean(field.userEdited || field.confirmed);
+}
+
 export function isReviewLine(line: LineResult): boolean {
   if (line.review === true) return true;
   if (line.review === false) return false;
@@ -204,7 +208,7 @@ export function countDatasetExportItems(pages: readonly DatasetCountPageInput[])
     const exportedBoxes = new Set<string>();
 
     for (const field of page.fields) {
-      if (!field.userEdited) continue;
+      if (!isHumanVerifiedField(field)) continue;
       if (!field.nepali.trim() || !field.sourceBox) continue;
       const resolved = resolveExportLabel(field);
       recordBoxKeys(exportedBoxes, [field.sourceBox, field.sourceRecognitionBox]);
