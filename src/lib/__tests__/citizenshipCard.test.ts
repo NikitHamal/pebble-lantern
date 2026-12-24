@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseDocument } from "../docParsers";
+import { findDoubts } from "../fieldDoubts";
 import type { LineResult } from "../ocrClient";
 
 /** Printed citizenship card (invented person): labels, values and side fields sit in separate boxes,
@@ -208,5 +209,82 @@ describe("printed citizenship card with separate label and value boxes", () => {
       card().map((l) => (l.text === "न.पा. : पनौती" ? { ...l, text: "गा.वि.स./न.पा. : पनौती" } : l))
     );
     expect(vdcSlashLabel("municipality").nepali).toContain("पनौती");
+  });
+});
+
+describe("cards whose printed labels were partly lost", () => {
+  const worn = (): LineResult[] => [
+    at(500, 90, 200, "नेपाल सरकाल"),
+    at(500, 130, 420, "नेपाजी नागरिकताको प्रमाणपत्र"),
+    at(25, 200, 330, "ना.प्र.नं. : ९१-०२-७३-१००२१"),
+    at(350, 253, 90, "नाम थर:"),
+    at(630, 251, 280, "गोपाल प्रसाद अधिकारी"),
+    at(1090, 250, 170, "ङ्ग : पुर :"),
+    at(630, 284, 310, "जिल्ला : काभ्रेपलाञ्चोक"),
+    at(350, 353, 190, "पायी बासस्थान:"),
+    at(630, 350, 310, "जिल्ला : काभ्रेपलाञ्चोक"),
+    at(350, 418, 120, "न्भ मिति"),
+    at(630, 416, 380, "साल: २०२५ महिना: ०८ गते: १४"),
+    at(630, 449, 230, "हरि प्रसाद अधिकारी"),
+    at(630, 482, 420, "पनौती गा.वि.स.-४ काभ्रेपलाञ्चोक"),
+    at(630, 515, 230, "सीता अधिकारी"),
+    at(350, 550, 260, "ति/पत्नीको नामथर : XXX"),
+    at(25, 700, 900, "Government of Nepal has issued this Citizenship Certificate with following details."),
+    { ...at(25, 740, 900, "Citizenship Certificate No.: 61-02-73-10021 Se: Mae"), confidence: 0.97 },
+    at(25, 780, 900, "Full Name GOPAL PRASAD ADHIKARI"),
+    at(25, 820, 900, "Date of Birth (AD): Year:1968 Month:NOV Day:29"),
+    at(25, 860, 900, "Permanent Address: District: Kavrepalanchok"),
+    at(25, 960, 600, "नागरिकता किसिम: वंशज"),
+    at(25, 1000, 300, "औंठाको छाप"),
+    at(700, 1000, 300, "प्रमाण पत्र जारी गर्ने"),
+    at(700, 1040, 300, "नाम थर : रमेश कुमार थापा"),
+    at(700, 1080, 300, "दर्जा /शाखा अधिकृत"),
+  ];
+
+  it("still reads the Nepali side", () => {
+    const f = parse(worn());
+    expect(f("fullName").nepali).toBe("गोपाल प्रसाद अधिकारी");
+    expect(f("sex").english).toBe("Male");
+    expect(f("dateOfBirth").nepali).toBe("साल: २०२५ महिना: ०८ गते: १४");
+    expect(f("fatherName").nepali).toBe("हरि प्रसाद अधिकारी");
+    expect(f("motherName").nepali).toBe("सीता अधिकारी");
+    expect(f("issuingOfficer").nepali).toBe("रमेश कुमार थापा");
+    expect(f("issuingDesignation").nepali).toBe("शाखा अधिकृत");
+  });
+
+  it("takes the clearer of two numbers that differ and offers the other for checking", () => {
+    const { fields, docType } = parseDocument(worn(), "citizenship");
+    const no = fields.find((f) => f.key === "citizenshipNo")!;
+    expect(no.english).toBe("61-02-73-10021");
+    const doubt = findDoubts(fields, [{ page: 1, docType, fields }], true).get("citizenshipNo");
+    expect(doubt).toEqual({ kind: "conflict", others: [{ page: 1, english: "91-02-73-10021" }] });
+  });
+});
+
+describe("old handwritten cards", () => {
+  const old = (): LineResult[] => [
+    at(550, 200, 230, "श्री ५ को सरकार"),
+    at(580, 240, 166, "गृह मन्त्रालय"),
+    at(460, 325, 450, "नेपाली नागरिकताको प्रमाण-पत्र"),
+    at(180, 360, 120, "५४३२१"),
+    at(460, 400, 500, "नाम थर :- गोपाल प्रसाद अधिकारी"),
+    at(460, 470, 500, "जन्मस्थान :- जिल्ला पर्सा"),
+    at(460, 510, 405, "उ.म.न.पा./गा.वि.स. हरपुर"),
+    at(460, 592, 687, "जन्म मिति २०.३४।.११।८"),
+    at(455, 634, 696, "बाबुको नाम, थर र ठेगाना :- हरि प्रसाद अधिकारी"),
+    at(453, 716, 704, "पतिको नाम, थर र ठेगाना :- XXX"),
+    at(670, 1117, 397, "प्रमाण-पत्र दिने अधिकारीको:-"),
+    at(668, 1236, 476, "नाम, थर:- रमेश कुमार थापा"),
+    at(674, 1360, 399, "मिति:- २०५२/१२/२४"),
+  ];
+
+  it("finds the number without a label, the names after a longer label, and who issued it when", () => {
+    const f = parse(old());
+    expect(f("citizenshipNo").english).toBe("54321");
+    expect(f("dateOfBirth").nepali).toBe("२०३४/११/८");
+    expect(f("birthMunicipality").english).toMatch(/^Harpur/);
+    expect(f("fatherName").nepali).toBe("हरि प्रसाद अधिकारी");
+    expect(f("issuingOfficer").nepali).toBe("रमेश कुमार थापा");
+    expect(f("issueDate").nepali).toBe("२०५२/१२/२४");
   });
 });
