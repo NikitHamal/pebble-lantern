@@ -1,8 +1,15 @@
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CharLM, type CharLMPayload } from "../lm";
-import { decodeAndSummarize, makeGroups, selectRetryResult } from "../recognition";
+import { CharLM, ctcAlignSummary, type CharLMPayload } from "../lm";
+import {
+  decodeAndSummarize,
+  decodeAndSummarizeWithProbs,
+  evaluateDevanagariScriptGate,
+  makeGroups,
+  REVIEW_CONFIDENCE_THRESHOLD,
+  selectRetryResult,
+} from "../recognition";
 
 const CHARS = " नेपालरस\u094d\u0902";
 const CHARSET_JSON = JSON.stringify({
@@ -554,6 +561,264 @@ describe("ocr.worker optional SHA-256 LM loading and confidence-gated beam searc
       { ...retryBeam, ms: 12, tag: "retry" }
     );
     expect(chosen.tag).toBe("retry");
+  });
+
+  it("selects the LM-rescued retry 'नेपाल' over an un-rescued primary 'नेपार' via joint acoustic-LM scoring", async () => {
+    const worker = await import("../ocr.worker");
+    const groups = makeGroups(CHARS);
+    const lm = CharLM.fromJSON(LM_PAYLOAD);
+    const K = Array.from(CHARS).length + 1;
+
+    // Primary (tight crop): 'र' strongly dominates 'ल' so even beamDecode stays on 'नेपार',
+    // with a relatively high acoustic score.
+    const primaryData = new Float32Array([
+      ...makeRow([[2, 1.8], [0, 0.4]]), // न
+      ...makeRow([[0, 2.5]]),
+      ...makeRow([[3, 1.8], [0, 0.4]]), // े
+      ...makeRow([[0, 2.5]]),
+      ...makeRow([[4, 1.8], [0, 0.4]]), // प
+      ...makeRow([[0, 2.5]]),
+      ...makeRow([[5, 1.8], [0, 0.4]]), // ा
+      ...makeRow([[0, 2.5]]),
+      ...makeRow([[7, 2.6], [6, -1.5], [0, 0.3]]), // र strongly beats ल -> un-rescued 'नेपार'
+    ]);
+
+    // Padded retry: slightly softer acoustic peaks overall, but 'ल' is close enough to 'र'
+    // that CharLM beam search rescues 'नेपाल'. Acoustically alone, retry's aligned score is LOWER
+    // than primary's acoustic score, so acoustic-only scoring would wrongly drop the LM rescue.
+    const retryData = new Float32Array([
+      ...makeRow([[0, 2.5]]),
+      ...makeRow([[2, 1.5], [0, 0.5]]), // न
+      ...makeRow([[0, 2.5]]),
+      ...makeRow([[3, 1.5], [0, 0.5]]), // े
+      ...makeRow([[0, 2.5]]),
+      ...makeRow([[4, 1.5], [0, 0.5]]), // प
+      ...makeRow([[0, 2.5]]),
+      ...makeRow([[5, 1.5], [0, 0.5]]), // ा
+      ...makeRow([[0, 2.5]]),
+      ...makeRow([[7, 1.3], [6, 1.1], [0, 0.4]]), // beamDecode rescues 'ल' -> 'नेपाल'
+      ...makeRow([[0, 2.5]]),
+    ]);
+
+    const primaryGreedy = decodeAndSummarizeWithProbs(primaryData, 9, K, groups, CHARS, false);
+    const retryGreedy = decodeAndSummarizeWithProbs(retryData, 11, K, groups, CHARS, false);
+    const primaryAcousticOnly = ctcAlignSummary(primaryGreedy.probs, 9, K, "नेपार", CHARS);
+    const retryAcousticOnly = ctcAlignSummary(retryGreedy.probs, 11, K, "नेपाल", CHARS);
+    // Confirm acoustic-only scoring would have rejected the LM-rescued retry
+    expect(retryAcousticOnly.score).toBeLessThan(primaryAcousticOnly.score);
+
+    const primaryDecoded = await worker.decodeLogitsWithOptionalBeam(
+      primaryData,
+      9,
+      K,
+      { chars: CHARS, groups },
+      false,
+      async () => lm
+    );
+    const retryDecoded = await worker.decodeLogitsWithOptionalBeam(
+      retryData,
+      11,
+      K,
+      { chars: CHARS, groups },
+      false,
+      async () => lm
+    );
+
+    expect(primaryDecoded.text).toBe("नेपार");
+    expect(retryDecoded.text).toBe("नेपाल");
+    expect(retryDecoded.score).toBeGreaterThan(primaryDecoded.score);
+
+    const chosen = selectRetryResult(
+      { ...primaryDecoded, ms: 10, tag: "primary" },
+      { ...retryDecoded, ms: 12, tag: "retry" }
+    );
+    expect(chosen.tag).toBe("retry");
+    expect(chosen.text).toBe("नेपाल");
+  });
+
+  it("keeps first-frame confidence parity across greedy and beam outputs on multi-frame runs below 0.85", async () => {
+    const worker = await import("../ocr.worker");
+    const groups = makeGroups(CHARS);
+    const lm = CharLM.fromJSON(LM_PAYLOAD);
+    const K = Array.from(CHARS).length + 1;
+
+    // Multi-frame 'नेपाल' where each run-start frame has ~0.56 prob and 3 continuation frames have ~0.99 prob.
+    const lowStart = (cls: number) => makeRow([[cls, 1.3], [0, 1.0]]);
+    const highCont = (cls: number) => makeRow([[cls, 6.0], [0, 0.0]]);
+    const blankRow = makeRow([[0, 5.0]]);
+    const data = new Float32Array([
+      ...lowStart(2), ...highCont(2), ...highCont(2), ...highCont(2), ...blankRow, // न
+      ...lowStart(3), ...highCont(3), ...highCont(3), ...highCont(3), ...blankRow, // े
+      ...lowStart(4), ...highCont(4), ...highCont(4), ...highCont(4), ...blankRow, // प
+      ...lowStart(5), ...highCont(5), ...highCont(5), ...highCont(5), ...blankRow, // ा
+      ...lowStart(6), ...highCont(6), ...highCont(6), ...highCont(6), // ल
+    ]);
+    const T = data.length / K;
+
+    const greedy = decodeAndSummarizeWithProbs(data, T, K, groups, CHARS, false);
+    const beam = await worker.decodeLogitsWithOptionalBeam(
+      data,
+      T,
+      K,
+      { chars: CHARS, groups },
+      false,
+      async () => lm
+    );
+
+    expect(greedy.text).toBe("नेपाल");
+    expect(beam.text).toBe("नेपाल");
+    expect(greedy.conf).toBeLessThan(REVIEW_CONFIDENCE_THRESHOLD);
+    expect(beam.conf).toBeCloseTo(greedy.conf, 6);
+    expect(beam.conf < REVIEW_CONFIDENCE_THRESHOLD).toBe(true);
+  });
+
+  it("enforces word-level script and digit locking inside beamDecode for mixed Devanagari and ASCII/Latin lines", async () => {
+    const worker = await import("../ocr.worker");
+    const mixedChars = " नेपालरस०१२३४५६७८९ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    const vocab = Array.from(mixedChars);
+    const K = vocab.length + 1;
+    const idxOf = (ch: string) => vocab.indexOf(ch) + 1;
+    const groups = makeGroups(mixedChars);
+
+    // Augment LM so Devanagari digit '५' and Devanagari letters have strong LM support after space/digits,
+    // which would corrupt '2054' -> '20५4' if beamDecode ran on unmasked logProbs.
+    const mixedLm = CharLM.fromJSON({
+      ...LM_PAYLOAD,
+      counts: {
+        ...LM_PAYLOAD.counts,
+        " ": 12,
+        "ल ": 12,
+        "ाल ": 12,
+        "पाल ": 12,
+        "५": 20,
+        "0": 4,
+        "2": 4,
+        "0५": 12,
+        "20५": 12,
+      },
+      ctx_tot: {
+        ...LM_PAYLOAD.ctx_tot,
+        "": 130,
+        " ": 12,
+        "ल ": 12,
+        "ाल ": 12,
+        "पाल ": 12,
+        "0": 12,
+        "20": 12,
+      },
+      ctx_typ: {
+        ...LM_PAYLOAD.ctx_typ,
+        "": 8,
+        " ": 1,
+        "ल ": 1,
+        "ाल ": 1,
+        "पाल ": 1,
+        "0": 1,
+        "20": 1,
+      },
+      vocab: [...LM_PAYLOAD.vocab, " ", "५", "0", "2"],
+    });
+
+    const row = (pairs: Array<[number, number]>) => {
+      const r = new Array<number>(K).fill(-6.0);
+      for (const [idx, val] of pairs) r[idx] = val;
+      return r;
+    };
+
+    // 1. Mixed Devanagari + ASCII digits: "नेपार 2054" where 'र' vs 'ल' should be rescued to 'नेपाल'
+    //    AND '5' has a stronger competing logit for Devanagari '५' (which greedy locks to ASCII '5',
+    //    and masked beamDecode must keep as ASCII '5' -> "नेपाल 2054", never "नेपाल 20५4").
+    const nepal2054Data = new Float32Array([
+      ...row([[idxOf("न"), 2.0], [0, 0.4]]),
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("े"), 2.0], [0, 0.4]]),
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("प"), 2.0], [0, 0.4]]),
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("ा"), 2.0], [0, 0.4]]),
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("र"), 1.5], [idxOf("ल"), 1.35], [idxOf("l"), 0.8], [0, 0.4]]), // beam rescues 'ल', blocks Latin 'l'
+      ...row([[idxOf(" "), 2.2], [0, 0.2]]),
+      ...row([[idxOf("2"), 1.5], [0, 0.5]]),
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("0"), 1.5], [0, 0.5]]),
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("५"), 1.45], [idxOf("5"), 1.35], [0, 0.5]]), // competing '५' > '5' in ASCII-digit span
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("4"), 1.5], [0, 0.5]]),
+    ]);
+    const T1 = nepal2054Data.length / K;
+    const greedy1 = decodeAndSummarizeWithProbs(nepal2054Data, T1, K, groups, mixedChars, false);
+    const gate1 = evaluateDevanagariScriptGate(greedy1.probs, greedy1.ids, T1, K, groups);
+    expect(gate1.allowLm).toBe(true);
+
+    const decoded1 = await worker.decodeLogitsWithOptionalBeam(
+      nepal2054Data,
+      T1,
+      K,
+      { chars: mixedChars, groups },
+      false,
+      async () => mixedLm
+    );
+    expect(decoded1.text).toBe("नेपाल 2054");
+
+    // 2. Mixed Devanagari + Devanagari digits: "नेपाल २०५४" blocks competing ASCII '5'
+    const nepalDevDigitsData = new Float32Array([
+      ...row([[idxOf("न"), 1.6], [0, 0.5]]),
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("े"), 1.6], [0, 0.5]]),
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("प"), 1.6], [0, 0.5]]),
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("ा"), 1.6], [0, 0.5]]),
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("ल"), 1.6], [0, 0.5]]),
+      ...row([[idxOf(" "), 2.2], [0, 0.2]]),
+      ...row([[idxOf("२"), 1.8], [0, 0.4]]),
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("०"), 1.8], [0, 0.4]]),
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("5"), 1.5], [idxOf("५"), 1.35], [0, 0.4]]), // competing ASCII '5' blocked
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("४"), 1.8], [0, 0.4]]),
+    ]);
+    const T2 = nepalDevDigitsData.length / K;
+    const decoded2 = await worker.decodeLogitsWithOptionalBeam(
+      nepalDevDigitsData,
+      T2,
+      K,
+      { chars: mixedChars, groups },
+      false,
+      async () => mixedLm
+    );
+    expect(decoded2.text).toBe("नेपाल २०५४");
+
+    // 3. Mixed Devanagari + Latin span: "नेपाल AB" blocks competing Devanagari chars in locked Latin span
+    const nepalLatinData = new Float32Array([
+      ...row([[idxOf("न"), 1.6], [0, 0.5]]),
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("े"), 1.6], [0, 0.5]]),
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("प"), 1.6], [0, 0.5]]),
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("ा"), 1.6], [0, 0.5]]),
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("ल"), 1.6], [0, 0.5]]),
+      ...row([[idxOf(" "), 2.2], [0, 0.2]]),
+      ...row([[idxOf("A"), 1.8], [idxOf("न"), 1.4], [0, 0.4]]),
+      ...row([[0, 2.0]]),
+      ...row([[idxOf("B"), 1.8], [idxOf("प"), 1.4], [0, 0.4]]),
+    ]);
+    const T3 = nepalLatinData.length / K;
+    const decoded3 = await worker.decodeLogitsWithOptionalBeam(
+      nepalLatinData,
+      T3,
+      K,
+      { chars: mixedChars, groups },
+      false,
+      async () => mixedLm
+    );
+    expect(decoded3.text).toBe("नेपाल AB");
   });
 
   it("clears lmPromise on transient failure, suppresses immediate retries during backoff, and recovers after backoff expires", async () => {

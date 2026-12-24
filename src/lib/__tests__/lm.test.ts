@@ -9,9 +9,15 @@ import {
   ctcAlignSummary,
   isIllegalDevaTransition,
   logSoftmax,
+  meanLmLogProb,
   type CharLMPayload,
 } from "../lm";
-import { summarizePath } from "../recognition";
+import {
+  decodeAndSummarizeWithProbs,
+  makeGroups,
+  REVIEW_CONFIDENCE_THRESHOLD,
+  summarizePath,
+} from "../recognition";
 
 // Golden GLM1 binary fixture generated directly by glyph-ocr/glyph/lm.py::CharLM.to_binary()
 // from GOLDEN_PAYLOAD below.
@@ -544,5 +550,59 @@ describe("beamDecode and ctcAlignConfidence parity", () => {
     // Empty or unalignable inputs return { conf: 0, score: -Infinity }
     expect(ctcAlignSummary(shortProbs, 5, K, "", chars)).toEqual({ conf: 0, score: -Infinity });
     expect(ctcAlignSummary(shortProbs, 5, K, "Z", chars)).toEqual({ conf: 0, score: -Infinity });
+  });
+
+  it("computes run-start confidence matching decodeAndSummarizeWithProbs on multi-frame character runs", () => {
+    const groups = makeGroups(chars);
+    // Each character in 'नेपाल' has an uncertain run-start frame (~0.56 prob) followed by
+    // three high-confidence continuation frames (~0.99 prob). Averaging all non-blank frames
+    // would inflate conf above 0.85, whereas run-start averaging preserves conf < 0.85.
+    const lowStart = (cls: number) => makeRow([[cls, 1.3], [0, 1.0]]);
+    const highCont = (cls: number) => makeRow([[cls, 6.0], [0, 0.0]]);
+    const blankRow = makeRow([[0, 5.0]]);
+    const logits = new Float32Array([
+      ...lowStart(2), ...highCont(2), ...highCont(2), ...highCont(2), ...blankRow, // न
+      ...lowStart(3), ...highCont(3), ...highCont(3), ...highCont(3), ...blankRow, // े
+      ...lowStart(4), ...highCont(4), ...highCont(4), ...highCont(4), ...blankRow, // प
+      ...lowStart(5), ...highCont(5), ...highCont(5), ...highCont(5), ...blankRow, // ा
+      ...lowStart(6), ...highCont(6), ...highCont(6), ...highCont(6), // ल
+    ]);
+    const T = logits.length / K;
+    const greedy = decodeAndSummarizeWithProbs(logits, T, K, groups, chars, false);
+    const aligned = ctcAlignSummary(greedy.probs, T, K, greedy.text, chars);
+
+    expect(greedy.text).toBe("नेपाल");
+    expect(greedy.conf).toBeLessThan(REVIEW_CONFIDENCE_THRESHOLD);
+    expect(aligned.conf).toBeCloseTo(greedy.conf, 6);
+    expect(ctcAlignConfidence(greedy.probs, T, K, greedy.text, chars)).toBeCloseTo(greedy.conf, 6);
+    expect(aligned.score).toBeCloseTo(greedy.score, 5);
+
+    // Repeated character separated by blank ('नन') counts both run starts
+    const repLogits = new Float32Array([
+      ...lowStart(2), ...highCont(2),
+      ...blankRow,
+      ...lowStart(2), ...highCont(2),
+    ]);
+    const repT = repLogits.length / K;
+    const repGreedy = decodeAndSummarizeWithProbs(repLogits, repT, K, groups, chars, false);
+    const repAligned = ctcAlignSummary(repGreedy.probs, repT, K, repGreedy.text, chars);
+    expect(repGreedy.text).toBe("नन");
+    expect(repAligned.conf).toBeCloseTo(repGreedy.conf, 6);
+  });
+
+  it("computes length-normalized meanLmLogProb matching CharLM prefix transitions", () => {
+    const lm = CharLM.fromJSON(GOLDEN_PAYLOAD);
+    expect(meanLmLogProb("", lm)).toBe(0);
+    const nepal = meanLmLogProb("नेपाल", lm);
+    const nepar = meanLmLogProb("नेपार", lm);
+    const expectedNepal =
+      (lm.logp("", "न") +
+        lm.logp("न", "े") +
+        lm.logp("ने", "प") +
+        lm.logp("नेप", "ा") +
+        lm.logp("नेपा", "ल")) /
+      5;
+    expect(nepal).toBeCloseTo(expectedNepal, 12);
+    expect(nepal).toBeGreaterThan(nepar);
   });
 });
