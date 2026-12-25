@@ -31,6 +31,12 @@ their own licences:
      - `CohleM/english-to-nepali` (Apache License, Version 2.0)
      - `Someman/news_nepali` (MIT License)
 
+   - OCR Recognizer Weights (`glyph-core.int8.onnx`, 6.44 MB `v4-breakthrough-v2`)
+     Status: Pre-commercial / research-only checkpoint (not yet replaced by a
+     verified commercial-safe clean-room export; lacks verified commercial
+     ONNX `metadata_props` provenance). Must be replaced by a verified
+     commercial export before commercial distribution.
+
    - Training data credited under CC BY 4.0
      - `bibekworks/nepali-gray-50k` (CC BY 4.0)
      - `rushdaismailaslami/handwritten-devanagari-character-and-word-dataset` (CC BY 4.0)

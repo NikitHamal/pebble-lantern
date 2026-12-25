@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  assertOnnxCommercialProvenance,
   assertOnnxGraphSignature,
   DEFAULT_DET_SIGNATURE,
   DEFAULT_GLYPH_CORE_SIGNATURE,
@@ -49,6 +50,7 @@ function buildSyntheticOnnxModel(opts: {
   initializers?: string[];
   outputs?: string[];
   ops: string[];
+  metadataProps?: Record<string, string>;
 }): Uint8Array {
   const graphFields: Uint8Array[] = [];
 
@@ -78,8 +80,13 @@ function buildSyntheticOnnxModel(opts: {
   }
 
   const graph = concatBytes(graphFields);
-  // ModelProto: field 1 = ir_version (varint), field 7 = graph (GraphProto)
-  return concatBytes([encodeVarintField(1, 9), encodeLengthDelimited(7, graph)]);
+  // ModelProto: field 1 = ir_version (varint), field 7 = graph (GraphProto), field 14 = metadata_props
+  const modelFields: Uint8Array[] = [encodeVarintField(1, 9), encodeLengthDelimited(7, graph)];
+  for (const [key, value] of Object.entries(opts.metadataProps ?? {})) {
+    const entry = concatBytes([encodeString(1, key), encodeString(2, value)]);
+    modelFields.push(encodeLengthDelimited(14, entry));
+  }
+  return concatBytes(modelFields);
 }
 
 describe("ONNX graph-signature validator (scripts/onnx-signature.mjs)", () => {
@@ -184,5 +191,89 @@ describe("ONNX graph-signature validator (scripts/onnx-signature.mjs)", () => {
     // Truncated length-delimited graph field claiming 100 bytes with only 2 present
     const truncated = concatBytes([encodeVarint((7 << 3) | 2), encodeVarint(100), new Uint8Array([1, 2])]);
     expect(() => inspectOnnxGraphSignature(truncated)).toThrow(/exceeds buffer bounds/);
+  });
+
+  it("parses ONNX ModelProto metadata_props and validates commercial provenance", () => {
+    const provenance = {
+      commercial_eligible: true,
+      manifest_schema_version: "1.0",
+      cleared_sources: ["synth", "ne_hw_lines"],
+    };
+    const commercialModel = buildSyntheticOnnxModel({
+      inputs: ["image", "widths"],
+      ops: ["Conv", "ConvInteger"],
+      metadataProps: {
+        commercial_eligible: "true",
+        license_provenance: JSON.stringify(provenance),
+      },
+    });
+
+    const sig = inspectOnnxGraphSignature(commercialModel);
+    expect(sig.metadataProps.commercial_eligible).toBe("true");
+    expect(JSON.parse(sig.metadataProps.license_provenance)).toEqual(provenance);
+
+    const verified = assertOnnxCommercialProvenance(commercialModel, "glyph-core.int8.onnx");
+    expect(verified.commercial_eligible).toBe(true);
+    expect(verified.license_provenance).toEqual(provenance);
+
+    // Also accepts pre-parsed signature objects
+    expect(assertOnnxCommercialProvenance(sig, "glyph-core.int8.onnx").commercial_eligible).toBe(true);
+  });
+
+  it("rejects ONNX models missing, false, or malformed commercial provenance metadata", () => {
+    const unverified = buildSyntheticOnnxModel({
+      inputs: ["image", "widths"],
+      ops: ["Conv"],
+    });
+    expect(() => assertOnnxCommercialProvenance(unverified, "glyph-core.int8.onnx")).toThrow(
+      /lacks commercial_eligible="true"/
+    );
+
+    const nonCommercial = buildSyntheticOnnxModel({
+      inputs: ["image", "widths"],
+      ops: ["Conv"],
+      metadataProps: {
+        commercial_eligible: "false",
+        license_provenance: JSON.stringify({ commercial_eligible: false }),
+      },
+    });
+    expect(() => assertOnnxCommercialProvenance(nonCommercial, "glyph-core.int8.onnx")).toThrow(
+      /lacks commercial_eligible="true"/
+    );
+
+    const missingProv = buildSyntheticOnnxModel({
+      inputs: ["image", "widths"],
+      ops: ["Conv"],
+      metadataProps: {
+        commercial_eligible: "true",
+      },
+    });
+    expect(() => assertOnnxCommercialProvenance(missingProv, "glyph-core.int8.onnx")).toThrow(
+      /missing "license_provenance"/
+    );
+
+    const malformedProv = buildSyntheticOnnxModel({
+      inputs: ["image", "widths"],
+      ops: ["Conv"],
+      metadataProps: {
+        commercial_eligible: "true",
+        license_provenance: "{not-valid-json",
+      },
+    });
+    expect(() => assertOnnxCommercialProvenance(malformedProv, "glyph-core.int8.onnx")).toThrow(
+      /malformed metadata_props/
+    );
+
+    const contradictoryProv = buildSyntheticOnnxModel({
+      inputs: ["image", "widths"],
+      ops: ["Conv"],
+      metadataProps: {
+        commercial_eligible: "true",
+        license_provenance: JSON.stringify({ commercial_eligible: false }),
+      },
+    });
+    expect(() => assertOnnxCommercialProvenance(contradictoryProv, "glyph-core.int8.onnx")).toThrow(
+      /does not mark commercial_eligible=true/
+    );
   });
 });
