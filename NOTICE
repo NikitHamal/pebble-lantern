@@ -1,7 +1,8 @@
 Pebble Lantern
-Copyright 2026 Pebble Lantern Contributors
+Copyright 2026 Nikit Hamal. All rights reserved. See LICENSE.
 
-This product includes software and model artifacts developed by third parties:
+This product includes the following components. Those by third parties keep
+their own licences:
 
 1. PaddleOCR PP-OCRv3 Multilingual DBNet Text Detector (`dist/models/det.onnx`)
    Copyright (c) 2020-2024 PaddlePaddle Authors. All Rights Reserved.
@@ -10,7 +11,7 @@ This product includes software and model artifacts developed by third parties:
 
    The redistributed `det.onnx` text detector is derived from PaddleOCR's
    PP-OCRv3 multilingual DBNet model and is redistributed under the terms of
-   the Apache License, Version 2.0.
+   the Apache License, Version 2.0. See `licenses/Apache-2.0.txt`.
 
 2. PDF.js (`pdfjs-dist`)
    Copyright (c) Mozilla and individual contributors.
@@ -23,16 +24,14 @@ This product includes software and model artifacts developed by third parties:
    License: MIT License
 
 4. Glyph OCR Models (`glyph-core.int8.onnx`, `charset.json`, `ne-char5.lm`)
-   Copyright 2026 Glyph OCR Contributors
-   License: Apache License, Version 2.0
+   Copyright 2026 Nikit Hamal. All rights reserved. See LICENSE.
 
    - Nepali Character 5-Gram Language Model (`ne-char5.lm`)
-     Built exclusively from commercially permissive corpora:
+     Built from:
      - `CohleM/english-to-nepali` (Apache License, Version 2.0)
      - `Someman/news_nepali` (MIT License)
 
-   - Commercial-Safe Training Mix Dataset Attribution (CC BY 4.0)
-     Permissive datasets requiring attribution under CC BY 4.0:
+   - Training data credited under CC BY 4.0
      - `bibekworks/nepali-gray-50k` (CC BY 4.0)
      - `rushdaismailaslami/handwritten-devanagari-character-and-word-dataset` (CC BY 4.0)
      - `HumynLabs/Handwritten-Physics-Notes-Dataset` (CC BY 4.0)
@@ -42,7 +41,7 @@ This product includes software and model artifacts developed by third parties:
      - GoodNotes Handwriting Kollection, GNHK (CC BY 4.0), https://github.com/GoodNotes/GNHK-dataset
      - Devanagari Handwritten Character Dataset, UCI Machine Learning Repository (CC BY 4.0)
 
-   - Other training data
+   - Training data under other licences
      - `Process-Venue/Marathi_Handwritten` (MIT License)
 
 5. Self-Hosted Web Fonts (SIL Open Font License, Version 1.1 / OFL-1.1)
@@ -53,3 +52,7 @@ This product includes software and model artifacts developed by third parties:
    Copyright (c) 2017 Ashish Acharya
    Source: https://github.com/code-geek/nepal_data (`vdc_to_gapa_napa_mapping_table.csv`, reshaped and with some spellings corrected)
    License: MIT License
+
+7. Parts of the text detection, recognition and table code (`src/lib/`)
+   Copyright (c) 2026 Prashant Chataut and Nikit Hamal
+   License: MIT License, see `licenses/MIT-glyph-ocr-app.txt`

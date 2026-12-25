@@ -48,6 +48,7 @@ jobs:
           cp LICENSE dist/models/LICENSE
           cp NOTICE dist/models/NOTICE
           mkdir -p dist/licenses
+          cp licenses/*.txt dist/licenses/
           cp node_modules/@fontsource/crimson-pro/LICENSE dist/licenses/OFL-crimson-pro.txt
           cp node_modules/@fontsource/mukta/LICENSE dist/licenses/OFL-mukta.txt
           touch dist/.nojekyll
